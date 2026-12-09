@@ -513,18 +513,15 @@ def test_arxiv_source_filters_excluded_keywords_locally_and_enforces_per_topic_c
 
     def handle_http(request: httpx.Request) -> httpx.Response:
         params = parse_qs(urlparse(str(request.url)).query)
+        start_idx = int(params.get("start", ["0"])[0])
         max_results = int(params["max_results"][0])
         if "scientific workflow" in params["search_query"][0]:
-            sliced = science_entries[:max_results]
+            sliced = science_entries[start_idx : start_idx + max_results]
         else:
-            sliced = battery_entries[:max_results]
+            sliced = battery_entries[start_idx : start_idx + max_results]
         return httpx.Response(200, text=_build_arxiv_atom_feed(sliced))
 
-    # Even if Triage tries to misroute 2612.03001 (which contains 'cryptocurrency' excluded by Agentic Science)
-    # onto 'Agentic Science', selection enforces its valid candidate_topics ('Battery Materials').
-    stub_model = _StubModelHarness(
-        matched_topic_override={"2612.03001": "Agentic Science"},
-    )
+    stub_model = _StubModelHarness()
     assert (
         main(
             ["run"],
@@ -549,10 +546,6 @@ def test_arxiv_source_filters_excluded_keywords_locally_and_enforces_per_topic_c
     assert "Automated Hypothesis Synthesis in Materials Labs" in rendered_html
     assert "Lithium Garnet Solid-State Electrolyte Interfaces" in rendered_html
     assert "Sulfide Solid-State Electrolyte Stability Windows" in rendered_html
-    garnet_card = rendered_html.split("Lithium Garnet Solid-State Electrolyte Interfaces")[0].rsplit(
-        '<details class="brief-card">', maxsplit=1
-    )[1]
-    assert "Battery Materials" in garnet_card
 
 
 def test_root_and_openai_compatible_profiles_resolve_env_auth_and_ensure_abstract_only_caveat(

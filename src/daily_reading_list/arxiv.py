@@ -13,6 +13,7 @@ from daily_reading_list.domain import DateWindow, Paper, Topic
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
 _VERSION_SUFFIX_RE = re.compile(r"v\d+$", flags=re.IGNORECASE)
+_MAX_PAGINATION_PAGES = 5
 
 
 def normalize_arxiv_base_id(raw_id: str) -> str:
@@ -65,28 +66,41 @@ class ArxivSource:
     ) -> list[Paper]:
         search_query = build_arxiv_search_query(topic, window)
         has_exclusions = any(kw.strip() for kw in topic.exclude_keywords)
-        source_fetch_limit = (
-            min(max(candidate_limit * 3, candidate_limit + 10), 200)
-            if has_exclusions
-            else candidate_limit
-        )
-        response = self._client.get(
-            ARXIV_API_URL,
-            params={
-                "search_query": search_query,
-                "start": 0,
-                "max_results": source_fetch_limit,
-                "sortBy": "submittedDate",
-                "sortOrder": "descending",
-            },
-        )
-        response.raise_for_status()
-        return self._parse_atom_entries(
-            xml_text=response.text,
-            topic=topic,
-            window=window,
-            candidate_limit=candidate_limit,
-        )
+        page_size = max(candidate_limit * 2, candidate_limit + 10) if has_exclusions else candidate_limit
+
+        collected: list[Paper] = []
+        seen_in_topic: set[str] = set()
+        start_offset = 0
+
+        for _ in range(_MAX_PAGINATION_PAGES):
+            response = self._client.get(
+                ARXIV_API_URL,
+                params={
+                    "search_query": search_query,
+                    "start": start_offset,
+                    "max_results": page_size,
+                    "sortBy": "submittedDate",
+                    "sortOrder": "descending",
+                },
+            )
+            response.raise_for_status()
+            raw_entry_count, page_papers = self._parse_atom_entries(
+                xml_text=response.text,
+                topic=topic,
+                window=window,
+            )
+            for paper in page_papers:
+                if paper.paper_id not in seen_in_topic:
+                    seen_in_topic.add(paper.paper_id)
+                    collected.append(paper)
+                    if len(collected) >= candidate_limit:
+                        return collected
+
+            if not has_exclusions or raw_entry_count < page_size:
+                break
+            start_offset += raw_entry_count
+
+        return collected
 
     def _parse_atom_entries(
         self,
@@ -94,15 +108,15 @@ class ArxivSource:
         xml_text: str,
         topic: Topic,
         window: DateWindow,
-        candidate_limit: int,
-    ) -> list[Paper]:
+    ) -> tuple[int, list[Paper]]:
         root = ET.fromstring(xml_text)
+        entries = root.findall("atom:entry", ATOM_NS)
         lowered_exclusions = [kw.lower() for kw in topic.exclude_keywords if kw.strip()]
         start_utc = window.start.astimezone(UTC)
         end_utc = window.end.astimezone(UTC)
         papers: list[Paper] = []
 
-        for entry in root.findall("atom:entry", ATOM_NS):
+        for entry in entries:
             raw_id = entry.findtext("atom:id", default="", namespaces=ATOM_NS)
             if not raw_id.strip():
                 continue
@@ -122,14 +136,7 @@ class ArxivSource:
             published_dt = datetime.fromisoformat(
                 published_raw.replace("Z", "+00:00")
             ).astimezone(UTC)
-
-            updated_raw = entry.findtext("atom:updated", default="", namespaces=ATOM_NS).strip()
-            updated_dt = (
-                datetime.fromisoformat(updated_raw.replace("Z", "+00:00")).astimezone(UTC)
-                if updated_raw
-                else published_dt
-            )
-            if max(published_dt, updated_dt) < start_utc or published_dt > end_utc:
+            if published_dt < start_utc or published_dt > end_utc:
                 continue
 
             haystack = f"{title}\n{abstract}".lower()
@@ -154,7 +161,5 @@ class ArxivSource:
                     candidate_topics=[topic.name],
                 )
             )
-            if len(papers) >= candidate_limit:
-                break
 
-        return papers
+        return len(entries), papers

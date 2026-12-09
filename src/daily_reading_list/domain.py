@@ -42,26 +42,10 @@ class Paper(BaseModel):
     candidate_topics: list[str]
 
     def to_triage_prompt_dict(self) -> dict[str, Any]:
-        return {
-            "paper_id": self.paper_id,
-            "title": self.title,
-            "authors": self.authors,
-            "published_date": self.published_date.isoformat(),
-            "source": self.source,
-            "candidate_topics": self.candidate_topics,
-            "abstract": self.abstract,
-        }
+        return self.model_dump(mode="json", exclude={"canonical_url"})
 
     def to_summary_prompt_dict(self) -> dict[str, Any]:
-        return {
-            "paper_id": self.paper_id,
-            "title": self.title,
-            "authors": self.authors,
-            "published_date": self.published_date.isoformat(),
-            "source": self.source,
-            "canonical_url": self.canonical_url,
-            "abstract": self.abstract,
-        }
+        return self.model_dump(mode="json", exclude={"candidate_topics"})
 
 
 class PaperTriageAssessment(BaseModel):

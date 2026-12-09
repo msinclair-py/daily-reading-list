@@ -47,23 +47,38 @@ def run_triage_batches(
         output_type=TriageBatchOutput,
         instructions=TRIAGE_INSTRUCTIONS,
     )
-    topics_payload = [topic.to_prompt_dict() for topic in topics]
+    topics_by_name = {topic.name: topic for topic in topics}
     assessments_by_id: dict[str, PaperTriageAssessment] = {}
 
     for start in range(0, len(candidates), batch_size):
         batch = candidates[start : start + batch_size]
-        batch_ids = {paper.paper_id for paper in batch}
+        batch_by_id = {paper.paper_id: paper for paper in batch}
+        eligible_topic_names = {
+            topic_name
+            for paper in batch
+            for topic_name in paper.candidate_topics
+            if topic_name in topics_by_name
+        }
+        batch_topics_payload = [
+            topics_by_name[name].to_prompt_dict()
+            for name in topics_by_name
+            if name in eligible_topic_names
+        ]
         prompt = json.dumps(
             {
-                "topics": topics_payload,
+                "topics": batch_topics_payload,
                 "candidate_papers": [paper.to_triage_prompt_dict() for paper in batch],
             },
             indent=2,
         )
         result = agent.run_sync(prompt)
         for assessment in result.output.assessments:
-            if assessment.paper_id in batch_ids:
-                assessments_by_id[assessment.paper_id] = assessment
+            candidate = batch_by_id.get(assessment.paper_id)
+            if candidate is None:
+                continue
+            if assessment.matched_topic not in candidate.candidate_topics:
+                continue
+            assessments_by_id[assessment.paper_id] = assessment
 
     return assessments_by_id
 

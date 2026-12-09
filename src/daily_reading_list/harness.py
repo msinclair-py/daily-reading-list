@@ -187,17 +187,16 @@ class HarnessRunner:
             assessment = assessments.get(paper.paper_id)
             if assessment is None or assessment.relevance_score < min_relevance_score:
                 continue
-            topic_name = (
-                assessment.matched_topic
-                if assessment.matched_topic in paper.candidate_topics
-                and assessment.matched_topic in topics_by_name
-                else paper.candidate_topics[0]
-            )
+            if (
+                assessment.matched_topic not in paper.candidate_topics
+                or assessment.matched_topic not in topics_by_name
+            ):
+                continue
             scored.append(
                 _SelectedCandidate(
                     paper=paper,
                     assessment=assessment,
-                    matched_topic=topics_by_name[topic_name],
+                    matched_topic=topics_by_name[assessment.matched_topic],
                 )
             )
 
