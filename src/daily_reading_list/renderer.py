@@ -1,0 +1,289 @@
+"""Zero-server, file://-safe static HTML Digest renderer."""
+
+from __future__ import annotations
+
+import html
+
+from daily_reading_list.domain import CuratedPaper, Digest
+
+
+def format_abbreviated_authors(authors: list[str]) -> str:
+    if not authors:
+        return "Unknown Authors"
+    if len(authors) == 1:
+        return authors[0]
+    if len(authors) == 2:
+        return f"{authors[0]}, {authors[1]}"
+    return f"{authors[0]} et al."
+
+
+def format_full_authors(authors: list[str]) -> str:
+    if not authors:
+        return "Unknown Authors"
+    return ", ".join(authors)
+
+
+def _render_paper_card(entry: CuratedPaper) -> str:
+    paper = entry.paper
+    ext = entry.extended_summary
+    title = html.escape(paper.title, quote=True)
+    short_authors = html.escape(format_abbreviated_authors(paper.authors), quote=True)
+    full_authors = html.escape(format_full_authors(paper.authors), quote=True)
+    published = html.escape(paper.published_date.isoformat(), quote=True)
+    source = html.escape(paper.source, quote=True)
+    badge = html.escape(entry.synthesis_basis, quote=True)
+    topic = html.escape(entry.matched_topic, quote=True)
+    score = f"{entry.relevance_score}/10"
+    takeaway = html.escape(entry.brief.takeaway, quote=True)
+    canonical_url = html.escape(paper.canonical_url, quote=True)
+
+    problem = html.escape(ext.problem_and_motivation, quote=True)
+    methodology = html.escape(ext.methodology_and_approach, quote=True)
+    findings = html.escape(ext.key_findings, quote=True)
+    limitations = html.escape(ext.limitations_and_caveats, quote=True)
+    relevance = html.escape(ext.topic_relevance, quote=True)
+
+    return f"""      <details class="brief-card">
+        <summary class="brief-summary">
+          <div class="brief-meta">
+            <span class="topic-pill">{topic}</span>
+            <span class="basis-badge">{badge}</span>
+            <span class="score-badge">Triage {score}</span>
+            <span class="source-meta">{source} &middot; {published}</span>
+          </div>
+          <h2 class="paper-title">{title}</h2>
+          <p class="paper-authors-short">{short_authors}</p>
+          <p class="brief-takeaway">{takeaway}</p>
+          <span class="expand-hint" aria-hidden="true">Click to expand Extended Summary</span>
+        </summary>
+        <div class="extended-summary">
+          <div class="extended-authors">
+            <strong>Authors:</strong> {full_authors}
+          </div>
+          <section class="extended-section">
+            <h3>Problem &amp; Motivation</h3>
+            <p>{problem}</p>
+          </section>
+          <section class="extended-section">
+            <h3>Methodology &amp; Approach</h3>
+            <p>{methodology}</p>
+          </section>
+          <section class="extended-section">
+            <h3>Key Findings</h3>
+            <p>{findings}</p>
+          </section>
+          <section class="extended-section">
+            <h3>Limitations &amp; Caveats</h3>
+            <p>{limitations}</p>
+          </section>
+          <section class="extended-section">
+            <h3>Relevance to {topic}</h3>
+            <p>{relevance}</p>
+          </section>
+          <div class="paper-actions">
+            <a class="visit-paper-button" href="{canonical_url}" target="_blank" rel="noopener noreferrer">Visit Full Paper</a>
+          </div>
+        </div>
+      </details>"""
+
+
+def render_digest_html(digest: Digest) -> str:
+    """Render a self-contained static HTML Digest safe for direct file:// browsing."""
+    date_label = html.escape(digest.digest_date.isoformat(), quote=True)
+    paper_count = len(digest.papers)
+    count_label = f"{paper_count} Paper" if paper_count == 1 else f"{paper_count} Papers"
+
+    if digest.papers:
+        cards_html = "\n".join(_render_paper_card(entry) for entry in digest.papers)
+    else:
+        cards_html = (
+            '      <div class="empty-digest">'
+            "No newly published Papers met Triage thresholds for this Digest edition."
+            "</div>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Daily Reading List Digest &mdash; {date_label}</title>
+  <style>
+    :root {{
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #1d4ed8;
+      --accent-soft: #dbeafe;
+      --badge-bg: #fef3c7;
+      --badge-text: #92400e;
+      --score-bg: #dcfce7;
+      --score-text: #166534;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }}
+    .container {{
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 2.5rem 1.25rem 4rem;
+    }}
+    header.digest-header {{
+      margin-bottom: 2rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1.25rem;
+    }}
+    header.digest-header h1 {{
+      margin: 0 0 0.35rem;
+      font-size: 1.85rem;
+    }}
+    .digest-subtitle {{
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }}
+    .digest-list {{
+      display: flex;
+      flex-direction: column;
+      gap: 1.15rem;
+    }}
+    details.brief-card {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      overflow: hidden;
+    }}
+    summary.brief-summary {{
+      list-style: none;
+      cursor: pointer;
+      padding: 1.35rem 1.5rem;
+    }}
+    summary.brief-summary::-webkit-details-marker {{
+      display: none;
+    }}
+    .brief-meta {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.65rem;
+      font-size: 0.82rem;
+    }}
+    .topic-pill {{
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+      padding: 0.18rem 0.6rem;
+      border-radius: 999px;
+    }}
+    .basis-badge {{
+      background: var(--badge-bg);
+      color: var(--badge-text);
+      font-weight: 600;
+      padding: 0.18rem 0.6rem;
+      border-radius: 999px;
+    }}
+    .score-badge {{
+      background: var(--score-bg);
+      color: var(--score-text);
+      font-weight: 600;
+      padding: 0.18rem 0.6rem;
+      border-radius: 999px;
+    }}
+    .source-meta {{
+      color: var(--muted);
+      margin-left: auto;
+    }}
+    .paper-title {{
+      margin: 0 0 0.3rem;
+      font-size: 1.22rem;
+      line-height: 1.35;
+    }}
+    .paper-authors-short {{
+      margin: 0 0 0.75rem;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }}
+    .brief-takeaway {{
+      margin: 0 0 0.65rem;
+      font-size: 0.98rem;
+    }}
+    .expand-hint {{
+      display: inline-block;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--accent);
+    }}
+    details[open] .expand-hint {{
+      display: none;
+    }}
+    .extended-summary {{
+      border-top: 1px solid var(--border);
+      padding: 1.25rem 1.5rem 1.5rem;
+      background: #fcfdff;
+    }}
+    .extended-authors {{
+      margin-bottom: 1rem;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }}
+    .extended-section {{
+      margin-bottom: 0.95rem;
+    }}
+    .extended-section h3 {{
+      margin: 0 0 0.2rem;
+      font-size: 0.92rem;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--muted);
+    }}
+    .extended-section p {{
+      margin: 0;
+      font-size: 0.95rem;
+    }}
+    .paper-actions {{
+      margin-top: 1.2rem;
+      display: flex;
+      gap: 0.75rem;
+    }}
+    .visit-paper-button {{
+      display: inline-block;
+      background: var(--accent);
+      color: #ffffff;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.9rem;
+      padding: 0.5rem 1rem;
+      border-radius: 8px;
+    }}
+    .empty-digest {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 2rem;
+      text-align: center;
+      color: var(--muted);
+    }}
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header class="digest-header">
+      <h1>Daily Reading List Digest</h1>
+      <p class="digest-subtitle">{date_label} &middot; {count_label}</p>
+    </header>
+    <div class="digest-list">
+{cards_html}
+    </div>
+  </main>
+</body>
+</html>
+"""

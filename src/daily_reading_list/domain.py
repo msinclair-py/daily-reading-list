@@ -1,0 +1,91 @@
+"""Domain concepts aligned with GLOSSARY.md."""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class Topic(BaseModel):
+    """A named research interest pairing search keywords/exclusions with natural-language intent."""
+
+    name: str = Field(min_length=1)
+    intent: str = Field(min_length=1)
+    keywords: list[str] = Field(min_length=1)
+    exclude_keywords: list[str] = Field(default_factory=list)
+
+
+class Paper(BaseModel):
+    """A distinct scholarly work discovered from a Source."""
+
+    paper_id: str
+    title: str
+    authors: list[str]
+    published_date: date
+    source: str
+    abstract: str
+    canonical_url: str
+    candidate_topics: list[str]
+
+
+class PaperTriageAssessment(BaseModel):
+    """Relevance assessment for a single candidate Paper during Triage."""
+
+    paper_id: str
+    relevance_score: int = Field(ge=1, le=10)
+    matched_topic: str
+    rationale: str
+
+
+class TriageBatchOutput(BaseModel):
+    """Structured output returned by a batched Triage agent call."""
+
+    assessments: list[PaperTriageAssessment]
+
+
+class Brief(BaseModel):
+    """Concise top-level summary of a Paper shown on a Digest splash view."""
+
+    takeaway: str = Field(min_length=1)
+
+
+class ExtendedSummary(BaseModel):
+    """In-depth structured synthesis of a Paper revealed when expanding a Brief."""
+
+    problem_and_motivation: str = Field(min_length=1)
+    methodology_and_approach: str = Field(min_length=1)
+    key_findings: str = Field(min_length=1)
+    limitations_and_caveats: str = Field(min_length=1)
+    topic_relevance: str = Field(min_length=1)
+
+
+class PaperSynthesis(BaseModel):
+    """Combined Brief and Extended Summary returned by an isolated single-Paper Summarizer run."""
+
+    brief: Brief
+    extended_summary: ExtendedSummary
+
+
+SynthesisBasis = Literal["Abstract Only"]
+
+
+class CuratedPaper(BaseModel):
+    """A Paper selected by Triage and synthesized for inclusion in a Digest."""
+
+    paper: Paper
+    matched_topic: str
+    relevance_score: int = Field(ge=1, le=10)
+    triage_rationale: str
+    synthesis_basis: SynthesisBasis = "Abstract Only"
+    brief: Brief
+    extended_summary: ExtendedSummary
+
+
+class Digest(BaseModel):
+    """An immutable, dated daily edition of curated Papers selected and summarized for the reader."""
+
+    digest_date: date
+    generated_at: datetime
+    papers: list[CuratedPaper]

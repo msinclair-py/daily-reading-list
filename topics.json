@@ -1,0 +1,37 @@
+{
+  "settings": {
+    "max_papers_per_digest": 12,
+    "min_relevance_score": 7,
+    "per_source_candidate_limit": 50,
+    "triage_batch_size": 18,
+    "initial_lookback_days": 2
+  },
+  "topics": [
+    {
+      "name": "Agentic Scientific Workflows",
+      "intent": "Research on LLM-driven autonomous or staged scientific workflows, literature synthesis, tool-augmented hypothesis testing, and reliable structured evaluation in science and engineering.",
+      "keywords": [
+        "scientific workflow",
+        "autonomous research agent",
+        "literature synthesis"
+      ],
+      "exclude_keywords": [
+        "cryptocurrency",
+        "ad bidding"
+      ]
+    },
+    {
+      "name": "Generative Molecular & Materials Design",
+      "intent": "Generative modeling, flow matching, diffusion models, and active learning applied to molecular discovery, protein design, or crystalline materials.",
+      "keywords": [
+        "molecular generation",
+        "protein design",
+        "flow matching materials"
+      ],
+      "exclude_keywords": [
+        "video generation",
+        "text-to-image advertising"
+      ]
+    }
+  ]
+}
