@@ -8,7 +8,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
-from pydantic_ai.models import Model
 
 from daily_reading_list.agents import summarize_paper_abstract, triage_papers
 from daily_reading_list.arxiv import ArxivSource
@@ -55,23 +54,11 @@ class HarnessRunner:
 
         topics_config = load_topics_config(self._workspace_dir / "topics.json")
         models_config = load_models_config(self._workspace_dir / "models.json")
-        resolved_models: dict[str, Model] = {}
-        for profile_name in (
-            models_config.triage_profile_name,
-            models_config.summarizer_profile_name,
-        ):
-            if profile_name not in resolved_models:
-                stage_profile = models_config.profiles[profile_name]
-                api_key = stage_profile.resolve_api_key(
-                    self._env,
-                    alcf_token_resolver=self._alcf_token_resolver,
-                )
-                resolved_models[profile_name] = self._model_resolver(stage_profile, api_key)
-
-        triage_profile = models_config.get_triage_profile()
-        summarizer_profile = models_config.get_summarizer_profile()
-        triage_model = resolved_models[models_config.triage_profile_name]
-        summarizer_model = resolved_models[models_config.summarizer_profile_name]
+        triage_stage, summarizer_stage = models_config.resolve_stage_models(
+            env=self._env,
+            model_resolver=self._model_resolver,
+            alcf_token_resolver=self._alcf_token_resolver,
+        )
 
         settings = topics_config.settings
         store = SqliteDigestStore(self._workspace_dir / "data" / "digests.sqlite3")
@@ -95,8 +82,7 @@ class HarnessRunner:
             settings.max_papers_per_digest - store.count_digest_papers(digest_date),
         )
         scored_ids, selected_papers = triage_papers(
-            model=triage_model,
-            profile=triage_profile,
+            stage_model=triage_stage,
             topics=topics_config.topics,
             candidates=unseen_candidates,
             batch_size=settings.triage_batch_size,
@@ -109,8 +95,7 @@ class HarnessRunner:
                 paper=selected.paper,
                 assessment=selected.assessment,
                 synthesis=summarize_paper_abstract(
-                    model=summarizer_model,
-                    profile=summarizer_profile,
+                    stage_model=summarizer_stage,
                     paper=selected.paper,
                     matched_topic=selected.matched_topic,
                 ),

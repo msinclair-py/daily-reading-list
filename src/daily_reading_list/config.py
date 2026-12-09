@@ -1,14 +1,11 @@
-"""Secret-free JSON configuration schemas and runtime model resolution."""
+"""Secret-free JSON configuration schemas and runtime stage model resolution."""
 
 from __future__ import annotations
 
-import importlib
-import os
-import shutil
-import subprocess
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Literal, Self, TypeVar
+from typing import Literal, Self, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_ai.models import Model
@@ -22,167 +19,41 @@ from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 
+from daily_reading_list.auth import (
+    AlcfAuthenticationError,
+    AlcfGlobusAuthConfig,
+    AlcfTokenResolver,
+    AuthConfig,
+    EnvAuthConfig,
+    NoAuthConfig,
+    resolve_alcf_globus_token,
+)
 from daily_reading_list.domain import Topic
 
 ProviderType = Literal["openai", "anthropic", "google-gla", "openai_compatible"]
 StructuredOutputStrategy = Literal["auto", "native", "tool", "prompted"]
-AlcfTokenResolver = Callable[[str], str]
 _OutputModelT = TypeVar("_OutputModelT", bound=BaseModel)
 
-_EXPIRED_SESSION_MARKERS = (
-    "invalid_grant",
-    "expired",
-    "refresh",
-    "re-authenticate",
-    "reauthenticate",
-    "login",
-    "not logged in",
-    "no tokens",
-    "identitymismatch",
-    "identity mismatch",
-)
-
-
-class AlcfAuthenticationError(RuntimeError):
-    """Raised when `alcf_globus` runtime bearer token resolution fails or requires re-login."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        service: str,
-        session_expired: bool,
-    ) -> None:
-        self.service = service
-        self.session_expired = session_expired
-        self.remediation_command = f"alcf-tokens login {service}"
-        super().__init__(message)
-
-
-def _is_expired_globus_session(detail: str) -> bool:
-    lowered = detail.lower()
-    return any(marker in lowered for marker in _EXPIRED_SESSION_MARKERS)
-
-
-def _load_alcf_python_token_getter() -> Callable[[str], object] | None:
-    for module_name in ("alcf_tokens.auth", "alcf_tokens"):
-        try:
-            module = importlib.import_module(module_name)
-        except ImportError:
-            continue
-        getter = getattr(module, "get_access_token", None)
-        if callable(getter):
-            return getter  # type: ignore[no-any-return]
-    return None
-
-
-def resolve_alcf_globus_token(
-    service: str = "inference",
-    *,
-    env: Mapping[str, str] | None = None,
-) -> str:
-    """Resolve and auto-refresh an ALCF Globus bearer token via Python API or CLI fallback."""
-    normalized_service = service.strip() or "inference"
-    remediation = f"alcf-tokens login {normalized_service}"
-
-    python_getter = _load_alcf_python_token_getter()
-    if python_getter is not None:
-        try:
-            raw_token = python_getter(normalized_service)
-        except Exception as exc:
-            detail = f"{type(exc).__name__}: {exc}"
-            expired = _is_expired_globus_session(detail)
-            msg = (
-                f"ALCF Globus token resolution failed for service '{normalized_service}' ({detail}). "
-                f"Run `{remediation}` to authenticate."
-            )
-            raise AlcfAuthenticationError(
-                msg,
-                service=normalized_service,
-                session_expired=expired,
-            ) from exc
-
-        token = raw_token.strip() if isinstance(raw_token, str) else ""
-        if not token:
-            msg = (
-                f"`alcf_tokens` returned an empty access token for service '{normalized_service}'. "
-                f"Run `{remediation}` to refresh your Globus session."
-            )
-            raise AlcfAuthenticationError(
-                msg,
-                service=normalized_service,
-                session_expired=True,
-            )
-        return token
-
-    search_path = (
-        env["PATH"]
-        if (env is not None and "PATH" in env)
-        else os.environ.get("PATH")
-    )
-    cli_binary = shutil.which("alcf-tokens", path=search_path)
-    if cli_binary is None:
-        msg = (
-            f"Unable to resolve ALCF Globus token for service '{normalized_service}': "
-            "neither the `alcf_tokens` Python package nor the `alcf-tokens` CLI was found. "
-            f"Install `alcf-tokens` and run `{remediation}`."
-        )
-        raise AlcfAuthenticationError(
-            msg,
-            service=normalized_service,
-            session_expired=False,
-        )
-
-    effective_env = dict(os.environ) if env is None else {**os.environ, **env}
-    try:
-        completed = subprocess.run(
-            [cli_binary, "get-token", normalized_service],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=effective_env,
-            timeout=30.0,
-        )
-    except subprocess.TimeoutExpired as exc:
-        msg = (
-            f"`alcf-tokens get-token {normalized_service}` timed out after 30s. "
-            f"Verify network connectivity or run `{remediation}`."
-        )
-        raise AlcfAuthenticationError(
-            msg,
-            service=normalized_service,
-            session_expired=False,
-        ) from exc
-
-    if completed.returncode != 0:
-        detail = (
-            completed.stderr.strip()
-            or completed.stdout.strip()
-            or f"exit code {completed.returncode}"
-        )
-        expired = _is_expired_globus_session(detail)
-        msg = (
-            f"`alcf-tokens get-token {normalized_service}` failed ({detail}). "
-            f"Run `{remediation}` to re-authenticate."
-        )
-        raise AlcfAuthenticationError(
-            msg,
-            service=normalized_service,
-            session_expired=expired,
-        )
-
-    token = completed.stdout.strip()
-    if not token:
-        msg = (
-            f"`alcf-tokens get-token {normalized_service}` returned an empty token. "
-            f"Run `{remediation}` to re-authenticate."
-        )
-        raise AlcfAuthenticationError(
-            msg,
-            service=normalized_service,
-            session_expired=True,
-        )
-    return token
+__all__ = [
+    "AlcfAuthenticationError",
+    "AlcfGlobusAuthConfig",
+    "AlcfTokenResolver",
+    "AuthConfig",
+    "CurationSettings",
+    "EnvAuthConfig",
+    "ModelProfile",
+    "ModelResolver",
+    "ModelsConfig",
+    "NoAuthConfig",
+    "ProviderType",
+    "ResolvedStageModel",
+    "StructuredOutputStrategy",
+    "TopicsConfig",
+    "build_default_model",
+    "load_models_config",
+    "load_topics_config",
+    "resolve_alcf_globus_token",
+]
 
 
 class CurationSettings(BaseModel):
@@ -206,27 +77,6 @@ class TopicsConfig(BaseModel):
     topics: list[Topic] = Field(min_length=1)
 
 
-class EnvAuthConfig(BaseModel):
-    """Environment-variable authentication strategy."""
-
-    model_config = ConfigDict(frozen=True)
-
-    type: Literal["env"] = "env"
-    env_var: str = Field(min_length=1)
-
-
-class AlcfGlobusAuthConfig(BaseModel):
-    """Dynamic ALCF Globus token authentication strategy via `alcf-tokens`."""
-
-    model_config = ConfigDict(frozen=True)
-
-    type: Literal["alcf_globus"] = "alcf_globus"
-    service: str = Field(default="inference", min_length=1)
-
-
-AuthConfig = Annotated[EnvAuthConfig | AlcfGlobusAuthConfig, Field(discriminator="type")]
-
-
 class ModelProfile(BaseModel):
     """Named model endpoint profile across cloud and OpenAI-compatible inference servers."""
 
@@ -237,12 +87,18 @@ class ModelProfile(BaseModel):
     base_url: str | None = None
     structured_output_mode: StructuredOutputStrategy = "auto"
     supports_tools: bool = True
-    auth: AuthConfig
+    auth: AuthConfig = Field(default_factory=NoAuthConfig)
 
     @model_validator(mode="after")
     def _validate_profile_constraints(self) -> Self:
         if self.provider == "openai_compatible" and not (self.base_url and self.base_url.strip()):
             msg = f"Model profile '{self.model}' with provider 'openai_compatible' requires 'base_url'."
+            raise ValueError(msg)
+        if isinstance(self.auth, NoAuthConfig) and self.provider != "openai_compatible":
+            msg = (
+                f"Model profile '{self.model}' with provider '{self.provider}' "
+                "requires explicit 'auth' configuration."
+            )
             raise ValueError(msg)
         if not self.supports_tools and self.structured_output_mode == "tool":
             msg = (
@@ -252,27 +108,33 @@ class ModelProfile(BaseModel):
             raise ValueError(msg)
         return self
 
+    @property
+    def _effective_structured_output_mode(self) -> StructuredOutputStrategy:
+        if self.structured_output_mode == "auto" and not self.supports_tools:
+            return "prompted"
+        return self.structured_output_mode
+
     def to_pydantic_ai_profile(self) -> PydanticAIModelProfile:
         """Build pydantic-ai capability and structured-output overrides for this profile."""
         overrides: PydanticAIModelProfile = {
             "supports_tools": self.supports_tools,
         }
-        if self.structured_output_mode == "native":
+        effective_mode = self._effective_structured_output_mode
+        if effective_mode == "native":
             overrides["default_structured_output_mode"] = "native"
             overrides["supports_json_schema_output"] = True
-        elif self.structured_output_mode == "tool":
-            overrides["default_structured_output_mode"] = "tool"
-        elif self.structured_output_mode == "prompted" or not self.supports_tools:
-            overrides["default_structured_output_mode"] = "prompted"
+        elif effective_mode in ("tool", "prompted"):
+            overrides["default_structured_output_mode"] = effective_mode
         return overrides
 
     def resolve_output_type(self, schema_type: type[_OutputModelT]) -> OutputSpec[_OutputModelT]:
         """Wrap an Agent structured output schema according to this profile's strategy."""
-        if self.structured_output_mode == "tool":
+        effective_mode = self._effective_structured_output_mode
+        if effective_mode == "tool":
             return ToolOutput(schema_type)
-        if self.structured_output_mode == "native":
+        if effective_mode == "native":
             return NativeOutput(schema_type)
-        if self.structured_output_mode == "prompted" or not self.supports_tools:
+        if effective_mode == "prompted":
             return PromptedOutput(schema_type)
         return schema_type
 
@@ -282,31 +144,11 @@ class ModelProfile(BaseModel):
         *,
         alcf_token_resolver: AlcfTokenResolver | None = None,
     ) -> str:
-        if isinstance(self.auth, AlcfGlobusAuthConfig):
-            service = self.auth.service.strip() or "inference"
-            if alcf_token_resolver is not None:
-                resolved = alcf_token_resolver(service).strip()
-                if not resolved:
-                    msg = (
-                        f"ALCF token resolver returned an empty token for service '{service}'. "
-                        f"Run `alcf-tokens login {service}` to re-authenticate."
-                    )
-                    raise AlcfAuthenticationError(
-                        msg,
-                        service=service,
-                        session_expired=True,
-                    )
-                return resolved
-            return resolve_alcf_globus_token(service, env=env)
-        env_var = self.auth.env_var
-        value = env.get(env_var, "").strip()
-        if not value:
-            msg = (
-                f"Missing required environment variable '{env_var}' "
-                f"for model profile ({self.provider}:{self.model})."
-            )
-            raise RuntimeError(msg)
-        return value
+        return self.auth.resolve_credential(
+            env,
+            alcf_token_resolver=alcf_token_resolver,
+            profile_label=f"{self.provider}:{self.model}",
+        )
 
     def build_model(self, api_key: str) -> Model:
         profile_overrides = self.to_pydantic_ai_profile()
@@ -315,7 +157,7 @@ class ModelProfile(BaseModel):
             compatible_provider = OpenAICompatibleProvider(
                 "openai_compatible",
                 base_url=self.base_url,
-                api_key=api_key,
+                api_key=api_key or None,
             )
             return OpenAIChatModel(
                 self.model,
@@ -345,6 +187,20 @@ class ModelProfile(BaseModel):
         )
 
 
+ModelResolver = Callable[[ModelProfile, str], Model]
+
+
+@dataclass(frozen=True)
+class ResolvedStageModel:
+    """Pairs a resolved pydantic-ai Model with its governing ModelProfile for a pipeline stage."""
+
+    profile: ModelProfile
+    model: Model
+
+    def output_type(self, schema_type: type[_OutputModelT]) -> OutputSpec[_OutputModelT]:
+        return self.profile.resolve_output_type(schema_type)
+
+
 class ModelsConfig(BaseModel):
     """Root models.json configuration selecting default and per-stage model profiles."""
 
@@ -370,25 +226,32 @@ class ModelsConfig(BaseModel):
             raise ValueError(msg)
         return self
 
-    @property
-    def triage_profile_name(self) -> str:
-        return self.triage_profile or self.active_profile
-
-    @property
-    def summarizer_profile_name(self) -> str:
-        return self.summarizer_profile or self.active_profile
-
     def get_active_profile(self) -> ModelProfile:
         return self.profiles[self.active_profile]
 
-    def get_triage_profile(self) -> ModelProfile:
-        return self.profiles[self.triage_profile_name]
-
-    def get_summarizer_profile(self) -> ModelProfile:
-        return self.profiles[self.summarizer_profile_name]
-
-
-ModelResolver = Callable[[ModelProfile, str], Model]
+    def resolve_stage_models(
+        self,
+        *,
+        env: Mapping[str, str],
+        model_resolver: ModelResolver,
+        alcf_token_resolver: AlcfTokenResolver | None = None,
+    ) -> tuple[ResolvedStageModel, ResolvedStageModel]:
+        """Resolve runtime credentials and Models for Triage and Summarizer stages."""
+        triage_name = self.triage_profile or self.active_profile
+        summarizer_name = self.summarizer_profile or self.active_profile
+        resolved_by_name: dict[str, ResolvedStageModel] = {}
+        for profile_name in (triage_name, summarizer_name):
+            if profile_name not in resolved_by_name:
+                profile = self.profiles[profile_name]
+                api_key = profile.resolve_api_key(
+                    env,
+                    alcf_token_resolver=alcf_token_resolver,
+                )
+                resolved_by_name[profile_name] = ResolvedStageModel(
+                    profile=profile,
+                    model=model_resolver(profile, api_key),
+                )
+        return resolved_by_name[triage_name], resolved_by_name[summarizer_name]
 
 
 def load_topics_config(path: Path) -> TopicsConfig:

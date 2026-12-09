@@ -95,42 +95,97 @@ def _write_workspace(
     (workspace_dir / "models.json").write_text(json.dumps(models_config), encoding="utf-8")
 
 
+@dataclass(frozen=True)
+class _ResolvedProfileCall:
+    provider: str
+    model: str
+    base_url: str | None
+    api_key: str
+
+
+@dataclass(frozen=True)
+class _ObservedStageCall:
+    stage: str
+    provider: str
+    model: str
+    output_mode: str
+    output_tool_count: int
+    function_tool_count: int
+    has_schema_prompt: bool
+
+
 @dataclass
 class _RecordingModelAdapter:
-    resolved: list[tuple[str, str, str | None, str]] = field(default_factory=list)
-    stage_invocations: list[tuple[str, str, str]] = field(default_factory=list)
+    inject_malformed_first_prompted_triage: bool = False
+    malformed_prompted_triage_injected: bool = False
+    resolved: list[_ResolvedProfileCall] = field(default_factory=list)
+    stage_calls: list[_ObservedStageCall] = field(default_factory=list)
 
     def resolve(self, profile: ModelProfile, api_key: str) -> Model:
-        self.resolved.append((profile.provider, profile.model, profile.base_url, api_key))
+        self.resolved.append(
+            _ResolvedProfileCall(
+                provider=profile.provider,
+                model=profile.model,
+                base_url=profile.base_url,
+                api_key=api_key,
+            )
+        )
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             prompt_data = json.loads(_extract_initial_user_prompt(messages))
-            if "candidate_papers" in prompt_data:
-                self.stage_invocations.append(("triage", profile.provider, profile.model))
+            stage = "triage" if "candidate_papers" in prompt_data else "summarizer"
+            output_mode = info.model_request_parameters.output_mode
+            has_schema_prompt = bool(
+                info.instructions and "Always respond with a JSON object" in info.instructions
+            )
+            if len(messages) == 1:
+                self.stage_calls.append(
+                    _ObservedStageCall(
+                        stage=stage,
+                        provider=profile.provider,
+                        model=profile.model,
+                        output_mode=output_mode,
+                        output_tool_count=len(info.output_tools),
+                        function_tool_count=len(info.function_tools),
+                        has_schema_prompt=has_schema_prompt,
+                    )
+                )
+
+            if stage == "triage":
+                if (
+                    self.inject_malformed_first_prompted_triage
+                    and output_mode == "prompted"
+                    and not self.malformed_prompted_triage_injected
+                ):
+                    self.malformed_prompted_triage_injected = True
+                    return ModelResponse(parts=[TextPart(content="not valid json yet")])
+
                 payload: dict[str, Any] = {
                     "assessments": [
                         {
                             "paper_id": item["paper_id"],
                             "relevance_score": 9,
                             "matched_topic": item["candidate_topics"][0],
-                            "rationale": f"Scored by {profile.provider}:{profile.model}.",
+                            "rationale": (
+                                f"Scored by {profile.provider}:{profile.model} ({output_mode})."
+                            ),
                         }
                         for item in prompt_data["candidate_papers"]
                     ]
                 }
             else:
                 paper = prompt_data["paper"]
-                self.stage_invocations.append(("summarizer", profile.provider, profile.model))
                 payload = {
                     "brief": {
                         "takeaway": (
-                            f"Synthesized {paper['title']} via {profile.provider}:{profile.model}."
+                            f"Synthesized {paper['title']} via "
+                            f"{profile.provider}:{profile.model} ({output_mode})."
                         )
                     },
                     "extended_summary": {
                         "problem_and_motivation": "Cross-facility inference portability.",
                         "methodology_and_approach": "Declarative model profile routing.",
-                        "key_findings": "Switches providers cleanly via models.json.",
+                        "key_findings": "Switches providers and output modes cleanly.",
                         "limitations_and_caveats": "Synthesized from Abstract Only.",
                         "topic_relevance": "Core Scientific Foundation Models workflow.",
                     },
@@ -140,9 +195,10 @@ class _RecordingModelAdapter:
                 return ModelResponse(
                     parts=[ToolCallPart(tool_name=info.output_tools[0].name, args=payload)]
                 )
-            return ModelResponse(parts=[TextPart(content=json.dumps(payload))])
+            fenced = f"```json\n{json.dumps(payload)}\n```"
+            return ModelResponse(parts=[TextPart(content=fenced)])
 
-        return FunctionModel(respond)
+        return FunctionModel(respond, profile=profile.to_pydantic_ai_profile())
 
 
 def test_starter_models_json_and_active_profile_switching_across_all_providers(
@@ -169,9 +225,10 @@ def test_starter_models_json_and_active_profile_switching_across_all_providers(
     ]
     assert len(alcf_profiles) >= 1
 
-    # Real pydantic-ai Model construction across all four supported provider types
+    # Real pydantic-ai Model construction across all starter profiles without deprecated model IDs
     for profile in starter.profiles.values():
         built = build_default_model(profile, "ephemeral-credential")
+        assert built.profile.get("deprecation") is None
         if profile.provider == "openai":
             assert isinstance(built, OpenAIChatModel)
             assert built.system == "openai"
@@ -185,7 +242,25 @@ def test_starter_models_json_and_active_profile_switching_across_all_providers(
             assert isinstance(built, OpenAIChatModel)
             assert built.system == "openai_compatible"
 
-    # Switching active_profile in models.json drives end-to-end CLI execution across all 4 providers
+    # Commercial cloud providers still require explicit auth configuration
+    with pytest.raises(ValidationError, match="requires explicit 'auth'"):
+        ModelProfile.model_validate({"provider": "openai", "model": "gpt-4o-mini"})
+
+    # Keyless local Ollama (`openai_compatible` without env vars) builds and runs cleanly
+    ollama_built = build_default_model(
+        ModelProfile.model_validate(
+            {
+                "provider": "openai_compatible",
+                "model": "llama3.3:70b",
+                "base_url": "http://localhost:11434/v1",
+            }
+        ),
+        "",
+    )
+    assert isinstance(ollama_built, OpenAIChatModel)
+    assert ollama_built.system == "openai_compatible"
+
+    # Switching active_profile in models.json drives end-to-end CLI execution across cloud & custom URLs
     shared_profiles: dict[str, Any] = {
         "openai-cloud": {
             "provider": "openai",
@@ -194,19 +269,24 @@ def test_starter_models_json_and_active_profile_switching_across_all_providers(
         },
         "anthropic-cloud": {
             "provider": "anthropic",
-            "model": "claude-sonnet-4-5",
+            "model": "claude-sonnet-5-5",
             "auth": {"type": "env", "env_var": "ANTHROPIC_API_KEY"},
         },
         "gemini-cloud": {
             "provider": "google-gla",
-            "model": "gemini-2.5-flash",
+            "model": "gemini-3.5-flash",
             "auth": {"type": "env", "env_var": "GEMINI_API_KEY"},
         },
-        "custom-vllm": {
+        "custom-openrouter": {
             "provider": "openai_compatible",
             "model": "meta-llama/Llama-3.3-70B-Instruct",
             "base_url": "https://openrouter.ai/api/v1",
             "auth": {"type": "env", "env_var": "OPENROUTER_API_KEY"},
+        },
+        "local-ollama": {
+            "provider": "openai_compatible",
+            "model": "llama3.3:70b",
+            "base_url": "http://localhost:11434/v1",
         },
     }
     env = {
@@ -216,21 +296,39 @@ def test_starter_models_json_and_active_profile_switching_across_all_providers(
         "OPENROUTER_API_KEY": "or-compat-live",
     }
     expected_resolutions = [
-        ("openai-cloud", ("openai", "gpt-4o-mini", None, "sk-openai-live")),
-        ("anthropic-cloud", ("anthropic", "claude-sonnet-4-5", None, "sk-ant-live")),
-        ("gemini-cloud", ("google-gla", "gemini-2.5-flash", None, "gk-gemini-live")),
         (
-            "custom-vllm",
-            (
+            "openai-cloud",
+            _ResolvedProfileCall("openai", "gpt-4o-mini", None, "sk-openai-live"),
+        ),
+        (
+            "anthropic-cloud",
+            _ResolvedProfileCall("anthropic", "claude-sonnet-5-5", None, "sk-ant-live"),
+        ),
+        (
+            "gemini-cloud",
+            _ResolvedProfileCall("google-gla", "gemini-3.5-flash", None, "gk-gemini-live"),
+        ),
+        (
+            "custom-openrouter",
+            _ResolvedProfileCall(
                 "openai_compatible",
                 "meta-llama/Llama-3.3-70B-Instruct",
                 "https://openrouter.ai/api/v1",
                 "or-compat-live",
             ),
         ),
+        (
+            "local-ollama",
+            _ResolvedProfileCall(
+                "openai_compatible",
+                "llama3.3:70b",
+                "http://localhost:11434/v1",
+                "",
+            ),
+        ),
     ]
 
-    for idx, (active_name, expected_tuple) in enumerate(expected_resolutions, start=1):
+    for idx, (active_name, expected_call) in enumerate(expected_resolutions, start=1):
         ws = tmp_path / active_name
         _write_workspace(
             ws,
@@ -252,14 +350,14 @@ def test_starter_models_json_and_active_profile_switching_across_all_providers(
             clock=lambda: FIXED_NOW,
         )
         assert main(("run",), runner=runner) == 0
-        assert adapter.resolved == [expected_tuple]
-        assert adapter.stage_invocations == [
-            ("triage", expected_tuple[0], expected_tuple[1]),
-            ("summarizer", expected_tuple[0], expected_tuple[1]),
+        assert adapter.resolved == [expected_call]
+        assert [(c.stage, c.provider, c.model) for c in adapter.stage_calls] == [
+            ("triage", expected_call.provider, expected_call.model),
+            ("summarizer", expected_call.provider, expected_call.model),
         ]
         rendered_html = (ws / "output" / "index.html").read_text(encoding="utf-8")
         assert f"Synthesized Provider Portability Benchmark {active_name}" in rendered_html
-        assert f"{expected_tuple[0]}:{expected_tuple[1]}" in rendered_html
+        assert f"{expected_call.provider}:{expected_call.model}" in rendered_html
 
 
 def test_per_stage_profile_overrides_route_triage_and_summarizer_with_active_profile_fallback(
@@ -273,12 +371,12 @@ def test_per_stage_profile_overrides_route_triage_and_summarizer_with_active_pro
         },
         "fast-gemini-triage": {
             "provider": "google-gla",
-            "model": "gemini-2.5-flash",
+            "model": "gemini-3.5-flash",
             "auth": {"type": "env", "env_var": "GEMINI_API_KEY"},
         },
         "deep-anthropic-summarizer": {
             "provider": "anthropic",
-            "model": "claude-sonnet-4-5",
+            "model": "claude-sonnet-5-5",
             "auth": {"type": "env", "env_var": "ANTHROPIC_API_KEY"},
         },
     }
@@ -312,15 +410,15 @@ def test_per_stage_profile_overrides_route_triage_and_summarizer_with_active_pro
     )
     assert main(("run",), runner=both_runner) == 0
     assert both_adapter.resolved == [
-        ("google-gla", "gemini-2.5-flash", None, "gk-fast"),
-        ("anthropic", "claude-sonnet-4-5", None, "sk-ant-deep"),
+        _ResolvedProfileCall("google-gla", "gemini-3.5-flash", None, "gk-fast"),
+        _ResolvedProfileCall("anthropic", "claude-sonnet-5-5", None, "sk-ant-deep"),
     ]
-    assert both_adapter.stage_invocations == [
-        ("triage", "google-gla", "gemini-2.5-flash"),
-        ("summarizer", "anthropic", "claude-sonnet-4-5"),
+    assert [(c.stage, c.provider, c.model) for c in both_adapter.stage_calls] == [
+        ("triage", "google-gla", "gemini-3.5-flash"),
+        ("summarizer", "anthropic", "claude-sonnet-5-5"),
     ]
     both_html = (ws_both / "output" / "index.html").read_text(encoding="utf-8")
-    assert "Synthesized Split-Stage Scientific Synthesis via anthropic:claude-sonnet-4-5." in both_html
+    assert "Synthesized Split-Stage Scientific Synthesis via anthropic:claude-sonnet-5-5" in both_html
 
     # Case 2: Only summarizer_profile overridden -> Triage falls back cleanly to active_profile
     ws_partial = tmp_path / "summarizer_only"
@@ -344,9 +442,9 @@ def test_per_stage_profile_overrides_route_triage_and_summarizer_with_active_pro
         clock=lambda: FIXED_NOW,
     )
     assert main(("run",), runner=partial_runner) == 0
-    assert partial_adapter.stage_invocations == [
+    assert [(c.stage, c.provider, c.model) for c in partial_adapter.stage_calls] == [
         ("triage", "openai", "gpt-4o-mini"),
-        ("summarizer", "anthropic", "claude-sonnet-4-5"),
+        ("summarizer", "anthropic", "claude-sonnet-5-5"),
     ]
 
     # Case 3: Unknown stage override profile name fails config validation immediately
@@ -393,7 +491,7 @@ def test_alcf_globus_auth_resolves_python_interface_cli_fallback_rotation_and_ex
     ws_python = tmp_path / "alcf_python"
     _write_workspace(ws_python, models_config=alcf_models_doc)
 
-    active_globus_token = {"value": "globus-bearer-hour-00"}
+    token_behavior: dict[str, Any] = {"value": "globus-bearer-hour-00", "error": None}
     requested_services: list[str] = []
 
     fake_pkg = types.ModuleType("alcf_tokens")
@@ -401,7 +499,9 @@ def test_alcf_globus_auth_resolves_python_interface_cli_fallback_rotation_and_ex
 
     def fake_get_access_token(service: str) -> str:
         requested_services.append(service)
-        return active_globus_token["value"]
+        if token_behavior["error"] is not None:
+            raise token_behavior["error"]
+        return str(token_behavior["value"])
 
     fake_auth.get_access_token = fake_get_access_token  # type: ignore[attr-defined]
     fake_pkg.auth = fake_auth  # type: ignore[attr-defined]
@@ -441,18 +541,37 @@ def test_alcf_globus_auth_resolves_python_interface_cli_fallback_rotation_and_ex
     )
 
     assert main(("run",), runner=py_runner) == 0
-    active_globus_token["value"] = "globus-bearer-hour-49-rotated"
+    token_behavior["value"] = "globus-bearer-hour-49-rotated"
     current_time["now"] = FIXED_NOW + timedelta(hours=49)
     assert main(("run",), runner=py_runner) == 0
 
     assert requested_services == ["inference", "inference"]
-    assert [token for _, _, _, token in py_adapter.resolved] == [
+    assert [call.api_key for call in py_adapter.resolved] == [
         "globus-bearer-hour-00",
         "globus-bearer-hour-49-rotated",
     ]
     assert "ALCF Sophia Study #2" in (ws_python / "output" / "index.html").read_text(
         encoding="utf-8"
     )
+
+    # 30-day Globus session_policy GARE via Python API classifies as session_expired=True,
+    # whereas a transient ConnectionError inside refresh_token.py classifies as session_expired=False.
+    class AuthorizationRequired(Exception):
+        pass
+
+    token_behavior["error"] = AuthorizationRequired(
+        "Globus GARE: session_required_policies unsatisfied"
+    )
+    with pytest.raises(AlcfAuthenticationError, match="alcf-tokens login inference") as gare_exc:
+        main(("run",), runner=py_runner)
+    assert gare_exc.value.session_expired is True
+
+    token_behavior["error"] = ConnectionError(
+        "Transient DNS error in globus_sdk/authorizers/refresh_token.py"
+    )
+    with pytest.raises(AlcfAuthenticationError) as transient_exc:
+        main(("run",), runner=py_runner)
+    assert transient_exc.value.session_expired is False
 
     # 2. CLI subprocess fallback (`alcf-tokens get-token inference`) when Python package is absent
     monkeypatch.setitem(sys.modules, "alcf_tokens", None)
@@ -501,15 +620,15 @@ esac
     )
     assert main(("run",), runner=cli_runner) == 0
     assert cli_adapter.resolved == [
-        (
-            "openai_compatible",
-            "meta-llama/Llama-3.3-70B-Instruct",
-            "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
-            "cli-globus-bearer-token",
+        _ResolvedProfileCall(
+            provider="openai_compatible",
+            model="meta-llama/Llama-3.3-70B-Instruct",
+            base_url="https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
+            api_key="cli-globus-bearer-token",
         )
     ]
 
-    # 3. Expired 30-day Globus refresh session surfaces `alcf-tokens login inference` remediation
+    # 3. Expired 30-day Globus refresh session via CLI surfaces `alcf-tokens login inference`
     token_state_file.write_text(
         "AuthError: Globus refresh token expired (invalid_grant)\n",
         encoding="utf-8",
@@ -536,7 +655,7 @@ esac
         clock=lambda: FIXED_NOW,
     )
     assert main(("run",), runner=injected_runner) == 0
-    assert injected_adapter.resolved[0][3] == "injected-token-for-inference"
+    assert injected_adapter.resolved[0].api_key == "injected-token-for-inference"
 
 
 def test_structured_output_modes_and_disabled_tool_calling_validate_triage_and_summarizer(
@@ -594,70 +713,6 @@ def test_structured_output_modes_and_disabled_tool_calling_validate_triage_and_s
     assert built_native.profile.get("default_structured_output_mode") == "native"
 
     # End-to-end HarnessRunner execution across prompted, auto+supports_tools=False, native, and tool modes
-    observed_modes: list[tuple[str, str, int, int, bool]] = []
-    first_prompted_triage_failed = {"done": False}
-
-    def mode_aware_resolver(profile: ModelProfile, _api_key: str) -> Model:
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            prompt_data = json.loads(_extract_initial_user_prompt(messages))
-            stage = "triage" if "candidate_papers" in prompt_data else "summarizer"
-            output_mode = info.model_request_parameters.output_mode
-            has_schema_prompt = bool(
-                info.instructions and "Always respond with a JSON object" in info.instructions
-            )
-            if len(messages) == 1:
-                observed_modes.append(
-                    (
-                        stage,
-                        output_mode,
-                        len(info.output_tools),
-                        len(info.function_tools),
-                        has_schema_prompt,
-                    )
-                )
-
-            if stage == "triage":
-                # Exercise malformed JSON text retry recovery in prompted structured-output mode
-                if output_mode == "prompted" and not first_prompted_triage_failed["done"]:
-                    first_prompted_triage_failed["done"] = True
-                    return ModelResponse(parts=[TextPart(content="not valid json yet")])
-
-                payload: dict[str, Any] = {
-                    "assessments": [
-                        {
-                            "paper_id": item["paper_id"],
-                            "relevance_score": 9,
-                            "matched_topic": item["candidate_topics"][0],
-                            "rationale": f"Validated in {output_mode} mode.",
-                        }
-                        for item in prompt_data["candidate_papers"]
-                    ]
-                }
-            else:
-                paper = prompt_data["paper"]
-                payload = {
-                    "brief": {
-                        "takeaway": f"Validated {paper['title']} using {output_mode} output."
-                    },
-                    "extended_summary": {
-                        "problem_and_motivation": "Open-weight endpoints vary in tool flags.",
-                        "methodology_and_approach": "Configurable structured-output modes.",
-                        "key_findings": "Produces validated schemas without function calling.",
-                        "limitations_and_caveats": "Synthesized from Abstract Only.",
-                        "topic_relevance": "Directly enables ALCF open-weight vLLM runs.",
-                    },
-                }
-
-            if info.output_tools:
-                return ModelResponse(
-                    parts=[ToolCallPart(tool_name=info.output_tools[0].name, args=payload)]
-                )
-            # Wrap prompted responses in markdown code fences as open-weight models commonly do
-            fenced = f"```json\n{json.dumps(payload)}\n```"
-            return ModelResponse(parts=[TextPart(content=fenced)])
-
-        return FunctionModel(respond, profile=profile.to_pydantic_ai_profile())
-
     cases: list[tuple[str, dict[str, Any], tuple[str, int, int, bool]]] = [
         (
             "prompted-mode",
@@ -681,8 +736,8 @@ def test_structured_output_modes_and_disabled_tool_calling_validate_triage_and_s
         ),
     ]
 
+    retried_prompted_triage = False
     for idx, (case_name, mode_fields, expected_observation) in enumerate(cases, start=1):
-        observed_modes.clear()
         ws = tmp_path / case_name
         _write_workspace(
             ws,
@@ -699,6 +754,9 @@ def test_structured_output_modes_and_disabled_tool_calling_validate_triage_and_s
                 },
             },
         )
+        adapter = _RecordingModelAdapter(
+            inject_malformed_first_prompted_triage=(case_name == "prompted-mode"),
+        )
         runner = HarnessRunner(
             workspace_dir=ws,
             env={},
@@ -706,15 +764,27 @@ def test_structured_output_modes_and_disabled_tool_calling_validate_triage_and_s
                 arxiv_id=f"2612.4000{idx}",
                 title=f"Structured Mode Trial {case_name}",
             ),
-            model_resolver=mode_aware_resolver,
+            model_resolver=adapter.resolve,
             alcf_token_resolver=lambda _service: "alcf-ephemeral-token",
             clock=lambda: FIXED_NOW,
         )
         assert main(("run",), runner=runner) == 0
+        if case_name == "prompted-mode":
+            retried_prompted_triage = adapter.malformed_prompted_triage_injected
+
         expected_mode, expected_out_tools, expected_fn_tools, expected_schema_prompt = (
             expected_observation
         )
-        assert observed_modes == [
+        assert [
+            (
+                c.stage,
+                c.output_mode,
+                c.output_tool_count,
+                c.function_tool_count,
+                c.has_schema_prompt,
+            )
+            for c in adapter.stage_calls
+        ] == [
             (
                 "triage",
                 expected_mode,
@@ -732,10 +802,7 @@ def test_structured_output_modes_and_disabled_tool_calling_validate_triage_and_s
         ]
         rendered_html = (ws / "output" / "index.html").read_text(encoding="utf-8")
         assert (
-            f"Validated Structured Mode Trial {case_name} using {expected_mode} output."
-            in rendered_html
+            f"Synthesized Structured Mode Trial {case_name} via "
+            f"openai_compatible:Qwen/Qwen2.5-72B-Instruct ({expected_mode})." in rendered_html
         )
-    assert first_prompted_triage_failed["done"] is True
-
-
-
+    assert retried_prompted_triage is True
