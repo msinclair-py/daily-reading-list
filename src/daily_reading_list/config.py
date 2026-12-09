@@ -4,11 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Self, TypeVar
+from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from pydantic_ai.models import Model
-from pydantic_ai.output import OutputSpec
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_ai.profiles import ModelProfile as PydanticAIModelProfile
 
 from daily_reading_list.auth import (
@@ -17,7 +15,7 @@ from daily_reading_list.auth import (
     AlcfTokenResolver,
     AuthConfig,
     EnvAuthConfig,
-    NoAuthConfig,
+    NonBlankStr,
     resolve_alcf_globus_token,
 )
 from daily_reading_list.domain import Topic
@@ -26,12 +24,9 @@ from daily_reading_list.providers import (
     ProviderType,
     ResolvedStageModel,
     StructuredOutputStrategy,
-    build_output_spec,
-    build_pydantic_ai_model,
+    build_default_model,
     build_pydantic_ai_profile,
 )
-
-_OutputModelT = TypeVar("_OutputModelT", bound=BaseModel)
 
 __all__ = [
     "AlcfAuthenticationError",
@@ -43,7 +38,6 @@ __all__ = [
     "ModelProfile",
     "ModelResolver",
     "ModelsConfig",
-    "NoAuthConfig",
     "ProviderType",
     "ResolvedStageModel",
     "StructuredOutputStrategy",
@@ -82,27 +76,18 @@ class ModelProfile(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     provider: ProviderType
-    model: str = Field(min_length=1)
+    model: NonBlankStr
     base_url: str | None = None
     structured_output_mode: StructuredOutputStrategy = "auto"
     supports_tools: bool = True
-    auth: AuthConfig = Field(default_factory=NoAuthConfig)
-
-    @field_validator("model")
-    @classmethod
-    def _validate_non_blank_model(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped:
-            msg = "'model' must not be blank."
-            raise ValueError(msg)
-        return stripped
+    auth: AuthConfig | None = None
 
     @model_validator(mode="after")
     def _validate_profile_constraints(self) -> Self:
         if self.provider == "openai_compatible" and not (self.base_url and self.base_url.strip()):
             msg = f"Model profile '{self.model}' with provider 'openai_compatible' requires 'base_url'."
             raise ValueError(msg)
-        if isinstance(self.auth, NoAuthConfig) and self.provider != "openai_compatible":
+        if self.auth is None and self.provider != "openai_compatible":
             msg = (
                 f"Model profile '{self.model}' with provider '{self.provider}' "
                 "requires explicit 'auth' configuration."
@@ -122,27 +107,19 @@ class ModelProfile(BaseModel):
             supports_tools=self.supports_tools,
         )
 
-    def resolve_output_type(self, schema_type: type[_OutputModelT]) -> OutputSpec[_OutputModelT]:
-        return build_output_spec(
-            schema_type,
-            structured_output_mode=self.structured_output_mode,
-            supports_tools=self.supports_tools,
-        )
-
     def resolve_api_key(
         self,
         env: Mapping[str, str],
         *,
         alcf_token_resolver: AlcfTokenResolver | None = None,
     ) -> str:
+        if self.auth is None:
+            return ""
         return self.auth.resolve_credential(
             env,
             alcf_token_resolver=alcf_token_resolver,
             profile_label=f"{self.provider}:{self.model}",
         )
-
-    def build_model(self, api_key: str) -> Model:
-        return build_pydantic_ai_model(self, api_key)
 
 
 class ModelsConfig(BaseModel):
@@ -150,21 +127,10 @@ class ModelsConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    active_profile: str = Field(min_length=1)
-    triage_profile: str | None = Field(default=None, min_length=1)
-    summarizer_profile: str | None = Field(default=None, min_length=1)
+    active_profile: NonBlankStr
+    triage_profile: NonBlankStr | None = None
+    summarizer_profile: NonBlankStr | None = None
     profiles: dict[str, ModelProfile]
-
-    @field_validator("active_profile", "triage_profile", "summarizer_profile")
-    @classmethod
-    def _validate_non_blank_profile_name(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not stripped:
-            msg = "Profile selector name must not be blank."
-            raise ValueError(msg)
-        return stripped
 
     @model_validator(mode="after")
     def _validate_profile_references(self) -> Self:
@@ -180,9 +146,6 @@ class ModelsConfig(BaseModel):
             )
             raise ValueError(msg)
         return self
-
-    def get_active_profile(self) -> ModelProfile:
-        return self.profiles[self.active_profile]
 
     def resolve_stage_models(
         self,
@@ -215,7 +178,3 @@ def load_topics_config(path: Path) -> TopicsConfig:
 
 def load_models_config(path: Path) -> ModelsConfig:
     return ModelsConfig.model_validate_json(path.read_text(encoding="utf-8"))
-
-
-def build_default_model(profile: ModelProfile, api_key: str) -> Model:
-    return profile.build_model(api_key)

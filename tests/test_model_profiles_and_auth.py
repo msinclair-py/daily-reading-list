@@ -201,6 +201,7 @@ def test_starter_models_json_and_active_profile_switching_across_all_providers(
         p
         for p in starter.profiles.values()
         if p.provider == "openai_compatible"
+        and p.auth is not None
         and p.auth.type == "alcf_globus"
         and p.base_url is not None
         and "inference-api.alcf.anl.gov" in p.base_url
@@ -626,7 +627,8 @@ esac
         )
     ]
 
-    # 3. Expired 30-day Globus refresh session via CLI surfaces `alcf-tokens login inference`
+    # 3. Expired 30-day Globus refresh session via CLI surfaces `alcf-tokens login inference`,
+    # while CLI timeout/TLS stderr errors containing "expired" classify as session_expired=False.
     token_state_file.write_text(
         "AuthError: Globus refresh token expired (invalid_grant)\n",
         encoding="utf-8",
@@ -637,7 +639,24 @@ esac
     assert exc_info.value.session_expired is True
     assert exc_info.value.remediation_command == "alcf-tokens login inference"
 
+    token_state_file.write_text(
+        "TimeoutError: Socket timeout expired while contacting Globus OAuth\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AlcfAuthenticationError) as cli_timeout_exc:
+        main(("run",), runner=cli_runner)
+    assert cli_timeout_exc.value.session_expired is False
+
+    token_state_file.write_text(
+        "SSLCertVerificationError: TLS certificate has expired\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AlcfAuthenticationError) as cli_tls_exc:
+        main(("run",), runner=cli_runner)
+    assert cli_tls_exc.value.session_expired is False
+
     # 4. Injectable controllable alcf_token_resolver adapter at the HarnessRunner seam
+    # supports both token injection and classified 30-day expiry / httpx timeout simulation.
     ws_injected = tmp_path / "alcf_injected"
     _write_workspace(ws_injected, models_config=alcf_models_doc)
     injected_adapter = _RecordingModelAdapter()
@@ -654,6 +673,44 @@ esac
     )
     assert main(("run",), runner=injected_runner) == 0
     assert injected_adapter.resolved[0].api_key == "injected-token-for-inference"
+
+    def expired_injected_resolver(_service: str) -> str:
+        msg = "invalid_grant: 30-day Globus refresh session expired"
+        raise RuntimeError(msg)
+
+    expired_injected_runner = HarnessRunner(
+        workspace_dir=ws_injected,
+        env={"PATH": ""},
+        http_transport=single_paper_arxiv_transport(
+            arxiv_id="2612.30101",
+            title="Expired Injected Token Study",
+        ),
+        model_resolver=injected_adapter.resolve,
+        alcf_token_resolver=expired_injected_resolver,
+        clock=lambda: FIXED_NOW,
+    )
+    with pytest.raises(AlcfAuthenticationError, match="alcf-tokens login inference") as inj_exp:
+        main(("run",), runner=expired_injected_runner)
+    assert inj_exp.value.session_expired is True
+
+    def httpx_timeout_injected_resolver(_service: str) -> str:
+        msg = "Read timeout expired"
+        raise httpx.ReadTimeout(msg)
+
+    timeout_injected_runner = HarnessRunner(
+        workspace_dir=ws_injected,
+        env={"PATH": ""},
+        http_transport=single_paper_arxiv_transport(
+            arxiv_id="2612.30102",
+            title="Timeout Injected Token Study",
+        ),
+        model_resolver=injected_adapter.resolve,
+        alcf_token_resolver=httpx_timeout_injected_resolver,
+        clock=lambda: FIXED_NOW,
+    )
+    with pytest.raises(AlcfAuthenticationError) as inj_timeout:
+        main(("run",), runner=timeout_injected_runner)
+    assert inj_timeout.value.session_expired is False
 
 
 def test_structured_output_modes_and_disabled_tool_calling_validate_triage_and_summarizer(

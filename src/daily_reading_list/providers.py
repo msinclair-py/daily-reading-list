@@ -78,7 +78,7 @@ def build_output_spec(
     return schema_type
 
 
-def build_pydantic_ai_model(profile: ModelProfile, api_key: str) -> Model:
+def build_default_model(profile: ModelProfile, api_key: str) -> Model:
     """Instantiate a real pydantic-ai Model for the configured provider and endpoint."""
     profile_overrides = profile.to_pydantic_ai_profile()
     if profile.provider == "openai_compatible":
@@ -127,4 +127,8 @@ class ResolvedStageModel:
     model: Model
 
     def output_type(self, schema_type: type[_OutputModelT]) -> OutputSpec[_OutputModelT]:
-        return self.profile.resolve_output_type(schema_type)
+        return build_output_spec(
+            schema_type,
+            structured_output_mode=self.profile.structured_output_mode,
+            supports_tools=self.profile.supports_tools,
+        )

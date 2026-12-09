@@ -1,4 +1,4 @@
-"""Runtime credential resolution strategies (`env`, `alcf_globus`, and local `none`)."""
+"""Runtime credential resolution strategies (`env` and `alcf_globus`)."""
 
 from __future__ import annotations
 
@@ -9,9 +9,19 @@ import subprocess
 from collections.abc import Callable, Mapping
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 AlcfTokenResolver = Callable[[str], str]
+NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+_NON_AUTH_TRANSIENT_MARKERS = (
+    "timeout",
+    "timed out",
+    "certificate",
+    "ssl",
+    "tls",
+)
 
 _EXPIRED_SESSION_MARKERS = (
     "invalid_grant",
@@ -53,10 +63,33 @@ def _is_expired_globus_session(
     *,
     exc: BaseException | None = None,
 ) -> bool:
-    if isinstance(exc, TimeoutError):
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return False
     lowered = detail.lower()
+    if any(marker in lowered for marker in _NON_AUTH_TRANSIENT_MARKERS):
+        return False
     return any(marker in lowered for marker in _EXPIRED_SESSION_MARKERS)
+
+
+def _classify_alcf_exception(
+    exc: BaseException,
+    *,
+    service: str,
+) -> AlcfAuthenticationError:
+    if isinstance(exc, AlcfAuthenticationError):
+        return exc
+    detail = f"{type(exc).__name__}: {exc}"
+    expired = _is_expired_globus_session(detail, exc=exc)
+    remediation = f"alcf-tokens login {service}"
+    msg = (
+        f"ALCF Globus token resolution failed for service '{service}' ({detail}). "
+        f"Run `{remediation}` to authenticate."
+    )
+    return AlcfAuthenticationError(
+        msg,
+        service=service,
+        session_expired=expired,
+    )
 
 
 def _require_non_empty_alcf_token(
@@ -105,17 +138,7 @@ def resolve_alcf_globus_token(
         try:
             raw_token = python_getter(normalized_service)
         except Exception as exc:
-            detail = f"{type(exc).__name__}: {exc}"
-            expired = _is_expired_globus_session(detail, exc=exc)
-            msg = (
-                f"ALCF Globus token resolution failed for service '{normalized_service}' ({detail}). "
-                f"Run `{remediation}` to authenticate."
-            )
-            raise AlcfAuthenticationError(
-                msg,
-                service=normalized_service,
-                session_expired=expired,
-            ) from exc
+            raise _classify_alcf_exception(exc, service=normalized_service) from exc
 
         return _require_non_empty_alcf_token(
             raw_token,
@@ -192,16 +215,7 @@ class EnvAuthConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     type: Literal["env"] = "env"
-    env_var: str = Field(min_length=1)
-
-    @field_validator("env_var")
-    @classmethod
-    def _strip_non_blank(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped:
-            msg = "'env_var' must not be blank."
-            raise ValueError(msg)
-        return stripped
+    env_var: NonBlankStr
 
     def resolve_credential(
         self,
@@ -227,16 +241,7 @@ class AlcfGlobusAuthConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     type: Literal["alcf_globus"] = "alcf_globus"
-    service: str = Field(default="inference", min_length=1)
-
-    @field_validator("service")
-    @classmethod
-    def _strip_non_blank(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped:
-            msg = "'service' must not be blank."
-            raise ValueError(msg)
-        return stripped
+    service: NonBlankStr = "inference"
 
     def resolve_credential(
         self,
@@ -247,33 +252,21 @@ class AlcfGlobusAuthConfig(BaseModel):
     ) -> str:
         del profile_label
         if alcf_token_resolver is not None:
+            try:
+                raw_token = alcf_token_resolver(self.service)
+            except AlcfAuthenticationError:
+                raise
+            except Exception as exc:
+                raise _classify_alcf_exception(exc, service=self.service) from exc
             return _require_non_empty_alcf_token(
-                alcf_token_resolver(self.service),
+                raw_token,
                 service=self.service,
                 source_label="ALCF token resolver",
             )
         return resolve_alcf_globus_token(self.service, env=env)
 
 
-class NoAuthConfig(BaseModel):
-    """Keyless authentication strategy for unauthenticated local OpenAI-compatible servers."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    type: Literal["none"] = "none"
-
-    def resolve_credential(
-        self,
-        env: Mapping[str, str],
-        *,
-        alcf_token_resolver: AlcfTokenResolver | None = None,
-        profile_label: str,
-    ) -> str:
-        del env, alcf_token_resolver, profile_label
-        return ""
-
-
 AuthConfig = Annotated[
-    EnvAuthConfig | AlcfGlobusAuthConfig | NoAuthConfig,
+    EnvAuthConfig | AlcfGlobusAuthConfig,
     Field(discriminator="type"),
 ]
