@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import html
+from pathlib import Path
 
-from daily_reading_list.domain import Digest, DigestEntry
+from daily_reading_list.domain import Digest, DigestPaper
 
 
 def format_abbreviated_authors(authors: list[str]) -> str:
@@ -23,7 +24,7 @@ def format_full_authors(authors: list[str]) -> str:
     return ", ".join(authors)
 
 
-def _render_paper_card(entry: DigestEntry) -> str:
+def _render_paper_card(entry: DigestPaper) -> str:
     paper = entry.paper
     ext = entry.extended_summary
     title = html.escape(paper.title, quote=True)
@@ -287,3 +288,14 @@ def render_digest_html(digest: Digest) -> str:
 </body>
 </html>
 """
+
+
+def write_digest_html(*, output_dir: Path, digest: Digest) -> Path:
+    """Write the self-contained dated Digest HTML and update the top-level index.html entry page."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    html_content = render_digest_html(digest)
+    dated_html_path = output_dir / f"{digest.digest_date.isoformat()}.html"
+    index_html_path = output_dir / "index.html"
+    dated_html_path.write_text(html_content, encoding="utf-8")
+    index_html_path.write_text(html_content, encoding="utf-8")
+    return index_html_path

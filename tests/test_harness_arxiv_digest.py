@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import html
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,23 +36,28 @@ FIXED_NOW = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)
 
 
 def _recording_transport(
-    xml_text: str, captured: list[httpx.Request]
+    xml_text: str,
+    captured: list[httpx.Request] | None = None,
 ) -> httpx.MockTransport:
     def _handler(request: httpx.Request) -> httpx.Response:
-        captured.append(request)
-        return httpx.Response(200, text=xml_text)
+        if captured is not None:
+            captured.append(request)
+        return httpx.Response(
+            200,
+            text=xml_text,
+            headers={"content-type": "application/atom+xml"},
+        )
 
     return httpx.MockTransport(_handler)
 
 
-def _extract_user_prompt(messages: list[ModelMessage]) -> str:
-    parts: list[str] = []
+def _extract_initial_user_prompt(messages: list[ModelMessage]) -> str:
     for message in messages:
         if isinstance(message, ModelRequest):
             for part in message.parts:
                 if isinstance(part, UserPromptPart) and isinstance(part.content, str):
-                    parts.append(part.content)
-    return "\n".join(parts)
+                    return part.content
+    return ""
 
 
 def _build_arxiv_atom_feed(entries_xml: list[str]) -> str:
@@ -74,13 +79,15 @@ def _arxiv_entry(
     authors: list[str],
     published: str,
     summary: str,
+    updated: str | None = None,
 ) -> str:
     authors_xml = "\n".join(
         f"    <author><name>{html.escape(author)}</name></author>" for author in authors
     )
+    updated_ts = updated or published
     return f"""  <entry>
     <id>http://arxiv.org/abs/{arxiv_id_with_version}</id>
-    <updated>{published}</updated>
+    <updated>{updated_ts}</updated>
     <published>{published}</published>
     <title>{html.escape(title)}</title>
     <summary>{html.escape(summary)}</summary>
@@ -123,12 +130,12 @@ def _write_workspace_configs(
 class _StubModelHarness:
     scores_by_id: Mapping[str, int] = field(default_factory=dict)
     default_score: int = 8
-    matched_topic_override: Mapping[str, str] = field(default_factory=dict)
-    omit_triage_ids: set[str] = field(default_factory=set)
+    first_try_invalid_topic: Mapping[str, str] = field(default_factory=dict)
     summary_builder: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     resolved_profiles: list[tuple[str, str, str | None, str]] = field(default_factory=list)
     triage_batches: list[list[str]] = field(default_factory=list)
     triage_prompts: list[str] = field(default_factory=list)
+    triage_retries: int = 0
     summarizer_calls: list[tuple[int, str]] = field(default_factory=list)
 
     def resolve(self, profile: ModelProfile, api_key: str) -> Model:
@@ -137,27 +144,33 @@ class _StubModelHarness:
         )
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            raw_prompt = _extract_user_prompt(messages)
+            raw_prompt = _extract_initial_user_prompt(messages)
             prompt_data = json.loads(raw_prompt)
             output_tool = info.output_tools[0]
 
             if "candidate_papers" in prompt_data:
-                self.triage_prompts.append(raw_prompt)
+                is_retry = len(messages) > 1
                 candidates = prompt_data["candidate_papers"]
-                self.triage_batches.append([item["paper_id"] for item in candidates])
+                if is_retry:
+                    self.triage_retries += 1
+                else:
+                    self.triage_prompts.append(raw_prompt)
+                    self.triage_batches.append([item["paper_id"] for item in candidates])
+
                 assessments = [
                     {
                         "paper_id": item["paper_id"],
                         "relevance_score": self.scores_by_id.get(
                             item["paper_id"], self.default_score
                         ),
-                        "matched_topic": self.matched_topic_override.get(
-                            item["paper_id"], item["candidate_topics"][0]
+                        "matched_topic": (
+                            self.first_try_invalid_topic[item["paper_id"]]
+                            if not is_retry and item["paper_id"] in self.first_try_invalid_topic
+                            else item["candidate_topics"][0]
                         ),
                         "rationale": f"Evaluated {item['paper_id']} against Topic intent.",
                     }
                     for item in candidates
-                    if item["paper_id"] not in self.omit_triage_ids
                 ]
                 return ModelResponse(
                     parts=[
@@ -189,6 +202,26 @@ class _StubModelHarness:
             )
 
         return FunctionModel(respond)
+
+
+def _run_cli(
+    workspace_dir: Path,
+    *,
+    argv: Sequence[str] = ("run",),
+    transport: httpx.BaseTransport,
+    stub_model: _StubModelHarness | None = None,
+    env: Mapping[str, str] | None = None,
+    now: datetime = FIXED_NOW,
+) -> int:
+    effective_env = {"OPENAI_API_KEY": "sk-key"} if env is None else env
+    runner = HarnessRunner(
+        workspace_dir=workspace_dir,
+        env=effective_env,
+        http_transport=transport,
+        model_resolver=stub_model.resolve if stub_model is not None else None,
+        clock=lambda: now,
+    )
+    return main(argv, runner=runner)
 
 
 def test_cli_run_renders_self_contained_arxiv_abstract_digest_from_root_configs(
@@ -245,10 +278,6 @@ def test_cli_run_renders_self_contained_arxiv_abstract_digest_from_root_configs(
         ]
     )
 
-    def handle_http(request: httpx.Request) -> httpx.Response:
-        captured_requests.append(request)
-        return httpx.Response(200, text=feed_xml, headers={"content-type": "application/atom+xml"})
-
     stub_model = _StubModelHarness(
         scores_by_id={"2612.01001": 9},
         summary_builder=lambda _paper: {
@@ -284,14 +313,12 @@ def test_cli_run_renders_self_contained_arxiv_abstract_digest_from_root_configs(
         },
     )
 
-    runner = HarnessRunner(
-        workspace_dir=tmp_path,
+    exit_code = _run_cli(
+        tmp_path,
+        transport=_recording_transport(feed_xml, captured_requests),
+        stub_model=stub_model,
         env={"TEST_OPENAI_API_KEY": "sk-test-secret-key"},
-        http_transport=httpx.MockTransport(handle_http),
-        model_resolver=stub_model.resolve,
-        clock=lambda: FIXED_NOW,
     )
-    exit_code = main(["run"], runner=runner)
 
     assert exit_code == 0
     assert stub_model.resolved_profiles == [
@@ -362,31 +389,27 @@ def test_cli_run_defaults_to_two_day_window_and_honors_explicit_days_override(
                 summary="Demonstrates low-overhead logical gates across quantum LDPC blocks.",
             ),
             _arxiv_entry(
-                arxiv_id_with_version="2612.00500v1",
+                arxiv_id_with_version="2612.00500v2",
                 title="Four-Day-Old Single-Shot LDPC Decoder",
                 authors=["Paul Dirac"],
                 published="2026-12-05T12:00:00Z",
+                updated="2026-12-09T12:00:00Z",
                 summary="Proves linear-time single-shot decoding thresholds for quantum LDPC codes.",
             ),
         ]
     )
 
-    # Fresh workspace 1: default 2-day lookback window
+    # Fresh workspace 1: default 2-day publication lookback excludes 4-day-old Paper even if updated today
     ws_default = tmp_path / "default_window"
     _write_workspace_configs(ws_default, topics=topics)
     default_requests: list[httpx.Request] = []
     default_model = _StubModelHarness()
 
     assert (
-        main(
-            ["run"],
-            runner=HarnessRunner(
-                workspace_dir=ws_default,
-                env={"OPENAI_API_KEY": "sk-key"},
-                http_transport=_recording_transport(feed_xml, default_requests),
-                model_resolver=default_model.resolve,
-                clock=lambda: FIXED_NOW,
-            ),
+        _run_cli(
+            ws_default,
+            transport=_recording_transport(feed_xml, default_requests),
+            stub_model=default_model,
         )
         == 0
     )
@@ -397,22 +420,18 @@ def test_cli_run_defaults_to_two_day_window_and_honors_explicit_days_override(
     assert "Recent Surface-to-LDPC Lattice Surgery" in default_html
     assert "Four-Day-Old Single-Shot LDPC Decoder" not in default_html
 
-    # Fresh workspace 2: explicit --days 5 CLI override
+    # Fresh workspace 2: explicit --days 5 CLI override includes the 4-day-old Paper
     ws_override = tmp_path / "override_window"
     _write_workspace_configs(ws_override, topics=topics)
     override_requests: list[httpx.Request] = []
     override_model = _StubModelHarness()
 
     assert (
-        main(
-            ["run", "--days", "5"],
-            runner=HarnessRunner(
-                workspace_dir=ws_override,
-                env={"OPENAI_API_KEY": "sk-key"},
-                http_transport=_recording_transport(feed_xml, override_requests),
-                model_resolver=override_model.resolve,
-                clock=lambda: FIXED_NOW,
-            ),
+        _run_cli(
+            ws_override,
+            argv=("run", "--days", "5"),
+            transport=_recording_transport(feed_xml, override_requests),
+            stub_model=override_model,
         )
         == 0
     )
@@ -452,25 +471,20 @@ def test_arxiv_source_filters_excluded_keywords_locally_and_enforces_per_topic_c
 
     science_entries = [
         _arxiv_entry(
-            arxiv_id_with_version="2612.02001v1",
-            title="Autonomous Agent for CRYPTOCURRENCY Arbitrage",
+            arxiv_id_with_version=f"2612.021{idx:02d}v1",
+            title=f"Autonomous Agent for CRYPTOCURRENCY Arbitrage #{idx}",
             authors=["Eve Trader"],
             published="2026-12-09T10:00:00Z",
-            summary="Applies multi-agent planning to decentralized token markets.",
-        ),
+            summary="Applies multi-agent planning to decentralized token markets and ad bidding.",
+        )
+        for idx in range(1, 13)
+    ] + [
         _arxiv_entry(
             arxiv_id_with_version="2612.02002v1",
             title="Staged Scientific Workflow for Catalyst Screening",
             authors=["Marie Curie"],
             published="2026-12-09T09:00:00Z",
             summary="Combines DFT simulation with bounded hypothesis triage.",
-        ),
-        _arxiv_entry(
-            arxiv_id_with_version="2612.02003v1",
-            title="Multi-Agent Optimization in Real-Time Auctions",
-            authors=["Bob Marketer"],
-            published="2026-12-09T08:00:00Z",
-            summary="Improves ad bidding conversion throughput across display networks.",
         ),
         _arxiv_entry(
             arxiv_id_with_version="2612.02004v1",
@@ -493,7 +507,7 @@ def test_arxiv_source_filters_excluded_keywords_locally_and_enforces_per_topic_c
             title="Lithium Garnet Solid-State Electrolyte Interfaces",
             authors=["John Goodenough"],
             published="2026-12-09T11:00:00Z",
-            summary="Characterizes grain-boundary ion transport in garnet electrolytes with cryptocurrency mention.",
+            summary="Characterizes grain-boundary ion transport in garnet electrolytes with cryptocurrency note.",
         ),
         _arxiv_entry(
             arxiv_id_with_version="2612.03002v1",
@@ -521,31 +535,27 @@ def test_arxiv_source_filters_excluded_keywords_locally_and_enforces_per_topic_c
             sliced = battery_entries[start_idx : start_idx + max_results]
         return httpx.Response(200, text=_build_arxiv_atom_feed(sliced))
 
-    stub_model = _StubModelHarness()
-    assert (
-        main(
-            ["run"],
-            runner=HarnessRunner(
-                workspace_dir=tmp_path,
-                env={"OPENAI_API_KEY": "sk-key"},
-                http_transport=httpx.MockTransport(handle_http),
-                model_resolver=stub_model.resolve,
-                clock=lambda: FIXED_NOW,
-            ),
-        )
-        == 0
+    # First Triage turn tries to assign 2612.03001 onto ineligible Topic 'Agentic Science';
+    # output_validator triggers ModelRetry so the model re-scores it against 'Battery Materials'.
+    stub_model = _StubModelHarness(
+        first_try_invalid_topic={"2612.03001": "Agentic Science"},
     )
+    assert _run_cli(tmp_path, transport=httpx.MockTransport(handle_http), stub_model=stub_model) == 0
 
+    assert stub_model.triage_retries == 1
     assert stub_model.triage_batches == [["2612.02002", "2612.02004", "2612.03001", "2612.03002"]]
     rendered_html = (tmp_path / "output" / "index.html").read_text(encoding="utf-8")
-    assert "Autonomous Agent for CRYPTOCURRENCY Arbitrage" not in rendered_html
-    assert "Real-Time Auctions" not in rendered_html
+    assert "CRYPTOCURRENCY" not in rendered_html
     assert "Third Valid Workflow Paper Beyond Per-Topic Cap" not in rendered_html
     assert "Overflow Battery Paper Beyond Per-Topic Cap" not in rendered_html
     assert "Staged Scientific Workflow for Catalyst Screening" in rendered_html
     assert "Automated Hypothesis Synthesis in Materials Labs" in rendered_html
     assert "Lithium Garnet Solid-State Electrolyte Interfaces" in rendered_html
     assert "Sulfide Solid-State Electrolyte Stability Windows" in rendered_html
+    garnet_card = rendered_html.split("Lithium Garnet Solid-State Electrolyte Interfaces")[0].rsplit(
+        '<details class="brief-card">', maxsplit=1
+    )[1]
+    assert "Battery Materials" in garnet_card
 
 
 def test_root_and_openai_compatible_profiles_resolve_env_auth_and_ensure_abstract_only_caveat(
@@ -614,27 +624,19 @@ def test_root_and_openai_compatible_profiles_resolve_env_auth_and_ensure_abstrac
     )
 
     with pytest.raises(RuntimeError, match="VLLM_TOKEN"):
-        main(
-            ["run"],
-            runner=HarnessRunner(
-                workspace_dir=tmp_path,
-                env={},
-                http_transport=httpx.MockTransport(lambda _req: httpx.Response(200, text=feed_xml)),
-                model_resolver=stub_model.resolve,
-                clock=lambda: FIXED_NOW,
-            ),
+        _run_cli(
+            tmp_path,
+            transport=_recording_transport(feed_xml),
+            stub_model=stub_model,
+            env={},
         )
 
     assert (
-        main(
-            ["run"],
-            runner=HarnessRunner(
-                workspace_dir=tmp_path,
-                env={"VLLM_TOKEN": "ephemeral-vllm-secret"},
-                http_transport=httpx.MockTransport(lambda _req: httpx.Response(200, text=feed_xml)),
-                model_resolver=stub_model.resolve,
-                clock=lambda: FIXED_NOW,
-            ),
+        _run_cli(
+            tmp_path,
+            transport=_recording_transport(feed_xml),
+            stub_model=stub_model,
+            env={"VLLM_TOKEN": "ephemeral-vllm-secret"},
         )
         == 0
     )
@@ -718,34 +720,17 @@ def test_subsequent_run_skips_seen_arxiv_papers_across_version_updates_before_tr
         scores_by_id={"2612.05001": 9, "cs/0601001": 3, "2612.05003": 8},
     )
 
-    # Run 1 on 2026-12-09
-    assert (
-        main(
-            ["run"],
-            runner=HarnessRunner(
-                workspace_dir=tmp_path,
-                env={"OPENAI_API_KEY": "sk-key"},
-                http_transport=httpx.MockTransport(lambda _req: httpx.Response(200, text=run1_feed)),
-                model_resolver=stub_model.resolve,
-                clock=lambda: FIXED_NOW,
-            ),
-        )
-        == 0
-    )
+    assert _run_cli(tmp_path, transport=_recording_transport(run1_feed), stub_model=stub_model) == 0
     assert stub_model.triage_batches == [["2612.05001", "cs/0601001"]]
     assert [pid for _, pid in stub_model.summarizer_calls] == ["2612.05001"]
 
     # Run 2 on 2026-12-10: v2/v3 of already-seen Papers are skipped prior to Triage
     assert (
-        main(
-            ["run"],
-            runner=HarnessRunner(
-                workspace_dir=tmp_path,
-                env={"OPENAI_API_KEY": "sk-key"},
-                http_transport=httpx.MockTransport(lambda _req: httpx.Response(200, text=run2_feed)),
-                model_resolver=stub_model.resolve,
-                clock=lambda: datetime(2026, 12, 10, 10, 0, tzinfo=UTC),
-            ),
+        _run_cli(
+            tmp_path,
+            transport=_recording_transport(run2_feed),
+            stub_model=stub_model,
+            now=datetime(2026, 12, 10, 10, 0, tzinfo=UTC),
         )
         == 0
     )
@@ -758,15 +743,11 @@ def test_subsequent_run_skips_seen_arxiv_papers_across_version_updates_before_tr
 
     # Re-running again on 2026-12-10 with zero unseen Papers makes zero LLM calls
     assert (
-        main(
-            ["run"],
-            runner=HarnessRunner(
-                workspace_dir=tmp_path,
-                env={"OPENAI_API_KEY": "sk-key"},
-                http_transport=httpx.MockTransport(lambda _req: httpx.Response(200, text=run2_feed)),
-                model_resolver=stub_model.resolve,
-                clock=lambda: datetime(2026, 12, 10, 11, 0, tzinfo=UTC),
-            ),
+        _run_cli(
+            tmp_path,
+            transport=_recording_transport(run2_feed),
+            stub_model=stub_model,
+            now=datetime(2026, 12, 10, 11, 0, tzinfo=UTC),
         )
         == 0
     )
@@ -790,17 +771,7 @@ def test_triage_batches_unseen_candidates_enforces_score_and_digest_cap_and_isol
     _write_workspace_configs(tmp_path, settings={"triage_batch_size": 45}, topics=topics)
 
     with pytest.raises(ValidationError):
-        main(
-            ["run"],
-            runner=HarnessRunner(
-                workspace_dir=tmp_path,
-                env={"OPENAI_API_KEY": "sk-key"},
-                http_transport=httpx.MockTransport(
-                    lambda _req: httpx.Response(200, text=_build_arxiv_atom_feed([]))
-                ),
-                clock=lambda: FIXED_NOW,
-            ),
-        )
+        _run_cli(tmp_path, transport=_recording_transport(_build_arxiv_atom_feed([])))
 
     _write_workspace_configs(
         tmp_path,
@@ -831,19 +802,7 @@ def test_triage_batches_unseen_candidates_enforces_score_and_digest_cap_and_isol
         },
     )
 
-    assert (
-        main(
-            ["run"],
-            runner=HarnessRunner(
-                workspace_dir=tmp_path,
-                env={"OPENAI_API_KEY": "sk-key"},
-                http_transport=httpx.MockTransport(lambda _req: httpx.Response(200, text=feed_xml)),
-                model_resolver=stub_model.resolve,
-                clock=lambda: FIXED_NOW,
-            ),
-        )
-        == 0
-    )
+    assert _run_cli(tmp_path, transport=_recording_transport(feed_xml), stub_model=stub_model) == 0
 
     assert [len(batch) for batch in stub_model.triage_batches] == [18, 5]
     assert stub_model.summarizer_calls == [
@@ -876,17 +835,11 @@ def test_triage_batches_unseen_candidates_enforces_score_and_digest_cap_and_isol
     )
     stub_model.scores_by_id = {**stub_model.scores_by_id, "2612.06099": 10}
     assert (
-        main(
-            ["run"],
-            runner=HarnessRunner(
-                workspace_dir=tmp_path,
-                env={"OPENAI_API_KEY": "sk-key"},
-                http_transport=httpx.MockTransport(
-                    lambda _req: httpx.Response(200, text=extra_feed)
-                ),
-                model_resolver=stub_model.resolve,
-                clock=lambda: datetime(2026, 12, 9, 15, 0, tzinfo=UTC),
-            ),
+        _run_cli(
+            tmp_path,
+            transport=_recording_transport(extra_feed),
+            stub_model=stub_model,
+            now=datetime(2026, 12, 9, 15, 0, tzinfo=UTC),
         )
         == 0
     )

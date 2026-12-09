@@ -17,6 +17,16 @@ class DateWindow:
     end: datetime
 
 
+def paper_rank_key(
+    *,
+    relevance_score: int,
+    published_date: date,
+    paper_id: str,
+) -> tuple[int, int, str]:
+    """Canonical ordering key for Papers within a Digest (highest score, newest date, stable ID)."""
+    return (-relevance_score, -published_date.toordinal(), paper_id)
+
+
 class Topic(BaseModel):
     """A named research interest pairing search keywords/exclusions with natural-language intent."""
 
@@ -86,8 +96,8 @@ class PaperSynthesis(BaseModel):
     extended_summary: ExtendedSummary
 
 
-class DigestEntry(BaseModel):
-    """A Paper selected by Triage and synthesized for a Digest."""
+class DigestPaper(BaseModel):
+    """A Paper selected by Triage and synthesized for inclusion in a Digest."""
 
     paper: Paper
     matched_topic: str
@@ -97,10 +107,17 @@ class DigestEntry(BaseModel):
     brief: Brief
     extended_summary: ExtendedSummary
 
+    def rank_key(self) -> tuple[int, int, str]:
+        return paper_rank_key(
+            relevance_score=self.relevance_score,
+            published_date=self.paper.published_date,
+            paper_id=self.paper.paper_id,
+        )
+
 
 class Digest(BaseModel):
     """An immutable, dated daily edition of curated Papers selected and summarized for the reader."""
 
     digest_date: date
     generated_at: datetime
-    papers: list[DigestEntry]
+    papers: list[DigestPaper]

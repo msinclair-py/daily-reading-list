@@ -8,6 +8,14 @@ from collections.abc import Sequence
 from daily_reading_list.harness import HarnessRunner
 
 
+def _positive_days(raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        msg = "--days lookback window must be at least 1."
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="daily-reading-list",
@@ -21,7 +29,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument(
         "--days",
-        type=int,
+        type=_positive_days,
         default=None,
         help="Explicit publication lookback window in days.",
     )

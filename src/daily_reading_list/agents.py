@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.models import Model
 
 from daily_reading_list.domain import (
@@ -14,6 +15,7 @@ from daily_reading_list.domain import (
     PaperTriageAssessment,
     Topic,
     TriageBatchOutput,
+    paper_rank_key,
 )
 
 TRIAGE_INSTRUCTIONS = (
@@ -31,24 +33,52 @@ SUMMARIZER_INSTRUCTIONS = (
 )
 
 
-def run_triage_batches(
+@dataclass(frozen=True)
+class SelectedPaper:
+    """A Paper scored and selected by Triage for in-depth summarization."""
+
+    paper: Paper
+    assessment: PaperTriageAssessment
+    matched_topic: Topic
+
+
+def triage_papers(
     *,
     model: Model,
     topics: Sequence[Topic],
     candidates: Sequence[Paper],
     batch_size: int,
-) -> dict[str, PaperTriageAssessment]:
-    """Score unseen candidate Papers in bounded batches against Topic intents."""
-    if not candidates:
-        return {}
+    min_relevance_score: int,
+    limit: int,
+) -> tuple[list[str], list[SelectedPaper]]:
+    """Score unseen candidate Papers in bounded batches and select top Papers up to limit."""
+    if not candidates or limit <= 0:
+        return [], []
 
-    agent = Agent(
-        model,
-        output_type=TriageBatchOutput,
-        instructions=TRIAGE_INSTRUCTIONS,
-    )
     topics_by_name = {topic.name: topic for topic in topics}
     assessments_by_id: dict[str, PaperTriageAssessment] = {}
+
+    agent: Agent[dict[str, Paper], TriageBatchOutput] = Agent(
+        model,
+        output_type=TriageBatchOutput,
+        deps_type=dict,
+        instructions=TRIAGE_INSTRUCTIONS,
+    )
+
+    @agent.output_validator
+    def _validate_eligible_topics(
+        ctx: RunContext[dict[str, Paper]],
+        output: TriageBatchOutput,
+    ) -> TriageBatchOutput:
+        for item in output.assessments:
+            candidate = ctx.deps.get(item.paper_id)
+            if candidate is not None and item.matched_topic not in candidate.candidate_topics:
+                msg = (
+                    f"Paper '{item.paper_id}' matched_topic '{item.matched_topic}' "
+                    f"must be one of its eligible candidate_topics: {candidate.candidate_topics}."
+                )
+                raise ModelRetry(msg)
+        return output
 
     for start in range(0, len(candidates), batch_size):
         batch = candidates[start : start + batch_size]
@@ -71,16 +101,37 @@ def run_triage_batches(
             },
             indent=2,
         )
-        result = agent.run_sync(prompt)
+        result = agent.run_sync(prompt, deps=batch_by_id)
         for assessment in result.output.assessments:
             candidate = batch_by_id.get(assessment.paper_id)
-            if candidate is None:
-                continue
-            if assessment.matched_topic not in candidate.candidate_topics:
-                continue
-            assessments_by_id[assessment.paper_id] = assessment
+            if candidate is not None and assessment.matched_topic in candidate.candidate_topics:
+                assessments_by_id[assessment.paper_id] = assessment
 
-    return assessments_by_id
+    scored_ids = [paper.paper_id for paper in candidates if paper.paper_id in assessments_by_id]
+    qualified: list[SelectedPaper] = []
+    for paper in candidates:
+        paper_assessment = assessments_by_id.get(paper.paper_id)
+        if paper_assessment is None or paper_assessment.relevance_score < min_relevance_score:
+            continue
+        matched_topic = topics_by_name.get(paper_assessment.matched_topic)
+        if matched_topic is None:
+            continue
+        qualified.append(
+            SelectedPaper(
+                paper=paper,
+                assessment=paper_assessment,
+                matched_topic=matched_topic,
+            )
+        )
+
+    qualified.sort(
+        key=lambda item: paper_rank_key(
+            relevance_score=item.assessment.relevance_score,
+            published_date=item.paper.published_date,
+            paper_id=item.paper.paper_id,
+        )
+    )
+    return scored_ids, qualified[:limit]
 
 
 def summarize_paper_abstract(

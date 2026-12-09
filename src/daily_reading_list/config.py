@@ -34,7 +34,7 @@ class TopicsConfig(BaseModel):
 
 
 class EnvAuthConfig(BaseModel):
-    """Environment-variable authentication strategy keeping credentials out of tracked JSON."""
+    """Environment-variable auth strategy (ADR-0002's `alcf_globus` strategy is deferred to #3)."""
 
     type: Literal["env"] = "env"
     env_var: str = Field(min_length=1)
