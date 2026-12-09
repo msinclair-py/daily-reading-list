@@ -10,6 +10,7 @@ from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.models import Model
 
 from daily_reading_list.arxiv import normalize_arxiv_base_id
+from daily_reading_list.config import ModelProfile
 from daily_reading_list.domain import (
     ABSTRACT_ONLY_BASIS,
     Paper,
@@ -54,6 +55,7 @@ class SelectedPaper:
 def triage_papers(
     *,
     model: Model,
+    profile: ModelProfile | None = None,
     topics: Sequence[Topic],
     candidates: Sequence[Paper],
     batch_size: int,
@@ -66,10 +68,15 @@ def triage_papers(
 
     topics_by_name = {topic.name: topic for topic in topics}
     assessments_by_id: dict[str, PaperTriageAssessment] = {}
+    output_spec = (
+        profile.resolve_output_type(TriageBatchOutput)
+        if profile is not None
+        else TriageBatchOutput
+    )
 
     agent: Agent[dict[str, Paper], TriageBatchOutput] = Agent(
         model,
-        output_type=TriageBatchOutput,
+        output_type=output_spec,
         deps_type=dict,
         instructions=TRIAGE_INSTRUCTIONS,
     )
@@ -157,13 +164,17 @@ def triage_papers(
 def summarize_paper_abstract(
     *,
     model: Model,
+    profile: ModelProfile | None = None,
     paper: Paper,
     matched_topic: Topic,
 ) -> PaperSynthesis:
     """Run an isolated single-Paper pydantic-ai Summarizer invocation on an abstract."""
-    agent = Agent(
+    output_spec = (
+        profile.resolve_output_type(PaperSynthesis) if profile is not None else PaperSynthesis
+    )
+    agent: Agent[None, PaperSynthesis] = Agent(
         model,
-        output_type=PaperSynthesis,
+        output_type=output_spec,
         instructions=SUMMARIZER_INSTRUCTIONS,
     )
     prompt = json.dumps(
