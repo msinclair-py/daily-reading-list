@@ -1,0 +1,22 @@
+{
+  "active_profile": "openai-default",
+  "profiles": {
+    "openai-default": {
+      "provider": "openai",
+      "model": "gpt-4o-mini",
+      "auth": {
+        "type": "env",
+        "env_var": "OPENAI_API_KEY"
+      }
+    },
+    "openai-compatible-vllm": {
+      "provider": "openai_compatible",
+      "model": "meta-llama/Llama-3.3-70B-Instruct",
+      "base_url": "http://localhost:8000/v1",
+      "auth": {
+        "type": "env",
+        "env_var": "OPENAI_COMPATIBLE_API_KEY"
+      }
+    }
+  }
+}
