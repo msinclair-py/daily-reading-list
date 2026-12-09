@@ -3,13 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
-from pathlib import Path
+from collections.abc import Sequence
 
-import httpx
-
-from daily_reading_list.config import ModelResolver
 from daily_reading_list.harness import HarnessRunner
 
 
@@ -36,24 +31,14 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(
     argv: Sequence[str] | None = None,
     *,
-    workspace_dir: Path | None = None,
-    env: Mapping[str, str] | None = None,
-    http_transport: httpx.BaseTransport | None = None,
-    model_resolver: ModelResolver | None = None,
-    clock: Callable[[], datetime] | None = None,
+    runner: HarnessRunner | None = None,
 ) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.command == "run":
-        runner = HarnessRunner(
-            workspace_dir=workspace_dir,
-            env=env,
-            http_transport=http_transport,
-            model_resolver=model_resolver,
-            clock=clock,
-        )
-        runner.run(days=args.days)
+        active_runner = runner or HarnessRunner()
+        active_runner.run(days=args.days)
         return 0
 
     return 1

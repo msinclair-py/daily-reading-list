@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+
+@dataclass(frozen=True)
+class DateWindow:
+    """UTC publication lookback interval queried against scholarly Sources."""
+
+    start: datetime
+    end: datetime
 
 
 class Topic(BaseModel):
@@ -15,6 +24,9 @@ class Topic(BaseModel):
     intent: str = Field(min_length=1)
     keywords: list[str] = Field(min_length=1)
     exclude_keywords: list[str] = Field(default_factory=list)
+
+    def to_prompt_dict(self) -> dict[str, str]:
+        return {"name": self.name, "intent": self.intent}
 
 
 class Paper(BaseModel):
@@ -28,6 +40,28 @@ class Paper(BaseModel):
     abstract: str
     canonical_url: str
     candidate_topics: list[str]
+
+    def to_triage_prompt_dict(self) -> dict[str, Any]:
+        return {
+            "paper_id": self.paper_id,
+            "title": self.title,
+            "authors": self.authors,
+            "published_date": self.published_date.isoformat(),
+            "source": self.source,
+            "candidate_topics": self.candidate_topics,
+            "abstract": self.abstract,
+        }
+
+    def to_summary_prompt_dict(self) -> dict[str, Any]:
+        return {
+            "paper_id": self.paper_id,
+            "title": self.title,
+            "authors": self.authors,
+            "published_date": self.published_date.isoformat(),
+            "source": self.source,
+            "canonical_url": self.canonical_url,
+            "abstract": self.abstract,
+        }
 
 
 class PaperTriageAssessment(BaseModel):
@@ -68,17 +102,14 @@ class PaperSynthesis(BaseModel):
     extended_summary: ExtendedSummary
 
 
-SynthesisBasis = Literal["Abstract Only"]
-
-
-class CuratedPaper(BaseModel):
-    """A Paper selected by Triage and synthesized for inclusion in a Digest."""
+class DigestEntry(BaseModel):
+    """A Paper selected by Triage and synthesized for a Digest."""
 
     paper: Paper
     matched_topic: str
     relevance_score: int = Field(ge=1, le=10)
     triage_rationale: str
-    synthesis_basis: SynthesisBasis = "Abstract Only"
+    synthesis_basis: Literal["Abstract Only"] = "Abstract Only"
     brief: Brief
     extended_summary: ExtendedSummary
 
@@ -88,4 +119,4 @@ class Digest(BaseModel):
 
     digest_date: date
     generated_at: datetime
-    papers: list[CuratedPaper]
+    papers: list[DigestEntry]

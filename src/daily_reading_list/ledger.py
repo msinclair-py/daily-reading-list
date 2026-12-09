@@ -7,18 +7,19 @@ import sqlite3
 from collections.abc import Sequence
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 from daily_reading_list.domain import (
     Brief,
-    CuratedPaper,
     Digest,
+    DigestEntry,
     ExtendedSummary,
     Paper,
 )
 
 
-class SqliteLedger:
-    """Persists seen-Paper identifiers and structured Digest editions in local SQLite."""
+class SqliteDigestStore:
+    """Persists seen-Paper identifiers and dated Digest editions in local SQLite."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -52,7 +53,6 @@ class SqliteLedger:
                 CREATE TABLE IF NOT EXISTS digest_papers (
                     digest_date TEXT NOT NULL,
                     paper_id TEXT NOT NULL,
-                    position INTEGER NOT NULL,
                     title TEXT NOT NULL,
                     authors_json TEXT NOT NULL,
                     published_date TEXT NOT NULL,
@@ -80,28 +80,27 @@ class SqliteLedger:
             rows = conn.execute("SELECT paper_id FROM seen_papers").fetchall()
             return {str(row["paper_id"]) for row in rows}
 
-    def get_last_digest_timestamp(self) -> datetime | None:
+    def count_digest_papers(self, digest_date: date) -> int:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT generated_at FROM digests ORDER BY generated_at DESC LIMIT 1"
+                "SELECT COUNT(*) AS cnt FROM digest_papers WHERE digest_date = ?",
+                (digest_date.isoformat(),),
             ).fetchone()
-            if row is None:
-                return None
-            return datetime.fromisoformat(str(row["generated_at"]))
+            return int(row["cnt"]) if row is not None else 0
 
     def persist_digest_run(
         self,
         *,
         digest_date: date,
         generated_at: datetime,
-        evaluated_papers: Sequence[Paper],
-        curated_papers: Sequence[CuratedPaper],
+        scored_papers: Sequence[Paper],
+        new_entries: Sequence[DigestEntry],
     ) -> Digest:
         date_key = digest_date.isoformat()
         generated_iso = generated_at.isoformat()
 
         with self._connect() as conn:
-            for paper in evaluated_papers:
+            for paper in scored_papers:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO seen_papers (
@@ -126,27 +125,16 @@ class SqliteLedger:
                 )
 
             conn.execute(
-                """
-                INSERT INTO digests (digest_date, generated_at)
-                VALUES (?, ?)
-                ON CONFLICT(digest_date) DO UPDATE SET generated_at = excluded.generated_at
-                """,
+                "INSERT OR IGNORE INTO digests (digest_date, generated_at) VALUES (?, ?)",
                 (date_key, generated_iso),
             )
 
-            existing_count_row = conn.execute(
-                "SELECT COALESCE(MAX(position), -1) AS max_pos FROM digest_papers WHERE digest_date = ?",
-                (date_key,),
-            ).fetchone()
-            next_position = int(existing_count_row["max_pos"]) + 1 if existing_count_row else 0
-
-            for offset, curated in enumerate(curated_papers):
+            for entry in new_entries:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO digest_papers (
                         digest_date,
                         paper_id,
-                        position,
                         title,
                         authors_json,
                         published_date,
@@ -163,28 +151,27 @@ class SqliteLedger:
                         key_findings,
                         limitations_and_caveats,
                         topic_relevance
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         date_key,
-                        curated.paper.paper_id,
-                        next_position + offset,
-                        curated.paper.title,
-                        json.dumps(curated.paper.authors),
-                        curated.paper.published_date.isoformat(),
-                        curated.paper.source,
-                        curated.paper.canonical_url,
-                        curated.paper.abstract,
-                        curated.matched_topic,
-                        curated.relevance_score,
-                        curated.triage_rationale,
-                        curated.synthesis_basis,
-                        curated.brief.takeaway,
-                        curated.extended_summary.problem_and_motivation,
-                        curated.extended_summary.methodology_and_approach,
-                        curated.extended_summary.key_findings,
-                        curated.extended_summary.limitations_and_caveats,
-                        curated.extended_summary.topic_relevance,
+                        entry.paper.paper_id,
+                        entry.paper.title,
+                        json.dumps(entry.paper.authors),
+                        entry.paper.published_date.isoformat(),
+                        entry.paper.source,
+                        entry.paper.canonical_url,
+                        entry.paper.abstract,
+                        entry.matched_topic,
+                        entry.relevance_score,
+                        entry.triage_rationale,
+                        entry.synthesis_basis,
+                        entry.brief.takeaway,
+                        entry.extended_summary.problem_and_motivation,
+                        entry.extended_summary.methodology_and_approach,
+                        entry.extended_summary.key_findings,
+                        entry.extended_summary.limitations_and_caveats,
+                        entry.extended_summary.topic_relevance,
                     ),
                 )
 
@@ -198,19 +185,19 @@ class SqliteLedger:
                 (date_key,),
             ).fetchone()
             if digest_row is None:
-                msg = f"Digest for {date_key} not found in SQLite ledger."
+                msg = f"Digest for {date_key} not found in SQLite store."
                 raise KeyError(msg)
 
             paper_rows = conn.execute(
                 """
                 SELECT * FROM digest_papers
                 WHERE digest_date = ?
-                ORDER BY position ASC
+                ORDER BY relevance_score DESC, published_date DESC, paper_id ASC
                 """,
                 (date_key,),
             ).fetchall()
 
-        curated_list: list[CuratedPaper] = []
+        entries: list[DigestEntry] = []
         for row in paper_rows:
             authors = [str(item) for item in json.loads(str(row["authors_json"]))]
             matched_topic = str(row["matched_topic"])
@@ -224,26 +211,25 @@ class SqliteLedger:
                 canonical_url=str(row["canonical_url"]),
                 candidate_topics=[matched_topic],
             )
-            curated_list.append(
-                CuratedPaper(
-                    paper=paper,
-                    matched_topic=matched_topic,
-                    relevance_score=int(row["relevance_score"]),
-                    triage_rationale=str(row["triage_rationale"]),
-                    synthesis_basis="Abstract Only",
-                    brief=Brief(takeaway=str(row["brief_takeaway"])),
-                    extended_summary=ExtendedSummary(
-                        problem_and_motivation=str(row["problem_and_motivation"]),
-                        methodology_and_approach=str(row["methodology_and_approach"]),
-                        key_findings=str(row["key_findings"]),
-                        limitations_and_caveats=str(row["limitations_and_caveats"]),
-                        topic_relevance=str(row["topic_relevance"]),
-                    ),
-                )
-            )
+            entry_payload: dict[str, Any] = {
+                "paper": paper,
+                "matched_topic": matched_topic,
+                "relevance_score": int(row["relevance_score"]),
+                "triage_rationale": str(row["triage_rationale"]),
+                "synthesis_basis": str(row["synthesis_basis"]),
+                "brief": Brief(takeaway=str(row["brief_takeaway"])),
+                "extended_summary": ExtendedSummary(
+                    problem_and_motivation=str(row["problem_and_motivation"]),
+                    methodology_and_approach=str(row["methodology_and_approach"]),
+                    key_findings=str(row["key_findings"]),
+                    limitations_and_caveats=str(row["limitations_and_caveats"]),
+                    topic_relevance=str(row["topic_relevance"]),
+                ),
+            }
+            entries.append(DigestEntry.model_validate(entry_payload))
 
         return Digest(
             digest_date=date.fromisoformat(str(digest_row["digest_date"])),
             generated_at=datetime.fromisoformat(str(digest_row["generated_at"])),
-            papers=curated_list,
+            papers=entries,
         )

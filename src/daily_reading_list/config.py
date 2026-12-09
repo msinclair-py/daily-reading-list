@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, model_validator
 from pydantic_ai.models import Model
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 
 from daily_reading_list.domain import Topic
 
@@ -94,8 +95,14 @@ def resolve_api_key(profile: ModelProfile, env: Mapping[str, str]) -> str:
 
 
 def build_default_model(profile: ModelProfile, api_key: str) -> Model:
-    if profile.provider == "openai_compatible" and not profile.base_url:
-        msg = f"Model profile '{profile.model}' with provider 'openai_compatible' requires 'base_url'."
-        raise ValueError(msg)
+    if profile.provider == "openai_compatible":
+        assert profile.base_url is not None
+        compatible_provider = OpenAICompatibleProvider(
+            "openai_compatible",
+            base_url=profile.base_url,
+            api_key=api_key,
+        )
+        return OpenAIChatModel(profile.model, provider=compatible_provider)
+
     openai_provider = OpenAIProvider(api_key=api_key, base_url=profile.base_url)
     return OpenAIChatModel(profile.model, provider=openai_provider)

@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 
 import httpx
 
-from daily_reading_list.domain import Paper, Topic
+from daily_reading_list.domain import DateWindow, Paper, Topic
 
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
@@ -40,19 +40,18 @@ def _format_keyword_clause(keyword: str) -> str:
 
 
 def _format_arxiv_timestamp(moment: datetime) -> str:
-    utc_moment = moment.astimezone(UTC)
-    return utc_moment.strftime("%Y%m%d%H%M")
+    return moment.astimezone(UTC).strftime("%Y%m%d%H%M")
 
 
-def build_arxiv_search_query(topic: Topic, window_start: datetime, window_end: datetime) -> str:
+def build_arxiv_search_query(topic: Topic, window: DateWindow) -> str:
     or_keywords = " OR ".join(_format_keyword_clause(kw) for kw in topic.keywords)
-    start_str = _format_arxiv_timestamp(window_start)
-    end_str = _format_arxiv_timestamp(window_end)
+    start_str = _format_arxiv_timestamp(window.start)
+    end_str = _format_arxiv_timestamp(window.end)
     return f"({or_keywords}) AND submittedDate:[{start_str} TO {end_str}]"
 
 
 class ArxivSource:
-    """Queries the arXiv Atom feed per Topic and parses candidate Papers."""
+    """Queries the arXiv Atom Source per Topic and parses candidate Papers."""
 
     def __init__(self, client: httpx.Client) -> None:
         self._client = client
@@ -61,11 +60,10 @@ class ArxivSource:
         self,
         *,
         topic: Topic,
-        window_start: datetime,
-        window_end: datetime,
+        window: DateWindow,
         candidate_limit: int,
     ) -> list[Paper]:
-        search_query = build_arxiv_search_query(topic, window_start, window_end)
+        search_query = build_arxiv_search_query(topic, window)
         has_exclusions = any(kw.strip() for kw in topic.exclude_keywords)
         source_fetch_limit = (
             min(max(candidate_limit * 3, candidate_limit + 10), 200)
@@ -83,27 +81,25 @@ class ArxivSource:
             },
         )
         response.raise_for_status()
-        return self._parse_atom_feed(
+        return self._parse_atom_entries(
             xml_text=response.text,
             topic=topic,
-            window_start=window_start,
-            window_end=window_end,
+            window=window,
             candidate_limit=candidate_limit,
         )
 
-    def _parse_atom_feed(
+    def _parse_atom_entries(
         self,
         *,
         xml_text: str,
         topic: Topic,
-        window_start: datetime,
-        window_end: datetime,
+        window: DateWindow,
         candidate_limit: int,
     ) -> list[Paper]:
         root = ET.fromstring(xml_text)
         lowered_exclusions = [kw.lower() for kw in topic.exclude_keywords if kw.strip()]
-        start_utc = window_start.astimezone(UTC)
-        end_utc = window_end.astimezone(UTC)
+        start_utc = window.start.astimezone(UTC)
+        end_utc = window.end.astimezone(UTC)
         papers: list[Paper] = []
 
         for entry in root.findall("atom:entry", ATOM_NS):
@@ -123,7 +119,9 @@ class ArxivSource:
             published_raw = entry.findtext("atom:published", default="", namespaces=ATOM_NS).strip()
             if not published_raw:
                 continue
-            published_dt = datetime.fromisoformat(published_raw.replace("Z", "+00:00")).astimezone(UTC)
+            published_dt = datetime.fromisoformat(
+                published_raw.replace("Z", "+00:00")
+            ).astimezone(UTC)
 
             updated_raw = entry.findtext("atom:updated", default="", namespaces=ATOM_NS).strip()
             updated_dt = (
@@ -131,8 +129,7 @@ class ArxivSource:
                 if updated_raw
                 else published_dt
             )
-            latest_dt = max(published_dt, updated_dt)
-            if latest_dt < start_utc or published_dt > end_utc:
+            if max(published_dt, updated_dt) < start_utc or published_dt > end_utc:
                 continue
 
             haystack = f"{title}\n{abstract}".lower()

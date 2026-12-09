@@ -19,7 +19,8 @@ from daily_reading_list.domain import (
 TRIAGE_INSTRUCTIONS = (
     "You perform Triage for a daily research literature Digest. "
     "Score each candidate Paper from 1 to 10 against the reader's Topic natural-language intents, "
-    "assign the single best matched_topic from the configured Topics, and provide a concise one-line rationale."
+    "assign the single best matched_topic from the Paper's candidate_topics, "
+    "and provide a concise one-line rationale."
 )
 
 SUMMARIZER_INSTRUCTIONS = (
@@ -46,30 +47,23 @@ def run_triage_batches(
         output_type=TriageBatchOutput,
         instructions=TRIAGE_INSTRUCTIONS,
     )
-    topics_payload = [{"name": topic.name, "intent": topic.intent} for topic in topics]
+    topics_payload = [topic.to_prompt_dict() for topic in topics]
     assessments_by_id: dict[str, PaperTriageAssessment] = {}
 
     for start in range(0, len(candidates), batch_size):
         batch = candidates[start : start + batch_size]
-        papers_payload = [
-            {
-                "paper_id": paper.paper_id,
-                "title": paper.title,
-                "authors": paper.authors,
-                "published_date": paper.published_date.isoformat(),
-                "source": paper.source,
-                "candidate_topics": paper.candidate_topics,
-                "abstract": paper.abstract,
-            }
-            for paper in batch
-        ]
+        batch_ids = {paper.paper_id for paper in batch}
         prompt = json.dumps(
-            {"topics": topics_payload, "candidate_papers": papers_payload},
+            {
+                "topics": topics_payload,
+                "candidate_papers": [paper.to_triage_prompt_dict() for paper in batch],
+            },
             indent=2,
         )
         result = agent.run_sync(prompt)
         for assessment in result.output.assessments:
-            assessments_by_id[assessment.paper_id] = assessment
+            if assessment.paper_id in batch_ids:
+                assessments_by_id[assessment.paper_id] = assessment
 
     return assessments_by_id
 
@@ -89,19 +83,8 @@ def summarize_paper_abstract(
     prompt = json.dumps(
         {
             "synthesis_basis": "Abstract Only",
-            "matched_topic": {
-                "name": matched_topic.name,
-                "intent": matched_topic.intent,
-            },
-            "paper": {
-                "paper_id": paper.paper_id,
-                "title": paper.title,
-                "authors": paper.authors,
-                "published_date": paper.published_date.isoformat(),
-                "source": paper.source,
-                "canonical_url": paper.canonical_url,
-                "abstract": paper.abstract,
-            },
+            "matched_topic": matched_topic.to_prompt_dict(),
+            "paper": paper.to_summary_prompt_dict(),
         },
         indent=2,
     )

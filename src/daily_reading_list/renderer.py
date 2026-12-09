@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 
-from daily_reading_list.domain import CuratedPaper, Digest
+from daily_reading_list.domain import Digest, DigestEntry
 
 
 def format_abbreviated_authors(authors: list[str]) -> str:
@@ -23,7 +23,7 @@ def format_full_authors(authors: list[str]) -> str:
     return ", ".join(authors)
 
 
-def _render_paper_card(entry: CuratedPaper) -> str:
+def _render_paper_card(entry: DigestEntry) -> str:
     paper = entry.paper
     ext = entry.extended_summary
     title = html.escape(paper.title, quote=True)
