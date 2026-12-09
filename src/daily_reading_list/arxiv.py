@@ -75,8 +75,8 @@ class ArxivSource:
                 existing = discovered_by_id.get(paper.paper_id)
                 if existing is None:
                     discovered_by_id[paper.paper_id] = paper
-                elif topic.name not in existing.candidate_topics:
-                    existing.candidate_topics.append(topic.name)
+                else:
+                    discovered_by_id[paper.paper_id] = existing.with_additional_topic(topic.name)
         return list(discovered_by_id.values())
 
     def fetch_topic_candidates(
@@ -87,15 +87,14 @@ class ArxivSource:
         candidate_limit: int,
     ) -> list[Paper]:
         search_query = build_arxiv_search_query(topic, window)
-        has_exclusions = any(kw.strip() for kw in topic.exclude_keywords)
         page_size = (
             max(candidate_limit * 2, candidate_limit + 10)
-            if has_exclusions
+            if topic.has_exclusions
             else candidate_limit
         )
 
         collected: list[Paper] = []
-        seen_raw_ids: set[str] = set()
+        seen_entry_ids: set[str] = set()
         seen_in_topic: set[str] = set()
         start_offset = 0
 
@@ -111,13 +110,13 @@ class ArxivSource:
                 },
             )
             response.raise_for_status()
-            raw_ids, page_papers = self._parse_atom_entries(
+            entry_base_ids, page_papers = self._parse_atom_entries(
                 xml_text=response.text,
                 topic=topic,
                 window=window,
             )
-            new_raw_ids = [rid for rid in raw_ids if rid not in seen_raw_ids]
-            seen_raw_ids.update(raw_ids)
+            new_entry_ids = [eid for eid in entry_base_ids if eid not in seen_entry_ids]
+            seen_entry_ids.update(entry_base_ids)
 
             for paper in page_papers:
                 if paper.paper_id not in seen_in_topic:
@@ -126,9 +125,9 @@ class ArxivSource:
                     if len(collected) >= candidate_limit:
                         return collected
 
-            if not has_exclusions or len(raw_ids) < page_size or not new_raw_ids:
+            if len(entry_base_ids) < page_size or not new_entry_ids:
                 break
-            start_offset += len(raw_ids)
+            start_offset += len(entry_base_ids)
 
         return collected
 
@@ -141,10 +140,9 @@ class ArxivSource:
     ) -> tuple[list[str], list[Paper]]:
         root = ET.fromstring(xml_text)
         entries = root.findall("atom:entry", ATOM_NS)
-        lowered_exclusions = [kw.lower() for kw in topic.exclude_keywords if kw.strip()]
         start_utc = window.start.astimezone(UTC)
         end_utc = window.end.astimezone(UTC)
-        raw_ids: list[str] = []
+        entry_base_ids: list[str] = []
         papers: list[Paper] = []
 
         for entry in entries:
@@ -152,7 +150,7 @@ class ArxivSource:
             if not raw_id.strip():
                 continue
             base_id = normalize_arxiv_base_id(raw_id)
-            raw_ids.append(base_id)
+            entry_base_ids.append(base_id)
 
             title = _collapse_whitespace(
                 entry.findtext("atom:title", default="", namespaces=ATOM_NS)
@@ -172,8 +170,7 @@ class ArxivSource:
             if published_dt < start_utc or published_dt > end_utc:
                 continue
 
-            haystack = f"{title}\n{abstract}".lower()
-            if any(excluded in haystack for excluded in lowered_exclusions):
+            if topic.excludes_text(f"{title}\n{abstract}"):
                 continue
 
             authors = [
@@ -195,4 +192,4 @@ class ArxivSource:
                 )
             )
 
-        return raw_ids, papers
+        return entry_base_ids, papers

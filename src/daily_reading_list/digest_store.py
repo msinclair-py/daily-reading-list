@@ -75,10 +75,20 @@ class SqliteDigestStore:
                 "INSERT OR IGNORE INTO seen_papers (paper_id) VALUES (?)",
                 [(paper_id,) for paper_id in seen_paper_ids],
             )
-            conn.execute(
-                "INSERT OR IGNORE INTO digests (digest_date, generated_at) VALUES (?, ?)",
-                (date_key, generated_iso),
-            )
+            if new_papers:
+                conn.execute(
+                    """
+                    INSERT INTO digests (digest_date, generated_at)
+                    VALUES (?, ?)
+                    ON CONFLICT(digest_date) DO UPDATE SET generated_at = excluded.generated_at
+                    """,
+                    (date_key, generated_iso),
+                )
+            else:
+                conn.execute(
+                    "INSERT OR IGNORE INTO digests (digest_date, generated_at) VALUES (?, ?)",
+                    (date_key, generated_iso),
+                )
             conn.executemany(
                 """
                 INSERT OR IGNORE INTO digest_papers (digest_date, paper_id, payload_json)

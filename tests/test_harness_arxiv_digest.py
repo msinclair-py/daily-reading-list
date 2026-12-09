@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
@@ -131,6 +130,8 @@ class _StubModelHarness:
     scores_by_id: Mapping[str, int] = field(default_factory=dict)
     default_score: int = 8
     first_try_invalid_topic: Mapping[str, str] = field(default_factory=dict)
+    first_try_omit_ids: set[str] = field(default_factory=set)
+    triage_id_decorator: Callable[[str], str] = lambda pid: pid
     summary_builder: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     resolved_profiles: list[tuple[str, str, str | None, str]] = field(default_factory=list)
     triage_batches: list[list[str]] = field(default_factory=list)
@@ -159,7 +160,7 @@ class _StubModelHarness:
 
                 assessments = [
                     {
-                        "paper_id": item["paper_id"],
+                        "paper_id": self.triage_id_decorator(item["paper_id"]),
                         "relevance_score": self.scores_by_id.get(
                             item["paper_id"], self.default_score
                         ),
@@ -171,6 +172,7 @@ class _StubModelHarness:
                         "rationale": f"Evaluated {item['paper_id']} against Topic intent.",
                     }
                     for item in candidates
+                    if is_retry or item["paper_id"] not in self.first_try_omit_ids
                 ]
                 return ModelResponse(
                     parts=[
@@ -327,7 +329,7 @@ def test_cli_run_renders_self_contained_arxiv_abstract_digest_from_root_configs(
     assert "Flow matching and diffusion methods" in stub_model.triage_prompts[0]
 
     assert len(captured_requests) == 1
-    search_query = parse_qs(urlparse(str(captured_requests[0].url)).query)["search_query"][0]
+    search_query = captured_requests[0].url.params["search_query"]
     assert 'all:"flow matching" OR all:"protein design"' in search_query
     assert "submittedDate:[202612071400 TO 202612091400]" in search_query
 
@@ -413,7 +415,7 @@ def test_cli_run_defaults_to_two_day_window_and_honors_explicit_days_override(
         )
         == 0
     )
-    default_query = parse_qs(urlparse(str(default_requests[0].url)).query)["search_query"][0]
+    default_query = default_requests[0].url.params["search_query"]
     assert "submittedDate:[202612071400 TO 202612091400]" in default_query
     assert default_model.triage_batches == [["2612.01010"]]
     default_html = (ws_default / "output" / "index.html").read_text(encoding="utf-8")
@@ -435,7 +437,7 @@ def test_cli_run_defaults_to_two_day_window_and_honors_explicit_days_override(
         )
         == 0
     )
-    override_query = parse_qs(urlparse(str(override_requests[0].url)).query)["search_query"][0]
+    override_query = override_requests[0].url.params["search_query"]
     assert "submittedDate:[202612041400 TO 202612091400]" in override_query
     assert override_model.triage_batches == [["2612.01010", "2612.00500"]]
     override_html = (ws_override / "output" / "index.html").read_text(encoding="utf-8")
@@ -443,7 +445,7 @@ def test_cli_run_defaults_to_two_day_window_and_honors_explicit_days_override(
     assert "Four-Day-Old Single-Shot LDPC Decoder" in override_html
 
 
-def test_arxiv_source_filters_excluded_keywords_locally_and_enforces_per_topic_candidate_cap(
+def test_arxiv_source_excludes_keywords_locally_and_enforces_per_topic_candidate_cap(
     tmp_path: Path,
 ) -> None:
     _write_workspace_configs(
@@ -526,10 +528,9 @@ def test_arxiv_source_filters_excluded_keywords_locally_and_enforces_per_topic_c
     ]
 
     def handle_http(request: httpx.Request) -> httpx.Response:
-        params = parse_qs(urlparse(str(request.url)).query)
-        start_idx = int(params.get("start", ["0"])[0])
-        max_results = int(params["max_results"][0])
-        if "scientific workflow" in params["search_query"][0]:
+        start_idx = int(request.url.params.get("start", "0"))
+        max_results = int(request.url.params["max_results"])
+        if "scientific workflow" in request.url.params["search_query"]:
             sliced = science_entries[start_idx : start_idx + max_results]
         else:
             sliced = battery_entries[start_idx : start_idx + max_results]
@@ -800,10 +801,13 @@ def test_triage_batches_unseen_candidates_enforces_score_and_digest_cap_and_isol
             "2612.06003": 7,
             "2612.06019": 7,
         },
+        first_try_omit_ids={"2612.06005"},
+        triage_id_decorator=lambda pid: f"arxiv:{pid}v1",
     )
 
     assert _run_cli(tmp_path, transport=_recording_transport(feed_xml), stub_model=stub_model) == 0
 
+    assert stub_model.triage_retries == 1
     assert [len(batch) for batch in stub_model.triage_batches] == [18, 5]
     assert stub_model.summarizer_calls == [
         (1, "2612.06005"),

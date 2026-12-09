@@ -16,7 +16,6 @@ from daily_reading_list.config import (
     build_default_model,
     load_models_config,
     load_topics_config,
-    resolve_api_key,
 )
 from daily_reading_list.digest_store import SqliteDigestStore
 from daily_reading_list.domain import DateWindow, DigestPaper
@@ -53,7 +52,7 @@ class HarnessRunner:
         topics_config = load_topics_config(self._workspace_dir / "topics.json")
         models_config = load_models_config(self._workspace_dir / "models.json")
         active_profile = models_config.get_active_profile()
-        api_key = resolve_api_key(active_profile, self._env)
+        api_key = active_profile.resolve_api_key(self._env)
         model = self._model_resolver(active_profile, api_key)
 
         settings = topics_config.settings
@@ -87,23 +86,16 @@ class HarnessRunner:
         )
 
         new_papers = [
-            DigestPaper(
+            DigestPaper.from_synthesis(
                 paper=selected.paper,
-                matched_topic=selected.matched_topic.name,
-                relevance_score=selected.assessment.relevance_score,
-                triage_rationale=selected.assessment.rationale,
-                synthesis_basis="Abstract Only",
-                brief=synthesis.brief,
-                extended_summary=synthesis.extended_summary,
-            )
-            for selected in selected_papers
-            for synthesis in [
-                summarize_paper_abstract(
+                assessment=selected.assessment,
+                synthesis=summarize_paper_abstract(
                     model=model,
                     paper=selected.paper,
                     matched_topic=selected.matched_topic,
-                )
-            ]
+                ),
+            )
+            for selected in selected_papers
         ]
 
         persisted_digest = store.persist_digest_run(

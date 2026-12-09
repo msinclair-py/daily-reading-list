@@ -9,7 +9,9 @@ from dataclasses import dataclass
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.models import Model
 
+from daily_reading_list.arxiv import normalize_arxiv_base_id
 from daily_reading_list.domain import (
+    ABSTRACT_ONLY_BASIS,
     Paper,
     PaperSynthesis,
     PaperTriageAssessment,
@@ -20,9 +22,9 @@ from daily_reading_list.domain import (
 
 TRIAGE_INSTRUCTIONS = (
     "You perform Triage for a daily research literature Digest. "
-    "Score each candidate Paper from 1 to 10 against the reader's Topic natural-language intents, "
-    "assign the single best matched_topic from the Paper's candidate_topics, "
-    "and provide a concise one-line rationale."
+    "Score every candidate Paper in candidate_papers from 1 to 10 against the reader's Topic "
+    "natural-language intents, assign the single best matched_topic from each Paper's "
+    "candidate_topics, and provide a concise one-line rationale."
 )
 
 SUMMARIZER_INSTRUCTIONS = (
@@ -40,6 +42,13 @@ class SelectedPaper:
     paper: Paper
     assessment: PaperTriageAssessment
     matched_topic: Topic
+
+    def rank_key(self) -> tuple[int, int, str]:
+        return paper_rank_key(
+            relevance_score=self.assessment.relevance_score,
+            published_date=self.paper.published_date,
+            paper_id=self.paper.paper_id,
+        )
 
 
 def triage_papers(
@@ -66,19 +75,38 @@ def triage_papers(
     )
 
     @agent.output_validator
-    def _validate_eligible_topics(
+    def _validate_triage_batch(
         ctx: RunContext[dict[str, Paper]],
         output: TriageBatchOutput,
     ) -> TriageBatchOutput:
+        normalized_assessments: list[PaperTriageAssessment] = []
+        seen_ids: set[str] = set()
         for item in output.assessments:
-            candidate = ctx.deps.get(item.paper_id)
-            if candidate is not None and item.matched_topic not in candidate.candidate_topics:
+            normalized_id = normalize_arxiv_base_id(item.paper_id)
+            candidate = ctx.deps.get(normalized_id)
+            if candidate is None:
                 msg = (
-                    f"Paper '{item.paper_id}' matched_topic '{item.matched_topic}' "
+                    f"Unknown paper_id '{item.paper_id}'; expected one of {list(ctx.deps.keys())}."
+                )
+                raise ModelRetry(msg)
+            if item.matched_topic not in candidate.candidate_topics:
+                msg = (
+                    f"Paper '{normalized_id}' matched_topic '{item.matched_topic}' "
                     f"must be one of its eligible candidate_topics: {candidate.candidate_topics}."
                 )
                 raise ModelRetry(msg)
-        return output
+            seen_ids.add(normalized_id)
+            normalized_assessments.append(
+                item
+                if item.paper_id == normalized_id
+                else item.model_copy(update={"paper_id": normalized_id})
+            )
+
+        missing_ids = [pid for pid in ctx.deps if pid not in seen_ids]
+        if missing_ids:
+            msg = f"Missing Triage assessments for candidate paper_ids: {missing_ids}."
+            raise ModelRetry(msg)
+        return TriageBatchOutput(assessments=normalized_assessments)
 
     for start in range(0, len(candidates), batch_size):
         batch = candidates[start : start + batch_size]
@@ -103,9 +131,7 @@ def triage_papers(
         )
         result = agent.run_sync(prompt, deps=batch_by_id)
         for assessment in result.output.assessments:
-            candidate = batch_by_id.get(assessment.paper_id)
-            if candidate is not None and assessment.matched_topic in candidate.candidate_topics:
-                assessments_by_id[assessment.paper_id] = assessment
+            assessments_by_id[assessment.paper_id] = assessment
 
     scored_ids = [paper.paper_id for paper in candidates if paper.paper_id in assessments_by_id]
     qualified: list[SelectedPaper] = []
@@ -124,13 +150,7 @@ def triage_papers(
             )
         )
 
-    qualified.sort(
-        key=lambda item: paper_rank_key(
-            relevance_score=item.assessment.relevance_score,
-            published_date=item.paper.published_date,
-            paper_id=item.paper.paper_id,
-        )
-    )
+    qualified.sort(key=SelectedPaper.rank_key)
     return scored_ids, qualified[:limit]
 
 
@@ -148,22 +168,11 @@ def summarize_paper_abstract(
     )
     prompt = json.dumps(
         {
-            "synthesis_basis": "Abstract Only",
+            "synthesis_basis": ABSTRACT_ONLY_BASIS,
             "matched_topic": matched_topic.to_prompt_dict(),
             "paper": paper.to_summary_prompt_dict(),
         },
         indent=2,
     )
     result = agent.run_sync(prompt)
-    synthesis = result.output
-    caveats = synthesis.extended_summary.limitations_and_caveats.strip()
-    if "abstract" not in caveats.lower():
-        caveats = f"{caveats} (Synthesized from Abstract Only; full text was not inspected.)"
-        synthesis = synthesis.model_copy(
-            update={
-                "extended_summary": synthesis.extended_summary.model_copy(
-                    update={"limitations_and_caveats": caveats}
-                )
-            }
-        )
-    return synthesis
+    return result.output.with_abstract_only_caveat()
