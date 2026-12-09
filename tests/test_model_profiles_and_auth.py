@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import html
 import json
 import stat
 import sys
 import types
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,11 +15,9 @@ import pytest
 from pydantic import ValidationError
 from pydantic_ai.messages import (
     ModelMessage,
-    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
-    UserPromptPart,
 )
 from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel
@@ -36,44 +33,22 @@ from daily_reading_list.config import (
     build_default_model,
     load_models_config,
 )
+from tests.support import (
+    FIXED_NOW,
+    arxiv_entry,
+    build_arxiv_atom_feed,
+    extract_initial_user_prompt,
+    single_paper_arxiv_transport,
+    write_workspace_configs,
+)
 
-FIXED_NOW = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)
-
-
-def _extract_initial_user_prompt(messages: list[ModelMessage]) -> str:
-    for message in messages:
-        if isinstance(message, ModelRequest):
-            for part in message.parts:
-                if isinstance(part, UserPromptPart) and isinstance(part.content, str):
-                    return part.content
-    return ""
-
-
-def _single_paper_arxiv_transport(*, arxiv_id: str, title: str) -> httpx.MockTransport:
-    escaped_title = html.escape(title)
-    xml_text = f"""<?xml version="1.0" encoding="UTF-8"?>
-<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
-  <title>ArXiv Query</title>
-  <id>http://arxiv.org/api/test</id>
-  <updated>2026-12-09T14:00:00Z</updated>
-  <entry>
-    <id>http://arxiv.org/abs/{arxiv_id}v1</id>
-    <updated>2026-12-08T18:00:00Z</updated>
-    <published>2026-12-08T18:00:00Z</published>
-    <title>{escaped_title}</title>
-    <summary>Demonstrates bounded multi-provider evaluation for scientific literature Digests.</summary>
-    <author><name>Ada Lovelace</name></author>
-    <link href="http://arxiv.org/abs/{arxiv_id}v1" rel="alternate" type="text/html"/>
-  </entry>
-</feed>
-"""
-    return httpx.MockTransport(
-        lambda _request: httpx.Response(
-            200,
-            text=xml_text,
-            headers={"content-type": "application/atom+xml"},
-        )
-    )
+_DEFAULT_TOPICS: list[dict[str, Any]] = [
+    {
+        "name": "Scientific Foundation Models",
+        "intent": "Foundation models and inference workflows for physical sciences.",
+        "keywords": ["scientific foundation model"],
+    }
+]
 
 
 def _write_workspace(
@@ -81,18 +56,11 @@ def _write_workspace(
     *,
     models_config: Mapping[str, Any],
 ) -> None:
-    workspace_dir.mkdir(parents=True, exist_ok=True)
-    topics_doc = {
-        "topics": [
-            {
-                "name": "Scientific Foundation Models",
-                "intent": "Foundation models and inference workflows for physical sciences.",
-                "keywords": ["scientific foundation model"],
-            }
-        ]
-    }
-    (workspace_dir / "topics.json").write_text(json.dumps(topics_doc), encoding="utf-8")
-    (workspace_dir / "models.json").write_text(json.dumps(models_config), encoding="utf-8")
+    write_workspace_configs(
+        workspace_dir,
+        topics=_DEFAULT_TOPICS,
+        models_config=models_config,
+    )
 
 
 @dataclass(frozen=True)
@@ -104,14 +72,19 @@ class _ResolvedProfileCall:
 
 
 @dataclass(frozen=True)
-class _ObservedStageCall:
-    stage: str
-    provider: str
-    model: str
+class _ExpectedModeBehavior:
     output_mode: str
     output_tool_count: int
     function_tool_count: int
     has_schema_prompt: bool
+
+
+@dataclass(frozen=True)
+class _ObservedStageCall:
+    stage: str
+    provider: str
+    model: str
+    mode_behavior: _ExpectedModeBehavior
 
 
 @dataclass
@@ -132,7 +105,7 @@ class _RecordingModelAdapter:
         )
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            prompt_data = json.loads(_extract_initial_user_prompt(messages))
+            prompt_data = json.loads(extract_initial_user_prompt(messages))
             stage = "triage" if "candidate_papers" in prompt_data else "summarizer"
             output_mode = info.model_request_parameters.output_mode
             has_schema_prompt = bool(
@@ -144,10 +117,12 @@ class _RecordingModelAdapter:
                         stage=stage,
                         provider=profile.provider,
                         model=profile.model,
-                        output_mode=output_mode,
-                        output_tool_count=len(info.output_tools),
-                        function_tool_count=len(info.function_tools),
-                        has_schema_prompt=has_schema_prompt,
+                        mode_behavior=_ExpectedModeBehavior(
+                            output_mode=output_mode,
+                            output_tool_count=len(info.output_tools),
+                            function_tool_count=len(info.function_tools),
+                            has_schema_prompt=has_schema_prompt,
+                        ),
                     )
                 )
 
@@ -201,6 +176,13 @@ class _RecordingModelAdapter:
         return FunctionModel(respond, profile=profile.to_pydantic_ai_profile())
 
 
+@dataclass(frozen=True)
+class _StructuredModeCase:
+    name: str
+    profile_fields: Mapping[str, Any]
+    expected: _ExpectedModeBehavior
+
+
 def test_starter_models_json_and_active_profile_switching_across_all_providers(
     tmp_path: Path,
 ) -> None:
@@ -242,9 +224,18 @@ def test_starter_models_json_and_active_profile_switching_across_all_providers(
             assert isinstance(built, OpenAIChatModel)
             assert built.system == "openai_compatible"
 
-    # Commercial cloud providers still require explicit auth configuration
+    # Commercial cloud providers require explicit auth, and unknown typo fields fail fast
     with pytest.raises(ValidationError, match="requires explicit 'auth'"):
         ModelProfile.model_validate({"provider": "openai", "model": "gpt-4o-mini"})
+    with pytest.raises(ValidationError, match="structured_output_typo"):
+        ModelProfile.model_validate(
+            {
+                "provider": "openai_compatible",
+                "model": "llama3.3:70b",
+                "base_url": "http://localhost:11434/v1",
+                "structured_output_typo": "prompted",
+            }
+        )
 
     # Keyless local Ollama (`openai_compatible` without env vars) builds and runs cleanly
     ollama_built = build_default_model(
@@ -342,7 +333,7 @@ def test_starter_models_json_and_active_profile_switching_across_all_providers(
         runner = HarnessRunner(
             workspace_dir=ws,
             env=env,
-            http_transport=_single_paper_arxiv_transport(
+            http_transport=single_paper_arxiv_transport(
                 arxiv_id=f"2612.1000{idx}",
                 title=f"Provider Portability Benchmark {active_name}",
             ),
@@ -401,7 +392,7 @@ def test_per_stage_profile_overrides_route_triage_and_summarizer_with_active_pro
     both_runner = HarnessRunner(
         workspace_dir=ws_both,
         env={"GEMINI_API_KEY": "gk-fast", "ANTHROPIC_API_KEY": "sk-ant-deep"},
-        http_transport=_single_paper_arxiv_transport(
+        http_transport=single_paper_arxiv_transport(
             arxiv_id="2612.20001",
             title="Split-Stage Scientific Synthesis",
         ),
@@ -434,7 +425,7 @@ def test_per_stage_profile_overrides_route_triage_and_summarizer_with_active_pro
     partial_runner = HarnessRunner(
         workspace_dir=ws_partial,
         env=env,
-        http_transport=_single_paper_arxiv_transport(
+        http_transport=single_paper_arxiv_transport(
             arxiv_id="2612.20002",
             title="Fallback Triage With Custom Summarizer",
         ),
@@ -460,7 +451,7 @@ def test_per_stage_profile_overrides_route_triage_and_summarizer_with_active_pro
     invalid_runner = HarnessRunner(
         workspace_dir=ws_invalid,
         env=env,
-        http_transport=_single_paper_arxiv_transport(
+        http_transport=single_paper_arxiv_transport(
             arxiv_id="2612.20003",
             title="Unreachable Run",
         ),
@@ -515,21 +506,18 @@ def test_alcf_globus_auth_resolves_python_interface_cli_fallback_rotation_and_ex
         call_idx["n"] += 1
         idx = call_idx["n"]
         published = (current_time["now"] - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        xml_text = f"""<?xml version="1.0" encoding="UTF-8"?>
-<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
-  <title>ArXiv Query</title>
-  <id>http://arxiv.org/api/test</id>
-  <updated>{published}</updated>
-  <entry>
-    <id>http://arxiv.org/abs/2612.3000{idx}v1</id>
-    <updated>{published}</updated>
-    <published>{published}</published>
-    <title>ALCF Sophia Study #{idx}</title>
-    <summary>Evaluates foundation models on leadership computing infrastructure.</summary>
-    <author><name>Enrico Fermi</name></author>
-  </entry>
-</feed>"""
-        return httpx.Response(200, text=xml_text)
+        feed_xml = build_arxiv_atom_feed(
+            [
+                arxiv_entry(
+                    arxiv_id_with_version=f"2612.3000{idx}v1",
+                    title=f"ALCF Sophia Study #{idx}",
+                    authors=["Enrico Fermi"],
+                    published=published,
+                    summary="Evaluates foundation models on leadership computing infrastructure.",
+                )
+            ]
+        )
+        return httpx.Response(200, text=feed_xml)
 
     py_adapter = _RecordingModelAdapter()
     py_runner = HarnessRunner(
@@ -554,8 +542,8 @@ def test_alcf_globus_auth_resolves_python_interface_cli_fallback_rotation_and_ex
         encoding="utf-8"
     )
 
-    # 30-day Globus session_policy GARE via Python API classifies as session_expired=True,
-    # whereas a transient ConnectionError inside refresh_token.py classifies as session_expired=False.
+    # 30-day Globus session_policy GAREs & general expired grants classify as session_expired=True,
+    # whereas transient ConnectionError / TimeoutError inside refresh_token.py classify as False.
     class AuthorizationRequired(Exception):
         pass
 
@@ -566,12 +554,22 @@ def test_alcf_globus_auth_resolves_python_interface_cli_fallback_rotation_and_ex
         main(("run",), runner=py_runner)
     assert gare_exc.value.session_expired is True
 
+    token_behavior["error"] = RuntimeError("Refresh grant has expired for service inference")
+    with pytest.raises(AlcfAuthenticationError, match="alcf-tokens login inference") as grant_exc:
+        main(("run",), runner=py_runner)
+    assert grant_exc.value.session_expired is True
+
     token_behavior["error"] = ConnectionError(
         "Transient DNS error in globus_sdk/authorizers/refresh_token.py"
     )
     with pytest.raises(AlcfAuthenticationError) as transient_exc:
         main(("run",), runner=py_runner)
     assert transient_exc.value.session_expired is False
+
+    token_behavior["error"] = TimeoutError("Socket timeout expired while contacting Globus OAuth")
+    with pytest.raises(AlcfAuthenticationError) as timeout_exc:
+        main(("run",), runner=py_runner)
+    assert timeout_exc.value.session_expired is False
 
     # 2. CLI subprocess fallback (`alcf-tokens get-token inference`) when Python package is absent
     monkeypatch.setitem(sys.modules, "alcf_tokens", None)
@@ -611,7 +609,7 @@ esac
     cli_runner = HarnessRunner(
         workspace_dir=ws_cli,
         env=isolated_env,
-        http_transport=_single_paper_arxiv_transport(
+        http_transport=single_paper_arxiv_transport(
             arxiv_id="2612.30099",
             title="CLI Subprocess Token Fallback Study",
         ),
@@ -646,7 +644,7 @@ esac
     injected_runner = HarnessRunner(
         workspace_dir=ws_injected,
         env={"PATH": ""},
-        http_transport=_single_paper_arxiv_transport(
+        http_transport=single_paper_arxiv_transport(
             arxiv_id="2612.30100",
             title="Injected Token Adapter Study",
         ),
@@ -713,32 +711,52 @@ def test_structured_output_modes_and_disabled_tool_calling_validate_triage_and_s
     assert built_native.profile.get("default_structured_output_mode") == "native"
 
     # End-to-end HarnessRunner execution across prompted, auto+supports_tools=False, native, and tool modes
-    cases: list[tuple[str, dict[str, Any], tuple[str, int, int, bool]]] = [
-        (
-            "prompted-mode",
-            {"structured_output_mode": "prompted", "supports_tools": True},
-            ("prompted", 0, 0, True),
+    cases = [
+        _StructuredModeCase(
+            name="prompted-mode",
+            profile_fields={"structured_output_mode": "prompted", "supports_tools": True},
+            expected=_ExpectedModeBehavior(
+                output_mode="prompted",
+                output_tool_count=0,
+                function_tool_count=0,
+                has_schema_prompt=True,
+            ),
         ),
-        (
-            "auto-tools-disabled",
-            {"structured_output_mode": "auto", "supports_tools": False},
-            ("prompted", 0, 0, True),
+        _StructuredModeCase(
+            name="auto-tools-disabled",
+            profile_fields={"structured_output_mode": "auto", "supports_tools": False},
+            expected=_ExpectedModeBehavior(
+                output_mode="prompted",
+                output_tool_count=0,
+                function_tool_count=0,
+                has_schema_prompt=True,
+            ),
         ),
-        (
-            "native-mode",
-            {"structured_output_mode": "native", "supports_tools": False},
-            ("native", 0, 0, False),
+        _StructuredModeCase(
+            name="native-mode",
+            profile_fields={"structured_output_mode": "native", "supports_tools": False},
+            expected=_ExpectedModeBehavior(
+                output_mode="native",
+                output_tool_count=0,
+                function_tool_count=0,
+                has_schema_prompt=False,
+            ),
         ),
-        (
-            "tool-mode",
-            {"structured_output_mode": "tool", "supports_tools": True},
-            ("tool", 1, 0, False),
+        _StructuredModeCase(
+            name="tool-mode",
+            profile_fields={"structured_output_mode": "tool", "supports_tools": True},
+            expected=_ExpectedModeBehavior(
+                output_mode="tool",
+                output_tool_count=1,
+                function_tool_count=0,
+                has_schema_prompt=False,
+            ),
         ),
     ]
 
     retried_prompted_triage = False
-    for idx, (case_name, mode_fields, expected_observation) in enumerate(cases, start=1):
-        ws = tmp_path / case_name
+    for idx, case in enumerate(cases, start=1):
+        ws = tmp_path / case.name
         _write_workspace(
             ws,
             models_config={
@@ -748,61 +766,38 @@ def test_structured_output_modes_and_disabled_tool_calling_validate_triage_and_s
                         "provider": "openai_compatible",
                         "model": "Qwen/Qwen2.5-72B-Instruct",
                         "base_url": "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
-                        **mode_fields,
+                        **case.profile_fields,
                         "auth": {"type": "alcf_globus", "service": "inference"},
                     }
                 },
             },
         )
         adapter = _RecordingModelAdapter(
-            inject_malformed_first_prompted_triage=(case_name == "prompted-mode"),
+            inject_malformed_first_prompted_triage=(case.name == "prompted-mode"),
         )
         runner = HarnessRunner(
             workspace_dir=ws,
             env={},
-            http_transport=_single_paper_arxiv_transport(
+            http_transport=single_paper_arxiv_transport(
                 arxiv_id=f"2612.4000{idx}",
-                title=f"Structured Mode Trial {case_name}",
+                title=f"Structured Mode Trial {case.name}",
             ),
             model_resolver=adapter.resolve,
             alcf_token_resolver=lambda _service: "alcf-ephemeral-token",
             clock=lambda: FIXED_NOW,
         )
         assert main(("run",), runner=runner) == 0
-        if case_name == "prompted-mode":
+        if case.name == "prompted-mode":
             retried_prompted_triage = adapter.malformed_prompted_triage_injected
 
-        expected_mode, expected_out_tools, expected_fn_tools, expected_schema_prompt = (
-            expected_observation
-        )
-        assert [
-            (
-                c.stage,
-                c.output_mode,
-                c.output_tool_count,
-                c.function_tool_count,
-                c.has_schema_prompt,
-            )
-            for c in adapter.stage_calls
-        ] == [
-            (
-                "triage",
-                expected_mode,
-                expected_out_tools,
-                expected_fn_tools,
-                expected_schema_prompt,
-            ),
-            (
-                "summarizer",
-                expected_mode,
-                expected_out_tools,
-                expected_fn_tools,
-                expected_schema_prompt,
-            ),
+        assert [(c.stage, c.mode_behavior) for c in adapter.stage_calls] == [
+            ("triage", case.expected),
+            ("summarizer", case.expected),
         ]
         rendered_html = (ws / "output" / "index.html").read_text(encoding="utf-8")
         assert (
-            f"Synthesized Structured Mode Trial {case_name} via "
-            f"openai_compatible:Qwen/Qwen2.5-72B-Instruct ({expected_mode})." in rendered_html
+            f"Synthesized Structured Mode Trial {case.name} via "
+            f"openai_compatible:Qwen/Qwen2.5-72B-Instruct ({case.expected.output_mode})."
+            in rendered_html
         )
     assert retried_prompted_triage is True

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import html
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -13,10 +12,8 @@ import pytest
 from pydantic import ValidationError
 from pydantic_ai.messages import (
     ModelMessage,
-    ModelRequest,
     ModelResponse,
     ToolCallPart,
-    UserPromptPart,
 )
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -30,99 +27,14 @@ from daily_reading_list.config import (
     load_models_config,
     load_topics_config,
 )
-
-FIXED_NOW = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)
-
-
-def _recording_transport(
-    xml_text: str,
-    captured: list[httpx.Request] | None = None,
-) -> httpx.MockTransport:
-    def _handler(request: httpx.Request) -> httpx.Response:
-        if captured is not None:
-            captured.append(request)
-        return httpx.Response(
-            200,
-            text=xml_text,
-            headers={"content-type": "application/atom+xml"},
-        )
-
-    return httpx.MockTransport(_handler)
-
-
-def _extract_initial_user_prompt(messages: list[ModelMessage]) -> str:
-    for message in messages:
-        if isinstance(message, ModelRequest):
-            for part in message.parts:
-                if isinstance(part, UserPromptPart) and isinstance(part.content, str):
-                    return part.content
-    return ""
-
-
-def _build_arxiv_atom_feed(entries_xml: list[str]) -> str:
-    joined_entries = "\n".join(entries_xml)
-    return f"""<?xml version="1.0" encoding="UTF-8"?>
-<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
-  <title>ArXiv Query</title>
-  <id>http://arxiv.org/api/test</id>
-  <updated>2026-12-09T14:00:00Z</updated>
-  {joined_entries}
-</feed>
-"""
-
-
-def _arxiv_entry(
-    *,
-    arxiv_id_with_version: str,
-    title: str,
-    authors: list[str],
-    published: str,
-    summary: str,
-    updated: str | None = None,
-) -> str:
-    authors_xml = "\n".join(
-        f"    <author><name>{html.escape(author)}</name></author>" for author in authors
-    )
-    updated_ts = updated or published
-    return f"""  <entry>
-    <id>http://arxiv.org/abs/{arxiv_id_with_version}</id>
-    <updated>{updated_ts}</updated>
-    <published>{published}</published>
-    <title>{html.escape(title)}</title>
-    <summary>{html.escape(summary)}</summary>
-{authors_xml}
-    <link href="http://arxiv.org/abs/{arxiv_id_with_version}" rel="alternate" type="text/html"/>
-    <link title="pdf" href="http://arxiv.org/pdf/{arxiv_id_with_version}" rel="related" type="application/pdf"/>
-  </entry>"""
-
-
-def _write_workspace_configs(
-    workspace_dir: Path,
-    *,
-    topics: list[dict[str, Any]],
-    settings: dict[str, Any] | None = None,
-    models_config: dict[str, Any] | None = None,
-) -> None:
-    workspace_dir.mkdir(parents=True, exist_ok=True)
-    topics_doc: dict[str, Any] = {"topics": topics}
-    if settings is not None:
-        topics_doc["settings"] = settings
-    (workspace_dir / "topics.json").write_text(json.dumps(topics_doc), encoding="utf-8")
-
-    default_models_doc: dict[str, Any] = {
-        "active_profile": "default",
-        "profiles": {
-            "default": {
-                "provider": "openai",
-                "model": "gpt-4o-mini",
-                "auth": {"type": "env", "env_var": "OPENAI_API_KEY"},
-            }
-        },
-    }
-    (workspace_dir / "models.json").write_text(
-        json.dumps(models_config or default_models_doc),
-        encoding="utf-8",
-    )
+from tests.support import (
+    FIXED_NOW,
+    arxiv_entry as _arxiv_entry,
+    build_arxiv_atom_feed as _build_arxiv_atom_feed,
+    extract_initial_user_prompt as _extract_initial_user_prompt,
+    recording_arxiv_transport as _recording_transport,
+    write_workspace_configs as _write_workspace_configs,
+)
 
 
 @dataclass

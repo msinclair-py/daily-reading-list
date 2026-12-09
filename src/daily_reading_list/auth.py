@@ -9,16 +9,13 @@ import subprocess
 from collections.abc import Callable, Mapping
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 AlcfTokenResolver = Callable[[str], str]
 
 _EXPIRED_SESSION_MARKERS = (
     "invalid_grant",
-    "refresh token expired",
-    "refresh_token expired",
-    "token expired",
-    "session expired",
+    "expired",
     "authorizationrequired",
     "authorization required",
     "consentrequired",
@@ -51,7 +48,13 @@ class AlcfAuthenticationError(RuntimeError):
         super().__init__(message)
 
 
-def _is_expired_globus_session(detail: str) -> bool:
+def _is_expired_globus_session(
+    detail: str,
+    *,
+    exc: BaseException | None = None,
+) -> bool:
+    if isinstance(exc, TimeoutError):
+        return False
     lowered = detail.lower()
     return any(marker in lowered for marker in _EXPIRED_SESSION_MARKERS)
 
@@ -103,7 +106,7 @@ def resolve_alcf_globus_token(
             raw_token = python_getter(normalized_service)
         except Exception as exc:
             detail = f"{type(exc).__name__}: {exc}"
-            expired = _is_expired_globus_session(detail)
+            expired = _is_expired_globus_session(detail, exc=exc)
             msg = (
                 f"ALCF Globus token resolution failed for service '{normalized_service}' ({detail}). "
                 f"Run `{remediation}` to authenticate."
@@ -186,10 +189,19 @@ def resolve_alcf_globus_token(
 class EnvAuthConfig(BaseModel):
     """Environment-variable authentication strategy."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     type: Literal["env"] = "env"
     env_var: str = Field(min_length=1)
+
+    @field_validator("env_var")
+    @classmethod
+    def _strip_non_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            msg = "'env_var' must not be blank."
+            raise ValueError(msg)
+        return stripped
 
     def resolve_credential(
         self,
@@ -212,10 +224,19 @@ class EnvAuthConfig(BaseModel):
 class AlcfGlobusAuthConfig(BaseModel):
     """Dynamic ALCF Globus token authentication strategy via `alcf-tokens`."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     type: Literal["alcf_globus"] = "alcf_globus"
     service: str = Field(default="inference", min_length=1)
+
+    @field_validator("service")
+    @classmethod
+    def _strip_non_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            msg = "'service' must not be blank."
+            raise ValueError(msg)
+        return stripped
 
     def resolve_credential(
         self,
@@ -225,20 +246,19 @@ class AlcfGlobusAuthConfig(BaseModel):
         profile_label: str,
     ) -> str:
         del profile_label
-        normalized_service = self.service.strip() or "inference"
         if alcf_token_resolver is not None:
             return _require_non_empty_alcf_token(
-                alcf_token_resolver(normalized_service),
-                service=normalized_service,
+                alcf_token_resolver(self.service),
+                service=self.service,
                 source_label="ALCF token resolver",
             )
-        return resolve_alcf_globus_token(normalized_service, env=env)
+        return resolve_alcf_globus_token(self.service, env=env)
 
 
 class NoAuthConfig(BaseModel):
     """Keyless authentication strategy for unauthenticated local OpenAI-compatible servers."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     type: Literal["none"] = "none"
 
