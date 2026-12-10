@@ -86,6 +86,27 @@ def multi_source_transport(
 
 
 @dataclass
+class RecordingOsHooks:
+    """In-memory OS scheduler hook adapter confined to a temporary LaunchAgents directory."""
+
+    launch_agents_dir: Path
+    loaded_labels: set[str] = field(default_factory=set)
+    load_calls: list[tuple[str, Path]] = field(default_factory=list)
+    unload_calls: list[str] = field(default_factory=list)
+
+    def launchd_load(self, plist_path: Path, *, label: str) -> None:
+        self.load_calls.append((label, plist_path))
+        self.loaded_labels.add(label)
+
+    def launchd_unload(self, *, label: str) -> None:
+        self.unload_calls.append(label)
+        self.loaded_labels.discard(label)
+
+    def launchd_is_loaded(self, *, label: str) -> bool:
+        return label in self.loaded_labels
+
+
+@dataclass
 class StubModelHarness:
     scores_by_id: Mapping[str, int] = field(default_factory=dict)
     scores_by_title: Mapping[str, int] = field(default_factory=dict)

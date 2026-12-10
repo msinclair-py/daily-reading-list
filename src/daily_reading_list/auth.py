@@ -168,6 +168,7 @@ def resolve_alcf_globus_token(
     try:
         completed = subprocess.run(
             [cli_binary, "get-token", normalized_service],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,
