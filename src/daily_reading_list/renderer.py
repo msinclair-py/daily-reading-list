@@ -344,16 +344,20 @@ def render_digest_html(digest: Digest, *, dry_run: bool = False) -> str:
 """
 
 
-def write_digest_html(*, output_dir: Path, digest: Digest, dry_run: bool = False) -> Path:
-    """Write the self-contained dated Digest HTML (or isolated dry-run.html preview)."""
+def write_digest_html(*, output_dir: Path, digest: Digest) -> Path:
+    """Write the self-contained dated Digest HTML and update the top-level index.html entry page."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    html_content = render_digest_html(digest, dry_run=dry_run)
-    if dry_run:
-        preview_html_path = output_dir / "dry-run.html"
-        preview_html_path.write_text(html_content, encoding="utf-8")
-        return preview_html_path
+    html_content = render_digest_html(digest)
     dated_html_path = output_dir / f"{digest.digest_date.isoformat()}.html"
     index_html_path = output_dir / "index.html"
     dated_html_path.write_text(html_content, encoding="utf-8")
     index_html_path.write_text(html_content, encoding="utf-8")
     return index_html_path
+
+
+def write_dry_run_preview_html(*, output_dir: Path, digest: Digest) -> Path:
+    """Write an isolated dry-run.html preview without modifying published Digest HTML files."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    preview_html_path = output_dir / "dry-run.html"
+    preview_html_path.write_text(render_digest_html(digest, dry_run=True), encoding="utf-8")
+    return preview_html_path

@@ -20,7 +20,7 @@ from daily_reading_list.config import (
 from daily_reading_list.digest_store import SqliteDigestStore
 from daily_reading_list.domain import Digest, DigestPaper, Paper
 from daily_reading_list.identity import deduplicate_discovered_papers
-from daily_reading_list.renderer import write_digest_html
+from daily_reading_list.renderer import write_digest_html, write_dry_run_preview_html
 from daily_reading_list.sources import build_sources
 
 
@@ -109,11 +109,7 @@ class HarnessRunner:
         digest_date = now.date()
         existing_digest = None if dry_run else store.find_digest(digest_date)
         existing_papers = existing_digest.papers if existing_digest is not None else []
-        remaining_slots = (
-            settings.max_papers_per_digest
-            if dry_run
-            else max(0, settings.max_papers_per_digest - len(existing_papers))
-        )
+        remaining_slots = max(0, settings.max_papers_per_digest - len(existing_papers))
         scored_ids, selected_papers = triage_papers(
             stage_model=triage_stage,
             topics=topics_config.topics,
@@ -143,10 +139,9 @@ class HarnessRunner:
                 generated_at=now,
                 papers=sorted(new_papers, key=DigestPaper.rank_key),
             )
-            return write_digest_html(
+            return write_dry_run_preview_html(
                 output_dir=self._workspace_dir / "output",
                 digest=preview_digest,
-                dry_run=True,
             )
 
         scored_candidates = [

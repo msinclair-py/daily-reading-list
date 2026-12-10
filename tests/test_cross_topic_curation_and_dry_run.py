@@ -501,6 +501,73 @@ def test_digest_selection_guarantees_global_top_three_then_round_robins_with_top
         "2612.72002",
     }
 
+    # Part 3: Equal-representation handoff after unrepresented catch-up.
+    # When Global Top 3 spreads 1 Paper each across Topics T1, T2, T3 (10/10 each) while T4 has 0,
+    # unrepresented catch-up gives Slot 4 to T4 (bringing T1=T2=T3=T4=1), and Slot 5 goes to T1's
+    # waiting 9/10 Paper rather than giving T4 two consecutive 7/10 picks.
+    ws_equal_handoff = tmp_path / "equal_representation_handoff"
+    four_topics: list[dict[str, Any]] = [
+        {
+            "name": f"Topic {idx}",
+            "intent": f"Research area {idx} intent.",
+            "keywords": [f"area{idx}"],
+        }
+        for idx in range(1, 5)
+    ]
+    write_workspace_configs(
+        ws_equal_handoff,
+        settings={"max_papers_per_digest": 5},
+        topics=four_topics,
+    )
+
+    def handle_four_topics(req: httpx.Request) -> httpx.Response:
+        query = req.url.params["search_query"]
+        for idx in range(1, 5):
+            if f"area{idx}" in query:
+                feed = build_arxiv_atom_feed(
+                    [
+                        arxiv_entry(
+                            arxiv_id_with_version=f"2612.75{idx}0{n}v1",
+                            title=f"Topic {idx} Candidate #{n}",
+                            authors=[f"Scientist {idx}-{n}"],
+                            published="2026-12-09T10:00:00Z",
+                            summary=f"Study on area{idx} phenomenon {n}.",
+                        )
+                        for n in (1, 2)
+                    ]
+                )
+                return httpx.Response(200, text=feed)
+        return httpx.Response(200, text=build_arxiv_atom_feed([]))
+
+    handoff_scores = {
+        "2612.75101": 10,
+        "2612.75102": 9,
+        "2612.75201": 10,
+        "2612.75202": 8,
+        "2612.75301": 10,
+        "2612.75302": 8,
+        "2612.75401": 7,
+        "2612.75402": 7,
+    }
+    assert (
+        run_harness_cli(
+            ws_equal_handoff,
+            transport=multi_source_transport(arxiv=handle_four_topics),
+            stub_model=StubModelHarness(scores_by_id=handoff_scores),
+        )
+        == 0
+    )
+    handoff_digest = SqliteDigestStore(
+        ws_equal_handoff / "data" / "digests.sqlite3"
+    ).load_digest(FIXED_NOW.date())
+    assert {entry.paper.paper_id for entry in handoff_digest.papers} == {
+        "2612.75101",
+        "2612.75201",
+        "2612.75301",
+        "2612.75401",
+        "2612.75102",
+    }
+
 
 def test_zero_qualifying_papers_records_and_renders_dated_empty_state_digest(
     tmp_path: Path,
@@ -739,20 +806,51 @@ def test_cli_dry_run_renders_preview_html_while_leaving_sqlite_ledger_and_histor
     sqlite_path = ws_live / "data" / "digests.sqlite3"
     day1_html_path = ws_live / "output" / "2026-12-08.html"
     index_html_path = ws_live / "output" / "index.html"
+    store = SqliteDigestStore(sqlite_path)
+
+    # Same-day full-cap non-dry re-run at 16:00 does NOT advance digests.generated_at past an
+    # unevaluated 14:30 Paper, so next day's lookback window still starts at 12:00.
+    afternoon_feed = build_arxiv_atom_feed(
+        [
+            arxiv_entry(
+                arxiv_id_with_version="2612.91500v1",
+                title="Late-Afternoon Unseen Microcomb Breakthrough",
+                authors=["Theodor Hansch"],
+                published="2026-12-08T14:30:00Z",
+                summary="Published after Day-One noon Digest filled its 1-Paper daily cap.",
+            )
+        ]
+    )
+    live_scores["2612.91500"] = 9
+    assert (
+        run_harness_cli(
+            ws_live,
+            transport=multi_source_transport(
+                arxiv=lambda _req: httpx.Response(200, text=afternoon_feed)
+            ),
+            stub_model=live_stub,
+            now=datetime(2026, 12, 8, 16, 0, tzinfo=UTC),
+        )
+        == 0
+    )
+    assert store.get_latest_digest_timestamp() == day1_time
 
     sqlite_bytes_before = sqlite_path.read_bytes()
     day1_html_before = day1_html_path.read_bytes()
     index_html_before = index_html_path.read_bytes()
-
-    store = SqliteDigestStore(sqlite_path)
     seen_before = store.get_seen_identity()
     latest_ts_before = store.get_latest_digest_timestamp()
 
-    # Same-day dry run (even though 2026-12-08 already hit max_papers_per_digest=1) AND next-day dry run
+    # Dry run reads seen history without mutating SQLite or published HTML, and queries from the
+    # preserved 12:00 timestamp.
+    captured_dry_run_queries: list[str] = []
     dry_run_time = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
-    day2_transport = multi_source_transport(
-        arxiv=lambda _req: httpx.Response(200, text=day2_feed)
-    )
+
+    def record_day2_arxiv(req: httpx.Request) -> httpx.Response:
+        captured_dry_run_queries.append(req.url.params["search_query"])
+        return httpx.Response(200, text=day2_feed)
+
+    day2_transport = multi_source_transport(arxiv=record_day2_arxiv)
     assert (
         run_harness_cli(
             ws_live,
@@ -763,6 +861,7 @@ def test_cli_dry_run_renders_preview_html_while_leaving_sqlite_ledger_and_histor
         )
         == 0
     )
+    assert "submittedDate:[202612081200 TO 202612091000]" in captured_dry_run_queries[-1]
 
     # Dry run skipped Day 1's already-seen Papers and triaged + summarized only 2612.92001
     assert live_stub.triage_batches == [["2612.91001", "2612.91002"], ["2612.92001"]]
