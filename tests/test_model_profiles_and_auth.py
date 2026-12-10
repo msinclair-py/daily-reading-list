@@ -141,7 +141,7 @@ class _RecordingModelAdapter:
                         {
                             "paper_id": item["paper_id"],
                             "relevance_score": 9,
-                            "matched_topic": item["candidate_topics"][0],
+                            "matched_topics": list(item["candidate_topics"]),
                             "rationale": (
                                 f"Scored by {profile.provider}:{profile.model} ({output_mode})."
                             ),

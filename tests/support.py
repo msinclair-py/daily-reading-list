@@ -82,8 +82,10 @@ def multi_source_transport(
 class StubModelHarness:
     scores_by_id: Mapping[str, int] = field(default_factory=dict)
     scores_by_title: Mapping[str, int] = field(default_factory=dict)
+    matched_topics_by_id: Mapping[str, Sequence[str]] = field(default_factory=dict)
     default_score: int = 8
     first_try_invalid_topic: Mapping[str, str] = field(default_factory=dict)
+    first_try_duplicate_ids: set[str] = field(default_factory=set)
     first_try_omit_ids: set[str] = field(default_factory=set)
     triage_id_decorator: Callable[[str], str] = lambda pid: pid
     summary_builder: Callable[[dict[str, Any]], dict[str, Any]] | None = None
@@ -124,20 +126,43 @@ class StubModelHarness:
                     self.triage_batches.append([item["paper_id"] for item in candidates])
                     self.triage_candidate_batches.append(candidates)
 
-                assessments = [
-                    {
-                        "paper_id": self.triage_id_decorator(item["paper_id"]),
-                        "relevance_score": self._score_for(item),
-                        "matched_topic": (
-                            self.first_try_invalid_topic[item["paper_id"]]
-                            if not is_retry and item["paper_id"] in self.first_try_invalid_topic
-                            else item["candidate_topics"][0]
-                        ),
-                        "rationale": f"Evaluated {item['paper_id']} against Topic intent.",
-                    }
-                    for item in candidates
-                    if is_retry or item["paper_id"] not in self.first_try_omit_ids
-                ]
+                assessments: list[dict[str, Any]] = []
+                for item in candidates:
+                    if not is_retry and item["paper_id"] in self.first_try_omit_ids:
+                        continue
+                    resolved_topics = (
+                        [self.first_try_invalid_topic[item["paper_id"]]]
+                        if not is_retry and item["paper_id"] in self.first_try_invalid_topic
+                        else list(
+                            self.matched_topics_by_id.get(
+                                item["paper_id"],
+                                item["candidate_topics"],
+                            )
+                        )
+                    )
+                    if (
+                        not is_retry
+                        and item["paper_id"] in self.first_try_duplicate_ids
+                        and len(resolved_topics) >= 2
+                    ):
+                        for single_topic in resolved_topics:
+                            assessments.append(
+                                {
+                                    "paper_id": self.triage_id_decorator(item["paper_id"]),
+                                    "relevance_score": self._score_for(item),
+                                    "matched_topics": [single_topic],
+                                    "rationale": f"Split assessment for {item['paper_id']}.",
+                                }
+                            )
+                    else:
+                        assessments.append(
+                            {
+                                "paper_id": self.triage_id_decorator(item["paper_id"]),
+                                "relevance_score": self._score_for(item),
+                                "matched_topics": resolved_topics,
+                                "rationale": f"Evaluated {item['paper_id']} against Topic intent.",
+                            }
+                        )
                 return ModelResponse(
                     parts=[
                         ToolCallPart(
@@ -148,6 +173,7 @@ class StubModelHarness:
                 )
 
             paper = prompt_data["paper"]
+            topic_names = ", ".join(t["name"] for t in prompt_data["matched_topics"])
             self.summarizer_calls.append((len(messages), paper["paper_id"]))
             self.summarized_titles.append(paper["title"])
             payload = (
@@ -164,7 +190,7 @@ class StubModelHarness:
                         "limitations_and_caveats": (
                             "Synthesized from Abstract Only without full text."
                         ),
-                        "topic_relevance": f"Advances {prompt_data['matched_topic']['name']}.",
+                        "topic_relevance": f"Advances {topic_names}.",
                     },
                 }
             )
