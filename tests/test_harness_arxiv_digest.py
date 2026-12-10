@@ -19,6 +19,7 @@ from tests.support import (
     arxiv_entry as _arxiv_entry,
     build_arxiv_atom_feed as _build_arxiv_atom_feed,
     empty_scholarly_source_response as _empty_scholarly_source_response,
+    extract_brief_card_html as _extract_brief_card_html,
     recording_arxiv_transport as _recording_transport,
     run_harness_cli as _run_cli,
     write_workspace_configs as _write_workspace_configs,
@@ -354,9 +355,10 @@ def test_arxiv_source_excludes_keywords_locally_and_enforces_per_topic_candidate
     assert "Automated Hypothesis Synthesis in Materials Labs" in rendered_html
     assert "Lithium Garnet Solid-State Electrolyte Interfaces" in rendered_html
     assert "Sulfide Solid-State Electrolyte Stability Windows" in rendered_html
-    garnet_card = rendered_html.split("Lithium Garnet Solid-State Electrolyte Interfaces")[0].rsplit(
-        '<details class="brief-card"', maxsplit=1
-    )[1]
+    garnet_card = _extract_brief_card_html(
+        rendered_html,
+        "Lithium Garnet Solid-State Electrolyte Interfaces",
+    )
     assert "Battery Materials" in garnet_card
 
 

@@ -21,6 +21,19 @@ def _extract_legacy_identity_rows(rows: Iterable[sqlite3.Row]) -> list[tuple[str
     ]
 
 
+def _hydrate_digest(digest_row: sqlite3.Row, paper_rows: Iterable[sqlite3.Row]) -> Digest:
+    papers = [
+        DigestPaper.model_validate_json(str(row["payload_json"]))
+        for row in paper_rows
+    ]
+    papers.sort(key=DigestPaper.rank_key)
+    return Digest(
+        digest_date=date.fromisoformat(str(digest_row["digest_date"])),
+        generated_at=datetime.fromisoformat(str(digest_row["generated_at"])),
+        papers=papers,
+    )
+
+
 class SqliteDigestStore:
     """Persists seen-Paper identities and dated Digest editions in local SQLite."""
 
@@ -208,26 +221,17 @@ class SqliteDigestStore:
             return []
 
         paper_rows = self._query_rows("SELECT digest_date, payload_json FROM digest_papers")
-        papers_by_date: dict[str, list[DigestPaper]] = {}
+        paper_rows_by_date: dict[str, list[sqlite3.Row]] = {}
         for row in paper_rows:
-            date_key = str(row["digest_date"])
-            papers_by_date.setdefault(date_key, []).append(
-                DigestPaper.model_validate_json(str(row["payload_json"]))
-            )
+            paper_rows_by_date.setdefault(str(row["digest_date"]), []).append(row)
 
-        digests: list[Digest] = []
-        for digest_row in digest_rows:
-            date_key = str(digest_row["digest_date"])
-            papers = papers_by_date.get(date_key, [])
-            papers.sort(key=DigestPaper.rank_key)
-            digests.append(
-                Digest(
-                    digest_date=date.fromisoformat(date_key),
-                    generated_at=datetime.fromisoformat(str(digest_row["generated_at"])),
-                    papers=papers,
-                )
+        return [
+            _hydrate_digest(
+                digest_row,
+                paper_rows_by_date.get(str(digest_row["digest_date"]), ()),
             )
-        return digests
+            for digest_row in digest_rows
+        ]
 
     def load_digest(self, digest_date: date) -> Digest:
         date_key = digest_date.isoformat()
@@ -238,20 +242,9 @@ class SqliteDigestStore:
         if not digest_rows:
             msg = f"Digest for {date_key} not found in SQLite store."
             raise KeyError(msg)
-        digest_row = digest_rows[0]
 
         paper_rows = self._query_rows(
             "SELECT payload_json FROM digest_papers WHERE digest_date = ?",
             (date_key,),
         )
-        papers = [
-            DigestPaper.model_validate_json(str(row["payload_json"]))
-            for row in paper_rows
-        ]
-        papers.sort(key=DigestPaper.rank_key)
-
-        return Digest(
-            digest_date=date.fromisoformat(str(digest_row["digest_date"])),
-            generated_at=datetime.fromisoformat(str(digest_row["generated_at"])),
-            papers=papers,
-        )
+        return _hydrate_digest(digest_rows[0], paper_rows)

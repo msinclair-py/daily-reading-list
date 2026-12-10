@@ -3,12 +3,30 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, date
 import html
 import json
 from pathlib import Path
 
 from daily_reading_list.domain import Digest, DigestPaper
+
+
+@dataclass(frozen=True)
+class RenderedDigestSite:
+    """File paths written when rendering a set of persisted Digests to static HTML."""
+
+    index_path: Path | None
+    dated_paths: tuple[Path, ...]
+
+    def all_paths(self) -> list[Path]:
+        if self.index_path is None:
+            return []
+        return [self.index_path, *self.dated_paths]
+
+
+def _format_paper_count(count: int) -> str:
+    return f"{count} Paper" if count == 1 else f"{count} Papers"
 
 _TOPIC_FILTER_SCRIPT_HTML = """  <script>
     (function () {
@@ -189,7 +207,7 @@ def _render_topic_filter_bar(papers: Sequence[DigestPaper]) -> str:
             topic_counts[topic_name] = topic_counts.get(topic_name, 0) + 1
 
     total_count = len(papers)
-    total_noun = "Paper" if total_count == 1 else "Papers"
+    total_label = _format_paper_count(total_count)
     button_lines = [
         '        <button type="button" class="topic-filter-button is-active" '
         f'data-topic-filter="" aria-pressed="true">All Topics ({total_count})</button>'
@@ -206,7 +224,7 @@ def _render_topic_filter_bar(papers: Sequence[DigestPaper]) -> str:
       <div class="topic-filter-controls" role="toolbar" aria-label="Filter Briefs by Topic">
 {buttons_html}
       </div>
-      <p class="topic-filter-status" data-topic-filter-status aria-live="polite">Showing all {total_count} {total_noun}</p>
+      <p class="topic-filter-status" data-topic-filter-status aria-live="polite">Showing all {total_label}</p>
     </section>
 """
 
@@ -225,8 +243,7 @@ def render_digest_html(
         else digest.generated_at.astimezone(UTC)
     )
     generated_label = html.escape(utc_generated.strftime("%Y-%m-%d %H:%M UTC"), quote=True)
-    paper_count = len(digest.papers)
-    count_label = f"{paper_count} Paper" if paper_count == 1 else f"{paper_count} Papers"
+    count_label = _format_paper_count(len(digest.papers))
     title_prefix = "Dry-Run Preview &mdash; " if dry_run else ""
     dry_run_banner_html = (
         '    <div class="dry-run-banner" role="status">'
@@ -544,10 +561,10 @@ def render_digest_html(
 """
 
 
-def write_digest_site(*, output_dir: Path, digests: Sequence[Digest]) -> list[Path]:
+def write_digest_site(*, output_dir: Path, digests: Sequence[Digest]) -> RenderedDigestSite:
     """Render all dated Digest HTML pages and update index.html to the latest dated Digest."""
     if not digests:
-        return []
+        return RenderedDigestSite(index_path=None, dated_paths=())
     output_dir.mkdir(parents=True, exist_ok=True)
     ordered_digests = sorted(digests, key=lambda item: item.digest_date, reverse=True)
     archive_dates = [item.digest_date for item in ordered_digests]
@@ -560,25 +577,15 @@ def write_digest_site(*, output_dir: Path, digests: Sequence[Digest]) -> list[Pa
         dated_paths.append(dated_path)
         if idx == 0:
             index_html_path.write_text(html_content, encoding="utf-8")
-    return [index_html_path, *dated_paths]
+    return RenderedDigestSite(index_path=index_html_path, dated_paths=tuple(dated_paths))
 
 
-def write_digest_html(*, output_dir: Path, digest: Digest) -> Path:
-    """Write the self-contained dated Digest HTML and update the top-level index.html entry page."""
-    return write_digest_site(output_dir=output_dir, digests=[digest])[0]
-
-
-def write_dry_run_preview_html(
-    *,
-    output_dir: Path,
-    digest: Digest,
-    archive_dates: Sequence[date] = (),
-) -> Path:
+def write_dry_run_preview_html(*, output_dir: Path, digest: Digest) -> Path:
     """Write an isolated dry-run.html preview without modifying published Digest HTML files."""
     output_dir.mkdir(parents=True, exist_ok=True)
     preview_html_path = output_dir / "dry-run.html"
     preview_html_path.write_text(
-        render_digest_html(digest, archive_dates=archive_dates, dry_run=True),
+        render_digest_html(digest, dry_run=True),
         encoding="utf-8",
     )
     return preview_html_path

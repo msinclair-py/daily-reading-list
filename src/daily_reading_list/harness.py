@@ -142,7 +142,6 @@ class HarnessRunner:
             return write_dry_run_preview_html(
                 output_dir=self._workspace_dir / "output",
                 digest=preview_digest,
-                archive_dates=[item.digest_date for item in store.list_digests()],
             )
 
         scored_candidates = [
@@ -154,10 +153,14 @@ class HarnessRunner:
             seen_candidates=[*already_seen_candidates, *scored_candidates],
             new_papers=new_papers,
         )
-        return write_digest_site(
+        rendered_site = write_digest_site(
             output_dir=self._workspace_dir / "output",
             digests=store.list_digests(),
-        )[0]
+        )
+        if rendered_site.index_path is None:
+            msg = "Persisted Digest run left SQLite store without an entry page to render."
+            raise RuntimeError(msg)
+        return rendered_site.index_path
 
     def render(self) -> list[Path]:
         """Rebuild the latest entry page and all archived Digest HTML pages from SQLite."""
@@ -168,4 +171,4 @@ class HarnessRunner:
         return write_digest_site(
             output_dir=self._workspace_dir / "output",
             digests=store.list_digests(),
-        )
+        ).all_paths()
