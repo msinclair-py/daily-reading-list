@@ -28,6 +28,9 @@ _STANDARD_MACOS_BIN_DIRS: Final[tuple[str, ...]] = (
 )
 _BOOTOUT_POLL_ATTEMPTS: Final[int] = 20
 _BOOTOUT_POLL_SECONDS: Final[float] = 0.05
+_LAUNCHCTL_EXIT_NO_SUCH_PROCESS: Final[int] = 3
+_LAUNCHCTL_EXIT_TEARDOWN_IN_PROGRESS: Final[int] = 36
+_LAUNCHCTL_EXIT_SERVICE_NOT_FOUND: Final[int] = 113
 
 
 @dataclass(frozen=True)
@@ -107,7 +110,10 @@ def _default_launchctl_runner(argv: Sequence[str]) -> subprocess.CompletedProces
 
 
 def _is_not_loaded_launchctl_result(completed: subprocess.CompletedProcess[str]) -> bool:
-    if completed.returncode in (3, 113):
+    if completed.returncode in (
+        _LAUNCHCTL_EXIT_NO_SUCH_PROCESS,
+        _LAUNCHCTL_EXIT_SERVICE_NOT_FOUND,
+    ):
         return True
     combined = f"{completed.stderr}\n{completed.stdout}".lower()
     return (
@@ -167,7 +173,7 @@ class LaunchctlOsHooks:
         )
         if completed.returncode == 0 or _is_not_loaded_launchctl_result(completed):
             return
-        if completed.returncode == 36:
+        if completed.returncode == _LAUNCHCTL_EXIT_TEARDOWN_IN_PROGRESS:
             for _ in range(_BOOTOUT_POLL_ATTEMPTS):
                 if not self.launchd_is_loaded(label=label):
                     return
@@ -276,8 +282,6 @@ def _extract_plist_schedule_time(plist_path: Path) -> ScheduleTime:
         raise ValueError(msg)
 
     interval = raw_plist.get("StartCalendarInterval")
-    if isinstance(interval, list) and len(interval) == 1:
-        interval = interval[0]
     if not isinstance(interval, dict):
         msg = f"Missing StartCalendarInterval dictionary in '{plist_path}'."
         raise ValueError(msg)
