@@ -32,13 +32,12 @@ from daily_reading_list.selection import SelectedPaper, select_digest_papers
 from daily_reading_list.sources import normalize_arxiv_base_id
 
 __all__ = [
+    "ABSTRACT_ONLY_SUMMARIZER_INSTRUCTIONS",
     "FULL_TEXT_SUMMARIZER_INSTRUCTIONS",
-    "SUMMARIZER_INSTRUCTIONS",
     "SelectedPaper",
     "TOOL_SUMMARIZER_INSTRUCTIONS",
     "TRIAGE_INSTRUCTIONS",
     "summarize_paper",
-    "summarize_paper_abstract",
     "triage_papers",
 ]
 
@@ -50,7 +49,7 @@ TRIAGE_INSTRUCTIONS = (
     "rationale."
 )
 
-SUMMARIZER_INSTRUCTIONS = (
+ABSTRACT_ONLY_SUMMARIZER_INSTRUCTIONS = (
     "You synthesize a single selected scholarly Paper into a concise Brief (2-3 sentence takeaway hook) "
     "and an in-depth structured Extended Summary addressing relevance across all matched_topics. "
     "Only the public abstract is provided for this Paper (Abstract Only synthesis), so "
@@ -293,7 +292,7 @@ def summarize_paper(
     if full_text is None:
         return (
             ABSTRACT_ONLY_BASIS,
-            summarize_paper_abstract(
+            _summarize_paper_abstract(
                 stage_model=stage_model,
                 paper=paper,
                 matched_topics=matched_topics,
@@ -332,7 +331,7 @@ def summarize_paper(
     return FULL_TEXT_BASIS, result.output
 
 
-def summarize_paper_abstract(
+def _summarize_paper_abstract(
     *,
     stage_model: ResolvedStageModel,
     paper: Paper,
@@ -342,7 +341,7 @@ def summarize_paper_abstract(
     agent: Agent[None, PaperSynthesis] = Agent(
         stage_model.model,
         output_type=stage_model.output_type(PaperSynthesis),
-        instructions=SUMMARIZER_INSTRUCTIONS,
+        instructions=ABSTRACT_ONLY_SUMMARIZER_INSTRUCTIONS,
     )
     prompt = json.dumps(
         {

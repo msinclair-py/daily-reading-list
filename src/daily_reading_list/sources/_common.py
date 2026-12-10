@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 import html
 import re
-from collections.abc import Callable, Iterable, Sequence
 
 from daily_reading_list.domain import Paper, Topic
 
 _VERSION_SUFFIX_RE = re.compile(r"v\d+$", flags=re.IGNORECASE)
 _INLINE_MARKUP_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s[^<>]*)?>")
 _DOI_EXTRACT_RE = re.compile(r"(10\.\d{4,9}/[^\s\"'<>?#]+)", flags=re.IGNORECASE)
+_PMCID_RE = re.compile(r"\b(PMC\d+)\b", flags=re.IGNORECASE)
+_STRUCTURED_XML_SUFFIXES = (".xml", "/fulltextxml")
 _ARXIV_DATACITE_PREFIX = "10.48550/arxiv."
 _RSS_EMAIL_WITH_NAME_RE = re.compile(r"^\s*[^@\s]+@[^@\s]+\s*\(([^()]+)\)\s*$")
 _ARXIV_URL_OR_TAG_RE = re.compile(
@@ -122,6 +125,77 @@ def extract_arxiv_id(*candidates: str | None) -> str | None:
         if match is not None:
             return normalize_arxiv_base_id(match.group(1))
     return None
+
+
+@dataclass(frozen=True)
+class InferredFullTextUrls:
+    """Resolved Tier-1 structured URL and Tier-2 open-access URL for a discovered Paper."""
+
+    structured_url: str | None
+    open_access_url: str | None
+
+
+def arxiv_html_url(arxiv_id: str) -> str:
+    return f"https://arxiv.org/html/{arxiv_id}"
+
+
+def arxiv_pdf_url(arxiv_id: str) -> str:
+    return f"https://arxiv.org/pdf/{arxiv_id}"
+
+
+def europe_pmc_full_text_xml_url(identifier: str) -> str:
+    return f"https://www.ebi.ac.uk/europepmc/webservices/rest/{identifier}/fullTextXML"
+
+
+def is_structured_xml_url(url: str) -> bool:
+    return url.lower().endswith(_STRUCTURED_XML_SUFFIXES)
+
+
+def extract_pmcid(*candidates: str | None) -> str | None:
+    for value in candidates:
+        if not value:
+            continue
+        match = _PMCID_RE.search(value)
+        if match is not None:
+            return match.group(1).upper()
+    return None
+
+
+def infer_full_text_urls(
+    *,
+    arxiv_id: str | None = None,
+    pmcid: str | None = None,
+    canonical_url: str = "",
+    open_access_url: str | None = None,
+    structured_url: str | None = None,
+) -> InferredFullTextUrls:
+    resolved_pmcid = (pmcid or "").strip().upper() or extract_pmcid(
+        open_access_url,
+        canonical_url,
+    )
+    resolved_structured = structured_url
+    if resolved_structured is None:
+        if arxiv_id:
+            resolved_structured = arxiv_html_url(arxiv_id)
+        elif resolved_pmcid:
+            resolved_structured = europe_pmc_full_text_xml_url(resolved_pmcid)
+        elif open_access_url and (
+            "/html/" in open_access_url.lower() or is_structured_xml_url(open_access_url)
+        ):
+            resolved_structured = open_access_url
+
+    resolved_open_access = open_access_url
+    if (
+        (resolved_open_access is None or resolved_open_access == canonical_url)
+        and arxiv_id
+        and arxiv_pdf_url(arxiv_id) != canonical_url
+    ):
+        resolved_open_access = arxiv_pdf_url(arxiv_id)
+
+    return InferredFullTextUrls(
+        structured_url=resolved_structured,
+        open_access_url=resolved_open_access,
+    )
 
 
 def resolve_candidate_paper_id(

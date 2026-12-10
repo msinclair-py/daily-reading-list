@@ -19,6 +19,7 @@ from daily_reading_list.sources._common import (
     discover_across_topics,
     extract_arxiv_id,
     format_venue_source_label,
+    infer_full_text_urls,
     normalize_doi,
     resolve_candidate_paper_id,
 )
@@ -153,6 +154,12 @@ def _build_feed_entry(
     if paper_id is None:
         return None
 
+    resolved_urls = infer_full_text_urls(
+        arxiv_id=arxiv_id,
+        canonical_url=canonical_url,
+        open_access_url=open_access_url,
+    )
+
     return _ParsedFeedEntry(
         order_index=idx,
         published_dt=pub_dt,
@@ -167,7 +174,8 @@ def _build_feed_entry(
             candidate_topics=[],
             doi=doi,
             arxiv_id=arxiv_id,
-            open_access_url=open_access_url,
+            open_access_url=resolved_urls.open_access_url,
+            structured_url=resolved_urls.structured_url,
         ),
     )
 

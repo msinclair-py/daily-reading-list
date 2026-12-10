@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 import re
 import statistics
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 import xml.etree.ElementTree as ET
 
 import pymupdf
@@ -107,6 +107,12 @@ _HTML_VOID_TAGS = frozenset(
 )
 
 
+class SectionPayload(TypedDict):
+    section_id: str
+    heading: str
+    content: str
+
+
 @dataclass(frozen=True)
 class PaperSection:
     """A named, cleaned logical section extracted from a Paper's full text."""
@@ -119,12 +125,12 @@ class PaperSection:
     def char_count(self) -> int:
         return len(self.content)
 
-    def to_prompt_dict(self) -> dict[str, str]:
-        return {
-            "section_id": self.section_id,
-            "heading": self.heading,
-            "content": self.content,
-        }
+    def to_prompt_dict(self) -> SectionPayload:
+        return SectionPayload(
+            section_id=self.section_id,
+            heading=self.heading,
+            content=self.content,
+        )
 
 
 def normalize_heading_title(heading: str) -> str:

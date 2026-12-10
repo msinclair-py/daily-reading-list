@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-import re
 from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -12,32 +11,6 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 ABSTRACT_ONLY_BASIS: Final[Literal["Abstract Only"]] = "Abstract Only"
 FULL_TEXT_BASIS: Final[Literal["Full Text"]] = "Full Text"
 SynthesisBasis = Literal["Full Text", "Abstract Only"]
-_PMCID_RE = re.compile(r"\b(PMC\d+)\b", flags=re.IGNORECASE)
-_STRUCTURED_XML_SUFFIXES = (".xml", "/fulltextxml")
-
-
-def is_structured_xml_url(url: str) -> bool:
-    return url.lower().endswith(_STRUCTURED_XML_SUFFIXES)
-
-
-def _deduplicated_urls(candidates: list[str | None]) -> list[str]:
-    urls: list[str] = []
-    for candidate in candidates:
-        if candidate and candidate not in urls:
-            urls.append(candidate)
-    return urls
-
-
-def arxiv_html_url(arxiv_id: str) -> str:
-    return f"https://arxiv.org/html/{arxiv_id}"
-
-
-def arxiv_pdf_url(arxiv_id: str) -> str:
-    return f"https://arxiv.org/pdf/{arxiv_id}"
-
-
-def europe_pmc_full_text_xml_url(identifier: str) -> str:
-    return f"https://www.ebi.ac.uk/europepmc/webservices/rest/{identifier}/fullTextXML"
 
 
 @dataclass(frozen=True)
@@ -153,44 +126,7 @@ class Paper(BaseModel):
     def distinct_open_access_url(self) -> str | None:
         if self.open_access_url and self.open_access_url != self.canonical_url:
             return self.open_access_url
-        if self.arxiv_id:
-            fallback_pdf = arxiv_pdf_url(self.arxiv_id)
-            if fallback_pdf != self.canonical_url:
-                return fallback_pdf
         return None
-
-    def structured_full_text_urls(self) -> list[str]:
-        pmc_candidates: list[str | None] = []
-        for source_url in (self.open_access_url, self.canonical_url):
-            if source_url:
-                match = _PMCID_RE.search(source_url)
-                if match is not None:
-                    pmc_candidates.append(europe_pmc_full_text_xml_url(match.group(1).upper()))
-        oa_structured = (
-            self.open_access_url
-            if self.open_access_url
-            and (
-                "/html/" in self.open_access_url.lower()
-                or is_structured_xml_url(self.open_access_url)
-            )
-            else None
-        )
-        return _deduplicated_urls(
-            [
-                self.structured_url,
-                arxiv_html_url(self.arxiv_id) if self.arxiv_id else None,
-                *pmc_candidates,
-                oa_structured,
-            ]
-        )
-
-    def open_access_pdf_urls(self) -> list[str]:
-        return _deduplicated_urls(
-            [
-                self.open_access_url,
-                arxiv_pdf_url(self.arxiv_id) if self.arxiv_id else None,
-            ]
-        )
 
 
 class PaperTriageAssessment(BaseModel):

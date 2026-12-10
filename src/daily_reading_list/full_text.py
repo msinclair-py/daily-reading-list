@@ -8,16 +8,21 @@ from typing import TypedDict
 
 import httpx
 
-from daily_reading_list.domain import Paper, is_structured_xml_url
+from daily_reading_list.domain import Paper
 from daily_reading_list.pdf_cache import PdfCache
 from daily_reading_list.section_parsers import (
     PaperSection,
+    SectionPayload,
     normalize_heading_title,
     parse_jats_xml_sections,
     parse_pdf_sections,
     parse_semantic_html_sections,
 )
-from daily_reading_list.sources._common import collapse_whitespace
+from daily_reading_list.sources._common import (
+    arxiv_pdf_url,
+    collapse_whitespace,
+    is_structured_xml_url,
+)
 
 FULL_TEXT_INLINE_CHAR_THRESHOLD = 4_000
 MAX_INLINE_FULL_TEXT_CHARS = 16_000
@@ -101,7 +106,7 @@ class _ScoredParagraph:
 class TrimmedInlineFullText:
     """Deterministically budgeted inline full-text sections for single-pass synthesis."""
 
-    sections: list[dict[str, str]]
+    sections: list[SectionPayload]
     truncated: bool
 
 
@@ -270,7 +275,7 @@ class ExtractedFullText:
             )
 
         budgets = _allocate_section_budgets(lengths, max_total_chars=MAX_INLINE_FULL_TEXT_CHARS)
-        trimmed_payloads: list[dict[str, str]] = []
+        trimmed_payloads: list[SectionPayload] = []
         for section, budget in zip(self.sections, budgets, strict=True):
             trimmed_section = (
                 section
@@ -359,7 +364,20 @@ def resolve_paper_full_text(
     tried_urls: set[str] = set()
 
     # Tier 1: Structured semantic HTML or JATS XML
-    for url in paper.structured_full_text_urls():
+    tier1_urls: list[str] = []
+    if paper.structured_url:
+        tier1_urls.append(paper.structured_url)
+    if (
+        paper.open_access_url
+        and paper.open_access_url not in tier1_urls
+        and (
+            "/html/" in paper.open_access_url.lower()
+            or is_structured_xml_url(paper.open_access_url)
+        )
+    ):
+        tier1_urls.append(paper.open_access_url)
+
+    for url in tier1_urls:
         tried_urls.add(url)
         try:
             response = client.get(url, follow_redirects=True)
@@ -399,9 +417,15 @@ def resolve_paper_full_text(
             return ExtractedFullText(sections=sections)
 
     # Tier 2: Open-access PDF download to local cache + pymupdf heuristic extraction
-    for pdf_url in paper.open_access_pdf_urls():
-        if pdf_url in tried_urls:
-            continue
+    tier2_urls: list[str] = []
+    for candidate in (
+        paper.open_access_url,
+        arxiv_pdf_url(paper.arxiv_id) if paper.arxiv_id else None,
+    ):
+        if candidate and candidate not in tried_urls and candidate not in tier2_urls:
+            tier2_urls.append(candidate)
+
+    for pdf_url in tier2_urls:
         tried_urls.add(pdf_url)
         try:
             response = client.get(pdf_url, follow_redirects=True)

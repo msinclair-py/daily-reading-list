@@ -9,20 +9,17 @@ from typing import Any
 
 import httpx
 
-from daily_reading_list.domain import (
-    DateWindow,
-    Paper,
-    Topic,
-    europe_pmc_full_text_xml_url,
-)
+from daily_reading_list.domain import DateWindow, Paper, Topic
 from daily_reading_list.sources._common import (
     clean_scholarly_text,
     collapse_whitespace,
     compute_fetch_page_size,
     discover_across_topics,
+    europe_pmc_full_text_xml_url,
     extract_arxiv_id,
     format_or_keyword_query,
     format_venue_source_label,
+    infer_full_text_urls,
     normalize_doi,
     resolve_candidate_paper_id,
 )
@@ -294,6 +291,12 @@ class EuropePmcSource:
         )
 
         epmc_urls = _extract_epmc_full_text_urls(result)
+        resolved_urls = infer_full_text_urls(
+            arxiv_id=arxiv_id,
+            canonical_url=canonical_url,
+            open_access_url=epmc_urls.open_access_pdf_url,
+            structured_url=epmc_urls.structured_url,
+        )
 
         return Paper(
             paper_id=paper_id,
@@ -306,6 +309,6 @@ class EuropePmcSource:
             candidate_topics=[topic.name],
             doi=doi,
             arxiv_id=arxiv_id,
-            open_access_url=epmc_urls.open_access_pdf_url,
-            structured_url=epmc_urls.structured_url,
+            open_access_url=resolved_urls.open_access_url,
+            structured_url=resolved_urls.structured_url,
         )
