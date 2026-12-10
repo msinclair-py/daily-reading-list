@@ -20,7 +20,7 @@ from daily_reading_list.config import (
 from daily_reading_list.digest_store import SqliteDigestStore
 from daily_reading_list.domain import Digest, DigestPaper, Paper
 from daily_reading_list.identity import deduplicate_discovered_papers
-from daily_reading_list.renderer import write_digest_html, write_dry_run_preview_html
+from daily_reading_list.renderer import write_digest_site, write_dry_run_preview_html
 from daily_reading_list.sources import build_sources
 
 
@@ -142,18 +142,30 @@ class HarnessRunner:
             return write_dry_run_preview_html(
                 output_dir=self._workspace_dir / "output",
                 digest=preview_digest,
+                archive_dates=[item.digest_date for item in store.list_digests()],
             )
 
         scored_candidates = [
             unseen_by_id[paper_id] for paper_id in scored_ids if paper_id in unseen_by_id
         ]
-        persisted_digest = store.persist_digest_run(
+        store.persist_digest_run(
             digest_date=digest_date,
             generated_at=now,
             seen_candidates=[*already_seen_candidates, *scored_candidates],
             new_papers=new_papers,
         )
-        return write_digest_html(
+        return write_digest_site(
             output_dir=self._workspace_dir / "output",
-            digest=persisted_digest,
+            digests=store.list_digests(),
+        )[0]
+
+    def render(self) -> list[Path]:
+        """Rebuild the latest entry page and all archived Digest HTML pages from SQLite."""
+        store = SqliteDigestStore(
+            self._workspace_dir / "data" / "digests.sqlite3",
+            read_only=True,
+        )
+        return write_digest_site(
+            output_dir=self._workspace_dir / "output",
+            digests=store.list_digests(),
         )

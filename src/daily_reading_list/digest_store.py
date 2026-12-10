@@ -200,6 +200,35 @@ class SqliteDigestStore:
         except KeyError:
             return None
 
+    def list_digests(self) -> list[Digest]:
+        digest_rows = self._query_rows(
+            "SELECT digest_date, generated_at FROM digests ORDER BY digest_date DESC"
+        )
+        if not digest_rows:
+            return []
+
+        paper_rows = self._query_rows("SELECT digest_date, payload_json FROM digest_papers")
+        papers_by_date: dict[str, list[DigestPaper]] = {}
+        for row in paper_rows:
+            date_key = str(row["digest_date"])
+            papers_by_date.setdefault(date_key, []).append(
+                DigestPaper.model_validate_json(str(row["payload_json"]))
+            )
+
+        digests: list[Digest] = []
+        for digest_row in digest_rows:
+            date_key = str(digest_row["digest_date"])
+            papers = papers_by_date.get(date_key, [])
+            papers.sort(key=DigestPaper.rank_key)
+            digests.append(
+                Digest(
+                    digest_date=date.fromisoformat(date_key),
+                    generated_at=datetime.fromisoformat(str(digest_row["generated_at"])),
+                    papers=papers,
+                )
+            )
+        return digests
+
     def load_digest(self, digest_date: date) -> Digest:
         date_key = digest_date.isoformat()
         digest_rows = self._query_rows(

@@ -355,7 +355,7 @@ def test_arxiv_source_excludes_keywords_locally_and_enforces_per_topic_candidate
     assert "Lithium Garnet Solid-State Electrolyte Interfaces" in rendered_html
     assert "Sulfide Solid-State Electrolyte Stability Windows" in rendered_html
     garnet_card = rendered_html.split("Lithium Garnet Solid-State Electrolyte Interfaces")[0].rsplit(
-        '<details class="brief-card">', maxsplit=1
+        '<details class="brief-card"', maxsplit=1
     )[1]
     assert "Battery Materials" in garnet_card
 
