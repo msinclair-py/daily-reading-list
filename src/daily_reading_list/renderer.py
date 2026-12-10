@@ -689,9 +689,18 @@ def render_digest_html(
             for entry in digest.papers
         )
     else:
+        empty_message = (
+            f"Scheduled curation run completed with partial degradation at {generated_label} "
+            f"for the {date_label} Digest edition; healthy Sources returned no qualifying Papers "
+            "passing Triage thresholds today."
+            if digest.warnings
+            else f"Scheduled curation run succeeded cleanly at {generated_label} "
+            f"for the {date_label} Digest edition with no qualifying Papers passing Triage "
+            "thresholds today."
+        )
         cards_html = f"""      <div class="empty-digest">
         <h2>No Qualifying Papers Today</h2>
-        <p>Scheduled curation run succeeded cleanly at {generated_label} for the {date_label} Digest edition with no qualifying Papers passing Triage thresholds today.</p>
+        <p>{empty_message}</p>
       </div>"""
 
     body_html = f"""{archive_nav_html}{topic_filter_html}    <div class="digest-list">

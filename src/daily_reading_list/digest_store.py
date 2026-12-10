@@ -253,34 +253,26 @@ class SqliteDigestStore:
                 """,
                 identity_rows,
             )
-            if new_papers:
-                conn.execute(
-                    """
-                    INSERT INTO digests (digest_date, generated_at, warnings_json, watermark_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(digest_date) DO UPDATE SET
-                        generated_at = excluded.generated_at,
-                        warnings_json = excluded.warnings_json,
-                        watermark_at = excluded.watermark_at
-                    """,
-                    (date_key, generated_iso, warnings_json, watermark_iso),
-                )
-            else:
-                conn.execute(
-                    """
-                    INSERT INTO digests (
-                        digest_date,
-                        generated_at,
-                        warnings_json,
-                        watermark_at
-                    )
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(digest_date) DO UPDATE SET
-                        warnings_json = excluded.warnings_json,
-                        watermark_at = excluded.watermark_at
-                    """,
-                    (date_key, generated_iso, warnings_json, watermark_iso),
-                )
+            conn.execute(
+                """
+                INSERT INTO digests (digest_date, generated_at, warnings_json, watermark_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(digest_date) DO UPDATE SET
+                    generated_at = CASE
+                        WHEN ? THEN excluded.generated_at
+                        ELSE digests.generated_at
+                    END,
+                    warnings_json = excluded.warnings_json,
+                    watermark_at = excluded.watermark_at
+                """,
+                (
+                    date_key,
+                    generated_iso,
+                    warnings_json,
+                    watermark_iso,
+                    1 if new_papers else 0,
+                ),
+            )
             conn.executemany(
                 """
                 INSERT OR IGNORE INTO digest_papers (digest_date, paper_id, payload_json)

@@ -20,7 +20,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from daily_reading_list import HarnessRunner
 from daily_reading_list.cli import main
 from daily_reading_list.config import AlcfAuthenticationError, ModelProfile
-from daily_reading_list.scheduler import LaunchctlOsHooks
+from daily_reading_list.os_hooks import MacOsHooks
 from tests.support import (
     RecordingOsHooks,
     StubModelHarness,
@@ -583,7 +583,7 @@ def test_total_source_outage_and_split_stage_auth_errors_drive_launchctl_osascri
         topics=topics,
         models_config=split_models_config,
     )
-    fresh_hooks = LaunchctlOsHooks(
+    fresh_hooks = MacOsHooks(
         launch_agents_dir=tmp_path / "FreshLaunchAgents",
         domain_target="gui/501",
         notification_runner=fake_osascript,
@@ -699,7 +699,7 @@ def test_total_source_outage_and_split_stage_auth_errors_drive_launchctl_osascri
 
         return FunctionModel(summarizer_respond)
 
-    existing_hooks = LaunchctlOsHooks(
+    existing_hooks = MacOsHooks(
         launch_agents_dir=tmp_path / "ExistingLaunchAgents",
         domain_target="gui/501",
         notification_runner=fake_osascript,
@@ -779,7 +779,7 @@ def test_total_source_outage_and_split_stage_auth_errors_drive_launchctl_osascri
         http_transport=all_down_transport,
         model_resolver=StubModelHarness().resolve,
         clock=lambda: datetime(2026, 12, 9, 10, 0, tzinfo=UTC),
-        os_hooks=LaunchctlOsHooks(
+        os_hooks=MacOsHooks(
             launch_agents_dir=tmp_path / "SubprocLaunchAgents",
             env={"PATH": str(fake_bin)},
             domain_target="gui/501",
@@ -877,3 +877,23 @@ def test_same_day_reruns_with_zero_new_papers_update_and_clear_partial_run_warni
     afternoon_html = (output_dir / "index.html").read_text(encoding="utf-8")
     assert 'class="partial-run-banner"' not in afternoon_html
     assert "Morning Single-Atom Catalysis on Oxide Supports" in afternoon_html
+
+    # 4. Next-day partial-Source outage where healthy Sources return zero qualifying Papers renders
+    #    both the partial-run warning notice and an accurate partial-degradation empty state (not
+    #    claiming the run "succeeded cleanly").
+    degrade_openalex["down"] = True
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=transport,
+            stub_model=stub_model,
+            now=datetime(2026, 12, 10, 8, 0, tzinfo=UTC),
+        )
+        == 0
+    )
+    empty_partial_html = (output_dir / "index.html").read_text(encoding="utf-8")
+    assert empty_partial_html == (output_dir / "2026-12-10.html").read_text(encoding="utf-8")
+    assert 'class="partial-run-banner"' in empty_partial_html
+    assert "OpenAlex" in empty_partial_html
+    assert 'class="empty-digest"' in empty_partial_html
+    assert "succeeded cleanly" not in empty_partial_html.lower()

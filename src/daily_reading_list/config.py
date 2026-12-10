@@ -15,6 +15,7 @@ from daily_reading_list.auth import (
     AlcfGlobusAuthConfig,
     AlcfTokenResolver,
     AuthConfig,
+    CredentialGuidance,
     EnvAuthConfig,
     EnvAuthenticationError,
     NonBlankStr,
@@ -35,6 +36,7 @@ __all__ = [
     "AlcfGlobusAuthConfig",
     "AlcfTokenResolver",
     "AuthConfig",
+    "CredentialGuidance",
     "CurationSettings",
     "EnvAuthConfig",
     "EnvAuthenticationError",
@@ -180,7 +182,7 @@ class ModelProfile(BaseModel):
             profile_label=f"{self.provider}:{self.model}",
         )
 
-    def rejected_credential_guidance(self) -> tuple[str, str] | None:
+    def rejected_credential_guidance(self) -> CredentialGuidance | None:
         if self.auth is None:
             return None
         return self.auth.rejected_credential_guidance()

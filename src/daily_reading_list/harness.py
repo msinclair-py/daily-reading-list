@@ -29,7 +29,7 @@ from daily_reading_list.diagnostics import (
     TotalSummarizationOutageError,
     classify_run_failure,
     is_model_authentication_error,
-    summarize_paper_failure,
+    summarize_failure_detail,
     summarize_source_failure,
 )
 from daily_reading_list.digest_store import SqliteDigestStore
@@ -47,7 +47,8 @@ from daily_reading_list.renderer import (
     write_dry_run_preview_html,
     write_failure_entry_page,
 )
-from daily_reading_list.scheduler import LaunchdScheduler, OsHooks
+from daily_reading_list.os_hooks import MacOsHooks, OsHooks
+from daily_reading_list.scheduler import LaunchdScheduler
 from daily_reading_list.sources import build_sources
 
 
@@ -76,10 +77,13 @@ class HarnessRunner:
         self._alcf_token_resolver = alcf_token_resolver
         self._clock: Callable[[], datetime] = clock or _utc_now
         self._active_stage_profile: ModelProfile | None = None
+        self._os_hooks: OsHooks = (
+            os_hooks if os_hooks is not None else MacOsHooks(env=self._env)
+        )
         self.scheduler = LaunchdScheduler(
             workspace_dir=self._workspace_dir,
             env=self._env,
-            os_hooks=os_hooks,
+            os_hooks=self._os_hooks,
         )
 
     @property
@@ -131,7 +135,7 @@ class HarnessRunner:
             failure_banner=alert.banner,
             pdf_cache=self._pdf_cache,
         )
-        self.scheduler.os_hooks.notify_failure(
+        self._os_hooks.notify_failure(
             title=alert.notification_title,
             message=alert.notification_message,
         )
@@ -286,7 +290,7 @@ class HarnessRunner:
                         failed_paper_ids.add(selected.paper.paper_id)
                         warning_msg = (
                             f'Paper "{selected.paper.title}" ({selected.paper.paper_id}) failed '
-                            f"summarization ({summarize_paper_failure(exc)}) and will be retried "
+                            f"summarization ({summarize_failure_detail(exc)}) and will be retried "
                             "on the next run."
                         )
                         paper_failure_warnings.append(warning_msg)

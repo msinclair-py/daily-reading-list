@@ -34,7 +34,7 @@ class RunFailureAlert:
     notification_message: str
 
 
-def _first_error_line(exc: BaseException) -> str:
+def summarize_failure_detail(exc: BaseException) -> str:
     raw = str(exc).strip()
     return raw.splitlines()[0] if raw else type(exc).__name__
 
@@ -44,11 +44,7 @@ def summarize_source_failure(exc: BaseException) -> str:
         return f"HTTP {exc.response.status_code}"
     if isinstance(exc, httpx.TimeoutException):
         return "request timed out"
-    return _first_error_line(exc)
-
-
-def summarize_paper_failure(exc: BaseException) -> str:
-    return _first_error_line(exc)
+    return summarize_failure_detail(exc)
 
 
 def is_model_authentication_error(exc: BaseException) -> bool:
@@ -123,7 +119,8 @@ def classify_run_failure(
         for profile in candidate_profiles:
             guidance = profile.rejected_credential_guidance()
             if guidance is not None:
-                remediation, notif_msg = guidance
+                remediation = guidance.remediation
+                notif_msg = guidance.notification_message
                 break
         return RunFailureAlert(
             banner=DiagnosticFailureBanner(

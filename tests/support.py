@@ -24,7 +24,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from daily_reading_list import HarnessRunner
 from daily_reading_list.cli import main
 from daily_reading_list.config import ModelProfile, ModelResolver
-from daily_reading_list.scheduler import OsHooks
+from daily_reading_list.os_hooks import OsHooks
 
 FIXED_NOW = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)
 
@@ -104,7 +104,9 @@ def multi_source_transport(
 class RecordingOsHooks:
     """In-memory OS scheduler and desktop alert hook adapter confined to a temporary directory."""
 
-    launch_agents_dir: Path
+    launch_agents_dir: Path = field(
+        default_factory=lambda: Path("/nonexistent-test-launch-agents")
+    )
     loaded_labels: set[str] = field(default_factory=set)
     load_calls: list[tuple[str, Path]] = field(default_factory=list)
     unload_calls: list[str] = field(default_factory=list)
@@ -268,11 +270,7 @@ def run_harness_cli(
         if model_resolver is not None
         else (stub_model.resolve if stub_model is not None else None)
     )
-    active_os_hooks = (
-        os_hooks
-        if os_hooks is not None
-        else RecordingOsHooks(launch_agents_dir=workspace_dir / ".test-launch-agents")
-    )
+    active_os_hooks = os_hooks if os_hooks is not None else RecordingOsHooks()
     runner = HarnessRunner(
         workspace_dir=workspace_dir,
         env=effective_env,
