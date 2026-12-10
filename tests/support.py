@@ -24,6 +24,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from daily_reading_list import HarnessRunner
 from daily_reading_list.cli import main
 from daily_reading_list.config import ModelProfile, ModelResolver
+from daily_reading_list.scheduler import OsHooks
 
 FIXED_NOW = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)
 
@@ -101,12 +102,13 @@ def multi_source_transport(
 
 @dataclass
 class RecordingOsHooks:
-    """In-memory OS scheduler hook adapter confined to a temporary LaunchAgents directory."""
+    """In-memory OS scheduler and desktop alert hook adapter confined to a temporary directory."""
 
     launch_agents_dir: Path
     loaded_labels: set[str] = field(default_factory=set)
     load_calls: list[tuple[str, Path]] = field(default_factory=list)
     unload_calls: list[str] = field(default_factory=list)
+    notifications: list[tuple[str, str]] = field(default_factory=list)
 
     def launchd_load(self, plist_path: Path, *, label: str) -> None:
         self.load_calls.append((label, plist_path))
@@ -118,6 +120,9 @@ class RecordingOsHooks:
 
     def launchd_is_loaded(self, *, label: str) -> bool:
         return label in self.loaded_labels
+
+    def notify_failure(self, *, title: str, message: str) -> None:
+        self.notifications.append((title, message))
 
 
 @dataclass
@@ -255,6 +260,7 @@ def run_harness_cli(
     argv: Sequence[str] = ("run",),
     env: Mapping[str, str] | None = None,
     now: datetime = FIXED_NOW,
+    os_hooks: OsHooks | None = None,
 ) -> int:
     effective_env = {"OPENAI_API_KEY": "sk-key"} if env is None else env
     resolved_adapter = (
@@ -262,12 +268,18 @@ def run_harness_cli(
         if model_resolver is not None
         else (stub_model.resolve if stub_model is not None else None)
     )
+    active_os_hooks = (
+        os_hooks
+        if os_hooks is not None
+        else RecordingOsHooks(launch_agents_dir=workspace_dir / ".test-launch-agents")
+    )
     runner = HarnessRunner(
         workspace_dir=workspace_dir,
         env=effective_env,
         http_transport=transport,
         model_resolver=resolved_adapter,
         clock=lambda: now,
+        os_hooks=active_os_hooks,
     )
     return main(argv, runner=runner)
 

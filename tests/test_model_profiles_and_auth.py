@@ -35,6 +35,7 @@ from daily_reading_list.config import (
 )
 from tests.support import (
     FIXED_NOW,
+    RecordingOsHooks,
     arxiv_entry,
     build_arxiv_atom_feed,
     empty_scholarly_source_response,
@@ -530,6 +531,7 @@ def test_alcf_globus_auth_resolves_python_interface_cli_fallback_rotation_and_ex
         http_transport=httpx.MockTransport(rotating_feed_handler),
         model_resolver=py_adapter.resolve,
         clock=lambda: current_time["now"],
+        os_hooks=RecordingOsHooks(launch_agents_dir=tmp_path / "LaunchAgents"),
     )
 
     assert main(("run",), runner=py_runner) == 0
@@ -619,6 +621,7 @@ esac
         ),
         model_resolver=cli_adapter.resolve,
         clock=lambda: FIXED_NOW,
+        os_hooks=RecordingOsHooks(launch_agents_dir=tmp_path / "LaunchAgentsCli"),
     )
     assert main(("run",), runner=cli_runner) == 0
     assert cli_adapter.resolved == [

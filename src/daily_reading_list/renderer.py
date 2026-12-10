@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date
+from datetime import UTC, date, datetime
 import html
 import json
 from pathlib import Path
@@ -24,6 +24,25 @@ class RenderedDigestSite:
         if self.index_path is None:
             return []
         return [self.index_path, *self.dated_paths]
+
+
+@dataclass(frozen=True)
+class DiagnosticFailureBanner:
+    """Prominent diagnostic error banner rendered on index.html after a total or auth failure."""
+
+    failed_at: datetime
+    heading: str
+    summary: str
+    remediation: str
+
+
+def _format_utc_timestamp(moment: datetime) -> str:
+    utc_moment = (
+        moment.replace(tzinfo=UTC)
+        if moment.tzinfo is None
+        else moment.astimezone(UTC)
+    )
+    return utc_moment.strftime("%Y-%m-%d %H:%M UTC")
 
 
 def _format_paper_count(count: int) -> str:
@@ -255,21 +274,53 @@ def _render_topic_filter_bar(papers: Sequence[DigestPaper]) -> str:
 """
 
 
+def _render_partial_run_banner(warnings: Sequence[str]) -> str:
+    if not warnings:
+        return ""
+    items_html = "\n".join(
+        f"        <li>{html.escape(warning, quote=True)}</li>" for warning in warnings
+    )
+    return (
+        '    <div class="partial-run-banner" role="status">\n'
+        "      <strong>Partial-Run Notice</strong> &mdash; "
+        "Published from healthy Sources and Papers while transient Source or summarization errors occurred:\n"
+        '      <ul class="partial-run-list">\n'
+        f"{items_html}\n"
+        "      </ul>\n"
+        "    </div>\n"
+    )
+
+
+def _render_failure_banner(banner: DiagnosticFailureBanner | None) -> str:
+    if banner is None:
+        return ""
+    heading = html.escape(banner.heading, quote=True)
+    timestamp = html.escape(_format_utc_timestamp(banner.failed_at), quote=True)
+    summary = html.escape(banner.summary, quote=True)
+    remediation = html.escape(banner.remediation, quote=True)
+    return (
+        '    <div class="failure-banner" role="alert">\n'
+        '      <div class="failure-banner-header">\n'
+        f"        <strong>{heading}</strong>\n"
+        f'        <span class="failure-banner-timestamp">{timestamp}</span>\n'
+        "      </div>\n"
+        f'      <p class="failure-banner-summary">{summary}</p>\n'
+        f'      <p class="failure-banner-remediation"><strong>Action Required:</strong> {remediation}</p>\n'
+        "    </div>\n"
+    )
+
+
 def render_digest_html(
     digest: Digest,
     *,
     archive_dates: Sequence[date] = (),
     dry_run: bool = False,
     local_pdf_href_for: Callable[[str], str | None] | None = None,
+    failure_banner: DiagnosticFailureBanner | None = None,
 ) -> str:
     """Render a self-contained static HTML Digest safe for direct file:// browsing."""
     date_label = html.escape(digest.digest_date.isoformat(), quote=True)
-    utc_generated = (
-        digest.generated_at.replace(tzinfo=UTC)
-        if digest.generated_at.tzinfo is None
-        else digest.generated_at.astimezone(UTC)
-    )
-    generated_label = html.escape(utc_generated.strftime("%Y-%m-%d %H:%M UTC"), quote=True)
+    generated_label = html.escape(_format_utc_timestamp(digest.generated_at), quote=True)
     count_label = _format_paper_count(len(digest.papers))
     if dry_run:
         title_prefix = "Dry-Run Preview &mdash; "
@@ -288,6 +339,8 @@ def render_digest_html(
             archive_dates=archive_dates or (digest.digest_date,),
         )
     topic_filter_html = _render_topic_filter_bar(digest.papers)
+    failure_banner_html = _render_failure_banner(failure_banner)
+    partial_run_banner_html = _render_partial_run_banner(digest.warnings)
     script_html = _TOPIC_FILTER_SCRIPT_HTML if digest.papers else ""
 
     if digest.papers:
@@ -487,7 +540,8 @@ def render_digest_html(
       color: var(--text);
       border: 1px solid var(--border);
     }}
-    .dry-run-banner {{
+    .dry-run-banner,
+    .partial-run-banner {{
       background: var(--badge-bg);
       color: var(--badge-text);
       border: 1px solid #fcd34d;
@@ -495,6 +549,37 @@ def render_digest_html(
       padding: 0.85rem 1.15rem;
       margin-bottom: 1.5rem;
       font-size: 0.92rem;
+    }}
+    .partial-run-list {{
+      margin: 0.45rem 0 0;
+      padding-left: 1.25rem;
+    }}
+    .failure-banner {{
+      background: #fef2f2;
+      color: #7f1d1d;
+      border: 2px solid #ef4444;
+      border-radius: 12px;
+      padding: 1.05rem 1.25rem;
+      margin-bottom: 1.5rem;
+      font-size: 0.94rem;
+    }}
+    .failure-banner-header {{
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.5rem;
+      margin-bottom: 0.35rem;
+      font-size: 1rem;
+    }}
+    .failure-banner-timestamp {{
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: #991b1b;
+    }}
+    .failure-banner-summary,
+    .failure-banner-remediation {{
+      margin: 0.3rem 0 0;
     }}
     nav.archive-nav {{
       display: flex;
@@ -587,7 +672,7 @@ def render_digest_html(
 </head>
 <body>
   <main class="container">
-{dry_run_banner_html}    <header class="digest-header">
+{failure_banner_html}{dry_run_banner_html}{partial_run_banner_html}    <header class="digest-header">
       <h1>Daily Reading List Digest</h1>
       <p class="digest-subtitle">{date_label} &middot; {count_label}</p>
     </header>
@@ -637,6 +722,143 @@ def write_digest_site(
         if idx == 0:
             index_html_path.write_text(html_content, encoding="utf-8")
     return RenderedDigestSite(index_path=index_html_path, dated_paths=tuple(dated_paths))
+
+
+def _render_standalone_failure_html(banner: DiagnosticFailureBanner) -> str:
+    failure_banner_html = _render_failure_banner(banner)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Daily Reading List Digest &mdash; Run Failed</title>
+  <style>
+    :root {{
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #475569;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }}
+    .container {{
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 2.5rem 1.25rem 4rem;
+    }}
+    header.digest-header {{
+      margin-bottom: 2rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1.25rem;
+    }}
+    header.digest-header h1 {{
+      margin: 0 0 0.35rem;
+      font-size: 1.85rem;
+    }}
+    .digest-subtitle {{
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }}
+    .failure-banner {{
+      background: #fef2f2;
+      color: #7f1d1d;
+      border: 2px solid #ef4444;
+      border-radius: 12px;
+      padding: 1.05rem 1.25rem;
+      margin-bottom: 1.5rem;
+      font-size: 0.94rem;
+    }}
+    .failure-banner-header {{
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.5rem;
+      margin-bottom: 0.35rem;
+      font-size: 1rem;
+    }}
+    .failure-banner-timestamp {{
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: #991b1b;
+    }}
+    .failure-banner-summary,
+    .failure-banner-remediation {{
+      margin: 0.3rem 0 0;
+    }}
+    .empty-digest {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 2.25rem 2rem;
+      text-align: center;
+      color: var(--muted);
+    }}
+    .empty-digest h2 {{
+      margin: 0 0 0.5rem;
+      font-size: 1.25rem;
+      color: var(--text);
+    }}
+    .empty-digest p {{
+      margin: 0;
+      font-size: 0.96rem;
+    }}
+  </style>
+</head>
+<body>
+  <main class="container">
+{failure_banner_html}    <header class="digest-header">
+      <h1>Daily Reading List Digest</h1>
+      <p class="digest-subtitle">No Digest Published Yet</p>
+    </header>
+    <div class="empty-digest">
+      <h2>Initial Curation Run Requires Attention</h2>
+      <p>No previous Digest exists in SQLite yet. Follow the remediation instructions above and re-run curation.</p>
+    </div>
+  </main>
+</body>
+</html>
+"""
+
+
+def write_failure_entry_page(
+    *,
+    output_dir: Path,
+    digests: Sequence[Digest],
+    failure_banner: DiagnosticFailureBanner,
+    pdf_cache: PdfCache | None = None,
+) -> Path:
+    """Inject a diagnostic failure banner onto index.html while leaving archived Digest pages intact."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    index_html_path = output_dir / "index.html"
+    if not digests:
+        index_html_path.write_text(
+            _render_standalone_failure_html(failure_banner),
+            encoding="utf-8",
+        )
+        return index_html_path
+
+    ordered_digests = sorted(digests, key=lambda item: item.digest_date, reverse=True)
+    archive_dates = [item.digest_date for item in ordered_digests]
+    local_pdf_lookup = _build_local_pdf_lookup(pdf_cache, output_dir=output_dir)
+    index_html_path.write_text(
+        render_digest_html(
+            ordered_digests[0],
+            archive_dates=archive_dates,
+            local_pdf_href_for=local_pdf_lookup,
+            failure_banner=failure_banner,
+        ),
+        encoding="utf-8",
+    )
+    return index_html_path
 
 
 def write_dry_run_preview_html(

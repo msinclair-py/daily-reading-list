@@ -16,6 +16,7 @@ from daily_reading_list.auth import (
     AlcfTokenResolver,
     AuthConfig,
     EnvAuthConfig,
+    EnvAuthenticationError,
     NonBlankStr,
     resolve_alcf_globus_token,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "AuthConfig",
     "CurationSettings",
     "EnvAuthConfig",
+    "EnvAuthenticationError",
     "ModelProfile",
     "ModelResolver",
     "ModelsConfig",

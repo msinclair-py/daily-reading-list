@@ -31,6 +31,11 @@ _BOOTOUT_POLL_SECONDS: Final[float] = 0.05
 _LAUNCHCTL_EXIT_NO_SUCH_PROCESS: Final[int] = 3
 _LAUNCHCTL_EXIT_TEARDOWN_IN_PROGRESS: Final[int] = 36
 _LAUNCHCTL_EXIT_SERVICE_NOT_FOUND: Final[int] = 113
+_APPLESCRIPT_DISPLAY_NOTIFICATION: Final[str] = (
+    "on run argv\n"
+    "display notification (item 2 of argv) with title (item 1 of argv)\n"
+    "end run"
+)
 
 
 @dataclass(frozen=True)
@@ -68,7 +73,7 @@ DEFAULT_SCHEDULE_TIME: Final[ScheduleTime] = ScheduleTime(7, 0)
 
 
 class OsHooks(Protocol):
-    """OS boundary adapter for user-level macOS launchd management."""
+    """OS boundary adapter for user-level macOS launchd management and desktop alerts."""
 
     @property
     def launch_agents_dir(self) -> Path: ...
@@ -78,6 +83,8 @@ class OsHooks(Protocol):
     def launchd_unload(self, *, label: str) -> None: ...
 
     def launchd_is_loaded(self, *, label: str) -> bool: ...
+
+    def notify_failure(self, *, title: str, message: str) -> None: ...
 
 
 LaunchctlRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
@@ -132,7 +139,7 @@ def _format_launchctl_failure(completed: subprocess.CompletedProcess[str]) -> st
 
 
 class LaunchctlOsHooks:
-    """Production macOS `launchctl` implementation targeting the user's GUI domain."""
+    """Production macOS `launchctl` and `osascript` desktop alert implementation."""
 
     def __init__(
         self,
@@ -141,6 +148,7 @@ class LaunchctlOsHooks:
         env: Mapping[str, str] | None = None,
         domain_target: str | None = None,
         launchctl_runner: LaunchctlRunner | None = None,
+        notification_runner: LaunchctlRunner | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._launch_agents_dir = (
@@ -148,8 +156,10 @@ class LaunchctlOsHooks:
             if launch_agents_dir is not None
             else _default_launch_agents_dir(env)
         )
+        self._env = env
         self._domain_target = domain_target or f"gui/{os.getuid()}"
         self._run_launchctl: LaunchctlRunner = launchctl_runner or _default_launchctl_runner
+        self._notification_runner = notification_runner
         self._sleep = sleep_fn
 
     @property
@@ -195,6 +205,32 @@ class LaunchctlOsHooks:
             return False
         msg = f"Failed to query launchd agent '{label}' ({_format_launchctl_failure(completed)})."
         raise RuntimeError(msg)
+
+    def notify_failure(self, *, title: str, message: str) -> None:
+        if self._notification_runner is not None:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                self._notification_runner(
+                    ("osascript", "-e", _APPLESCRIPT_DISPLAY_NOTIFICATION, "--", title, message)
+                )
+            return
+
+        search_path = (
+            self._env["PATH"]
+            if (self._env is not None and "PATH" in self._env)
+            else os.environ.get("PATH")
+        )
+        osascript_bin = shutil.which("osascript", path=search_path)
+        if osascript_bin is None:
+            return
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                [osascript_bin, "-e", _APPLESCRIPT_DISPLAY_NOTIFICATION, "--", title, message],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10.0,
+            )
 
 
 @dataclass(frozen=True)

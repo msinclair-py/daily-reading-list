@@ -58,6 +58,21 @@ class AlcfAuthenticationError(RuntimeError):
         super().__init__(message)
 
 
+class EnvAuthenticationError(RuntimeError):
+    """Raised when a required environment-variable API credential is missing or blank."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        env_var: str,
+        profile_label: str,
+    ) -> None:
+        self.env_var = env_var
+        self.profile_label = profile_label
+        super().__init__(message)
+
+
 def _is_expired_globus_session(
     detail: str,
     *,
@@ -232,7 +247,11 @@ class EnvAuthConfig(BaseModel):
                 f"Missing required environment variable '{self.env_var}' "
                 f"for model profile ({profile_label})."
             )
-            raise RuntimeError(msg)
+            raise EnvAuthenticationError(
+                msg,
+                env_var=self.env_var,
+                profile_label=profile_label,
+            )
         return value
 
 

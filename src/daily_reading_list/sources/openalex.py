@@ -98,6 +98,10 @@ class OpenAlexSource:
         self._client = client
         self._mailto = mailto
 
+    @property
+    def name(self) -> str:
+        return "OpenAlex"
+
     def discover_papers(
         self,
         *,
