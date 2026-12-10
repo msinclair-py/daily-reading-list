@@ -7,12 +7,12 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from daily_reading_list.domain import Digest, DigestPaper, Paper
-from daily_reading_list.identity import paper_identity_keys
+from daily_reading_list.domain import Digest, DigestPaper
+from daily_reading_list.identity import DeduplicatedCandidate, PaperIdentity
 
 
 class SqliteDigestStore:
-    """Persists seen-Paper identifiers and dated Digest editions in local SQLite."""
+    """Persists seen-Paper identities and dated Digest editions in local SQLite."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -62,7 +62,7 @@ class SqliteDigestStore:
                     (identity_key, entry.paper.paper_id)
                     for row in legacy_rows
                     for entry in [DigestPaper.model_validate_json(str(row["payload_json"]))]
-                    for identity_key in paper_identity_keys(entry.paper)
+                    for identity_key in PaperIdentity.from_paper(entry.paper).keys
                 ]
                 if backfill_rows:
                     conn.executemany(
@@ -73,13 +73,14 @@ class SqliteDigestStore:
                         backfill_rows,
                     )
 
-    def get_seen_identity_keys(self) -> set[str]:
+    def get_seen_identity(self) -> PaperIdentity:
         with self._connect() as conn:
             id_rows = conn.execute("SELECT paper_id FROM seen_papers").fetchall()
             key_rows = conn.execute("SELECT identity_key FROM seen_paper_identities").fetchall()
-        keys = {f"id:{str(row['paper_id']).strip().lower()}" for row in id_rows}
-        keys.update(str(row["identity_key"]) for row in key_rows)
-        return keys
+        return PaperIdentity.from_raw_keys(
+            (str(row["identity_key"]) for row in key_rows),
+            paper_ids=(str(row["paper_id"]) for row in id_rows),
+        )
 
     def get_latest_digest_timestamp(self) -> datetime | None:
         with self._connect() as conn:
@@ -107,22 +108,31 @@ class SqliteDigestStore:
         *,
         digest_date: date,
         generated_at: datetime,
-        seen_papers: Sequence[Paper],
+        seen_candidates: Sequence[DeduplicatedCandidate],
         new_papers: Sequence[DigestPaper],
     ) -> Digest:
         date_key = digest_date.isoformat()
         generated_iso = generated_at.isoformat()
-        all_seen_papers = [*seen_papers, *(entry.paper for entry in new_papers)]
+        all_candidates = [
+            *seen_candidates,
+            *(
+                DeduplicatedCandidate(
+                    paper=entry.paper,
+                    identity=PaperIdentity.from_paper(entry.paper),
+                )
+                for entry in new_papers
+            ),
+        ]
         identity_rows = [
-            (identity_key, paper.paper_id)
-            for paper in all_seen_papers
-            for identity_key in paper_identity_keys(paper)
+            (identity_key, candidate.paper.paper_id)
+            for candidate in all_candidates
+            for identity_key in candidate.identity.keys
         ]
 
         with self._connect() as conn:
             conn.executemany(
                 "INSERT OR IGNORE INTO seen_papers (paper_id) VALUES (?)",
-                [(paper.paper_id,) for paper in all_seen_papers],
+                [(candidate.paper.paper_id,) for candidate in all_candidates],
             )
             conn.executemany(
                 """

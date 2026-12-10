@@ -11,6 +11,7 @@ from daily_reading_list.domain import Paper, Topic
 _VERSION_SUFFIX_RE = re.compile(r"v\d+$", flags=re.IGNORECASE)
 _INLINE_MARKUP_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s[^<>]*)?>")
 _DOI_EXTRACT_RE = re.compile(r"(10\.\d{4,9}/[^\s\"'<>?#]+)", flags=re.IGNORECASE)
+_ARXIV_DATACITE_PREFIX = "10.48550/arxiv."
 _ARXIV_URL_OR_TAG_RE = re.compile(
     r"(?:arxiv\.org/(?:abs|pdf)/|arxiv:|10\.48550/arxiv\.)"
     r"([a-z\-]+(?:\.[a-z]{2})?/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?",
@@ -19,17 +20,21 @@ _ARXIV_URL_OR_TAG_RE = re.compile(
 
 
 def normalize_arxiv_base_id(raw_id: str) -> str:
-    """Normalize an arXiv URL or identifier into its versionless base arXiv ID."""
+    """Normalize an arXiv URL, DataCite DOI, or identifier into its versionless base arXiv ID."""
     cleaned = raw_id.strip().split("?", maxsplit=1)[0].split("#", maxsplit=1)[0]
-    if "/abs/" in cleaned:
-        cleaned = cleaned.split("/abs/", maxsplit=1)[1]
-    elif "/pdf/" in cleaned:
-        cleaned = cleaned.split("/pdf/", maxsplit=1)[1]
-    elif cleaned.lower().startswith("10.48550/arxiv."):
-        cleaned = cleaned.split("10.48550/arxiv.", maxsplit=1)[1]
-    elif cleaned.lower().startswith("arxiv:"):
-        cleaned = cleaned.split(":", maxsplit=1)[1]
-    cleaned = cleaned.removesuffix(".pdf").strip("/").lower()
+    lowered = cleaned.lower()
+    if "/abs/" in lowered:
+        idx = lowered.index("/abs/")
+        cleaned = cleaned[idx + len("/abs/") :]
+    elif "/pdf/" in lowered:
+        idx = lowered.index("/pdf/")
+        cleaned = cleaned[idx + len("/pdf/") :]
+    elif _ARXIV_DATACITE_PREFIX in lowered:
+        idx = lowered.index(_ARXIV_DATACITE_PREFIX)
+        cleaned = cleaned[idx + len(_ARXIV_DATACITE_PREFIX) :]
+    elif lowered.startswith("arxiv:"):
+        cleaned = cleaned[len("arxiv:") :]
+    cleaned = cleaned.lower().removesuffix(".pdf").strip("/")
     return _VERSION_SUFFIX_RE.sub("", cleaned)
 
 
@@ -106,6 +111,23 @@ def extract_arxiv_id(*candidates: str | None) -> str | None:
         match = _ARXIV_URL_OR_TAG_RE.search(value)
         if match is not None:
             return normalize_arxiv_base_id(match.group(1))
+    return None
+
+
+def resolve_candidate_paper_id(
+    *,
+    arxiv_id: str | None,
+    doi: str | None,
+    source_prefix: str,
+    fallback_id: str,
+) -> str | None:
+    if arxiv_id:
+        return arxiv_id
+    if doi:
+        return f"doi:{doi}"
+    cleaned_fallback = fallback_id.strip().lower()
+    if cleaned_fallback:
+        return f"{source_prefix}:{cleaned_fallback}"
     return None
 
 

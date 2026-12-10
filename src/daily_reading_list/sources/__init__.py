@@ -9,17 +9,7 @@ import httpx
 
 from daily_reading_list.config import RssFeedConfig
 from daily_reading_list.domain import DateWindow, Paper, Topic
-from daily_reading_list.sources._common import (
-    clean_scholarly_text,
-    collapse_whitespace,
-    compute_fetch_page_size,
-    discover_across_topics,
-    extract_arxiv_id,
-    format_or_keyword_query,
-    format_venue_source_label,
-    normalize_arxiv_base_id,
-    normalize_doi,
-)
+from daily_reading_list.sources._common import normalize_arxiv_base_id
 from daily_reading_list.sources.arxiv import ArxivSource
 from daily_reading_list.sources.europe_pmc import EuropePmcSource
 from daily_reading_list.sources.openalex import OpenAlexSource
@@ -47,26 +37,14 @@ def build_sources(
     sources: list[Source] = [
         ArxivSource(client),
         OpenAlexSource(client, mailto=mailto),
-        EuropePmcSource(client, mailto=mailto),
+        EuropePmcSource(client),
     ]
     sources.extend(RssSource(client, feed=feed) for feed in rss_feeds)
     return sources
 
 
 __all__ = [
-    "ArxivSource",
-    "EuropePmcSource",
-    "OpenAlexSource",
-    "RssSource",
     "Source",
     "build_sources",
-    "clean_scholarly_text",
-    "collapse_whitespace",
-    "compute_fetch_page_size",
-    "discover_across_topics",
-    "extract_arxiv_id",
-    "format_or_keyword_query",
-    "format_venue_source_label",
     "normalize_arxiv_base_id",
-    "normalize_doi",
 ]

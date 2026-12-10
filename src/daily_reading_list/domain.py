@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -18,6 +18,17 @@ class DateWindow:
 
     start: datetime
     end: datetime
+
+    def utc_date_bounds(self) -> tuple[date, date]:
+        return (self.start.astimezone(UTC).date(), self.end.astimezone(UTC).date())
+
+    def contains_date(self, candidate_date: date) -> bool:
+        start_date, end_date = self.utc_date_bounds()
+        return start_date <= candidate_date <= end_date
+
+    def contains_datetime(self, moment: datetime) -> bool:
+        utc_moment = moment.astimezone(UTC)
+        return self.start.astimezone(UTC) <= utc_moment <= self.end.astimezone(UTC)
 
 
 def paper_rank_key(
@@ -77,6 +88,21 @@ class Paper(BaseModel):
         if topic_name in self.candidate_topics:
             return self
         return self.model_copy(update={"candidate_topics": [*self.candidate_topics, topic_name]})
+
+    def merge_duplicate(self, incoming: Paper, *, preferred_doi: str | None) -> Paper:
+        merged_topics = list(self.candidate_topics)
+        for topic_name in incoming.candidate_topics:
+            if topic_name not in merged_topics:
+                merged_topics.append(topic_name)
+        return self.model_copy(
+            update={
+                "candidate_topics": merged_topics,
+                "doi": preferred_doi,
+                "arxiv_id": self.arxiv_id or incoming.arxiv_id,
+                "open_access_url": self.open_access_url or incoming.open_access_url,
+                "authors": self.authors if self.authors else incoming.authors,
+            }
+        )
 
     def to_triage_prompt_dict(self) -> dict[str, Any]:
         return self.model_dump(

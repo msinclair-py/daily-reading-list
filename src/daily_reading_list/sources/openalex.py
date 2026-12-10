@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date
+from datetime import date
 from typing import Any
 
 import httpx
@@ -18,6 +18,7 @@ from daily_reading_list.sources._common import (
     format_or_keyword_query,
     format_venue_source_label,
     normalize_doi,
+    resolve_candidate_paper_id,
 )
 
 OPENALEX_WORKS_URL = "https://api.openalex.org/works"
@@ -113,8 +114,7 @@ class OpenAlexSource:
         window: DateWindow,
         candidate_limit: int,
     ) -> list[Paper]:
-        start_date = window.start.astimezone(UTC).date()
-        end_date = window.end.astimezone(UTC).date()
+        start_date, end_date = window.utc_date_bounds()
         per_page = compute_fetch_page_size(
             candidate_limit,
             has_exclusions=topic.has_exclusions,
@@ -157,12 +157,7 @@ class OpenAlexSource:
                     seen_work_ids.add(raw_work_id)
                     new_raw_count += 1
 
-                paper = self._parse_work(
-                    work=work,
-                    topic=topic,
-                    start_date=start_date,
-                    end_date=end_date,
-                )
+                paper = self._parse_work(work=work, topic=topic, window=window)
                 if paper is None or paper.paper_id in seen_in_topic:
                     continue
                 seen_in_topic.add(paper.paper_id)
@@ -180,8 +175,7 @@ class OpenAlexSource:
         *,
         work: Mapping[str, Any],
         topic: Topic,
-        start_date: date,
-        end_date: date,
+        window: DateWindow,
     ) -> Paper | None:
         title = clean_scholarly_text(str(work.get("title") or work.get("display_name") or ""))
         inverted_index = work.get("abstract_inverted_index")
@@ -198,7 +192,7 @@ class OpenAlexSource:
             pub_date = date.fromisoformat(pub_date_raw[:10])
         except ValueError:
             return None
-        if pub_date < start_date or pub_date > end_date:
+        if not window.contains_date(pub_date):
             return None
 
         if topic.excludes_text(f"{title}\n{abstract}"):
@@ -221,14 +215,14 @@ class OpenAlexSource:
         )
 
         raw_openalex_id = str(work.get("id") or "").strip()
-        short_openalex_id = raw_openalex_id.rsplit("/", maxsplit=1)[-1].lower()
-        if arxiv_id:
-            paper_id = arxiv_id
-        elif doi:
-            paper_id = f"doi:{doi}"
-        elif short_openalex_id:
-            paper_id = f"openalex:{short_openalex_id}"
-        else:
+        short_openalex_id = raw_openalex_id.rsplit("/", maxsplit=1)[-1]
+        paper_id = resolve_candidate_paper_id(
+            arxiv_id=arxiv_id,
+            doi=doi,
+            source_prefix="openalex",
+            fallback_id=short_openalex_id,
+        )
+        if paper_id is None:
             return None
 
         canonical_url = (

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,8 +12,6 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from daily_reading_list import HarnessRunner
-from daily_reading_list.cli import main
 from daily_reading_list.config import ModelProfile
 from daily_reading_list.digest_store import SqliteDigestStore
 from tests.support import (
@@ -21,6 +19,8 @@ from tests.support import (
     arxiv_entry,
     build_arxiv_atom_feed,
     extract_initial_user_prompt,
+    multi_source_transport,
+    run_harness_cli,
     write_workspace_configs,
 )
 
@@ -29,6 +29,7 @@ from tests.support import (
 class _StubCurationModel:
     scores_by_title: Mapping[str, int] = field(default_factory=dict)
     default_score: int = 8
+    triage_id_decorator: Callable[[str], str] = lambda pid: pid
     triage_batches: list[list[dict[str, Any]]] = field(default_factory=list)
     summarized_titles: list[str] = field(default_factory=list)
 
@@ -43,7 +44,7 @@ class _StubCurationModel:
                     self.triage_batches.append(candidates)
                 assessments = [
                     {
-                        "paper_id": item["paper_id"],
+                        "paper_id": self.triage_id_decorator(item["paper_id"]),
                         "relevance_score": self.scores_by_title.get(
                             item["title"], self.default_score
                         ),
@@ -82,25 +83,7 @@ class _StubCurationModel:
         return FunctionModel(respond)
 
 
-def _run_harness_cli(
-    workspace_dir: Path,
-    *,
-    transport: httpx.BaseTransport,
-    stub_model: _StubCurationModel,
-    argv: Sequence[str] = ("run",),
-    now: datetime = FIXED_NOW,
-) -> int:
-    runner = HarnessRunner(
-        workspace_dir=workspace_dir,
-        env={"OPENAI_API_KEY": "sk-test"},
-        http_transport=transport,
-        model_resolver=stub_model.resolve,
-        clock=lambda: now,
-    )
-    return main(argv, runner=runner)
-
-
-def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_filters_and_caps(
+def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_exclusions_and_caps(
     tmp_path: Path,
 ) -> None:
     topics = [
@@ -168,7 +151,6 @@ def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_filter
                     {"author": {"display_name": "Linus Pauling"}},
                     {"author": {"display_name": "Dorothy Hodgkin"}},
                 ],
-                # Out-of-order keys and repeated word indices verify inverted-index reconstruction
                 "abstract_inverted_index": {
                     "lattices": [4, 9],
                     "We": [0],
@@ -372,7 +354,7 @@ def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_filter
       <title>Overflow Nature Chemistry RSS Item Beyond Per-Source Cap</title>
       <link>https://www.nature.com/articles/s41557-026-00203-7</link>
       <description>Third matching crystal diffusion item in Nature Chemistry RSS.</description>
-      <dc:creator>amadeo avogadro</dc:creator>
+      <dc:creator>Amadeo Avogadro</dc:creator>
       <pubDate>Tue, 08 Dec 2026 11:00:00 GMT</pubDate>
     </item>
   </channel>
@@ -402,33 +384,39 @@ def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_filter
 </feed>
 """
 
-    def handle_http(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "api.openalex.org":
-            openalex_requests.append(request)
-            return httpx.Response(200, json=openalex_payload)
-        if request.url.host == "www.ebi.ac.uk":
-            epmc_requests.append(request)
-            return httpx.Response(200, json=epmc_payload)
-        if request.url.host == "export.arxiv.org":
-            arxiv_requests.append(request)
-            return httpx.Response(200, text=arxiv_xml)
-        if str(request.url) == "https://www.nature.com/nchem.rss":
-            rss_requests.append(request)
-            return httpx.Response(200, text=nature_chem_rss)
-        if str(request.url) == "https://journals.aps.org/rss/recent/prl.xml":
-            rss_requests.append(request)
-            return httpx.Response(200, text=prl_atom)
-        return httpx.Response(404)
+    def record_openalex(req: httpx.Request) -> httpx.Response:
+        openalex_requests.append(req)
+        return httpx.Response(200, json=openalex_payload)
+
+    def record_epmc(req: httpx.Request) -> httpx.Response:
+        epmc_requests.append(req)
+        return httpx.Response(200, json=epmc_payload)
+
+    def record_arxiv(req: httpx.Request) -> httpx.Response:
+        arxiv_requests.append(req)
+        return httpx.Response(200, text=arxiv_xml)
+
+    def record_nchem(req: httpx.Request) -> httpx.Response:
+        rss_requests.append(req)
+        return httpx.Response(200, text=nature_chem_rss)
+
+    def record_prl(req: httpx.Request) -> httpx.Response:
+        rss_requests.append(req)
+        return httpx.Response(200, text=prl_atom)
+
+    transport = multi_source_transport(
+        arxiv=record_arxiv,
+        openalex=record_openalex,
+        europe_pmc=record_epmc,
+        feeds={
+            "https://www.nature.com/nchem.rss": record_nchem,
+            "https://journals.aps.org/rss/recent/prl.xml": record_prl,
+        },
+    )
 
     stub_model = _StubCurationModel()
-    exit_code = _run_harness_cli(
-        tmp_path,
-        transport=httpx.MockTransport(handle_http),
-        stub_model=stub_model,
-    )
-    assert exit_code == 0
+    assert run_harness_cli(tmp_path, transport=transport, model_resolver=stub_model.resolve) == 0
 
-    # 1. OpenAlex query verification: polite-pool mailto, OR-joined keywords, publication window
     assert len(openalex_requests) == 1
     oa_params = openalex_requests[0].url.params
     assert oa_params["mailto"] == "curator@university.edu"
@@ -436,7 +424,6 @@ def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_filter
     assert "from_publication_date:2026-12-07" in oa_params["filter"]
     assert "to_publication_date:2026-12-09" in oa_params["filter"]
 
-    # 2. Europe PMC query verification: core resultType, OR-joined keywords, FIRST_PDATE window
     assert len(epmc_requests) == 1
     epmc_params = epmc_requests[0].url.params
     assert epmc_params["resultType"] == "core"
@@ -444,12 +431,9 @@ def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_filter
     assert '"flow matching" OR "crystal diffusion"' in epmc_params["query"]
     assert "FIRST_PDATE:[2026-12-07 TO 2026-12-09]" in epmc_params["query"]
 
-    # 3. arXiv and both RSS/Atom Sources queried
     assert len(arxiv_requests) == 1
     assert len(rss_requests) == 2
 
-    # 4. Persisted Digest & rendered HTML verify reconstructed OpenAlex abstract, Unpaywall OA links,
-    # Europe PMC PubMed + bioRxiv, arXiv, and RSS/Atom local keyword/exclusion/cap enforcement.
     store = SqliteDigestStore(tmp_path / "data" / "digests.sqlite3")
     digest = store.load_digest(FIXED_NOW.date())
     digested_by_title = {entry.paper.title: entry.paper for entry in digest.papers}
@@ -512,15 +496,14 @@ def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_filter
     ):
         assert excluded_or_capped not in rendered_html
 
-    # 5. When mailto is not configured, OpenAlex requests omit the mailto parameter
     ws_no_mailto = tmp_path / "no_mailto"
     write_workspace_configs(ws_no_mailto, topics=topics)
     openalex_requests.clear()
     assert (
-        _run_harness_cli(
+        run_harness_cli(
             ws_no_mailto,
-            transport=httpx.MockTransport(handle_http),
-            stub_model=_StubCurationModel(),
+            transport=transport,
+            model_resolver=_StubCurationModel().resolve,
         )
         == 0
     )
@@ -537,7 +520,6 @@ def test_subsequent_runs_catch_up_from_last_digest_timestamp_bounded_by_max_look
             "keywords": ["self-driving laboratory"],
         }
     ]
-    # Deliberately omit max_lookback_days from settings to verify its default of 7 days
     write_workspace_configs(
         tmp_path,
         settings={"initial_lookback_days": 2},
@@ -601,36 +583,44 @@ def test_subsequent_runs_catch_up_from_last_digest_timestamp_bounded_by_max_look
         }
     ]
 
-    def handle_http(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "export.arxiv.org":
-            arxiv_queries.append(request.url.params["search_query"])
-            return httpx.Response(200, text=build_arxiv_atom_feed(all_arxiv_entries))
-        if request.url.host == "api.openalex.org":
-            openalex_filters.append(request.url.params["filter"])
-            return httpx.Response(200, json={"results": openalex_works})
-        if request.url.host == "www.ebi.ac.uk":
-            epmc_queries.append(request.url.params["query"])
-            return httpx.Response(200, json={"resultList": {"result": []}})
-        return httpx.Response(404)
+    def handle_arxiv(req: httpx.Request) -> httpx.Response:
+        arxiv_queries.append(req.url.params["search_query"])
+        return httpx.Response(200, text=build_arxiv_atom_feed(all_arxiv_entries))
 
-    transport = httpx.MockTransport(handle_http)
+    def handle_openalex(req: httpx.Request) -> httpx.Response:
+        openalex_filters.append(req.url.params["filter"])
+        return httpx.Response(200, json={"results": openalex_works})
+
+    def handle_epmc(req: httpx.Request) -> httpx.Response:
+        epmc_queries.append(req.url.params["query"])
+        return httpx.Response(200, json={"resultList": {"result": []}})
+
+    transport = multi_source_transport(
+        arxiv=handle_arxiv,
+        openalex=handle_openalex,
+        europe_pmc=handle_epmc,
+    )
     stub_model = _StubCurationModel()
     store = SqliteDigestStore(tmp_path / "data" / "digests.sqlite3")
 
-    # Run 1 (Fresh DB on Dec 1 14:00 UTC): uses initial_lookback_days=2 -> [Nov 29 14:00, Dec 1 14:00]
     t1 = datetime(2026, 12, 1, 14, 0, tzinfo=UTC)
-    assert _run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t1) == 0
+    assert (
+        run_harness_cli(tmp_path, transport=transport, model_resolver=stub_model.resolve, now=t1)
+        == 0
+    )
     assert "submittedDate:[202611291400 TO 202612011400]" in arxiv_queries[-1]
-    assert "from_publication_date:2026-11-29,to_publication_date:2026-12-01" == openalex_filters[-1]
+    assert openalex_filters[-1] == "from_publication_date:2026-11-29,to_publication_date:2026-12-01"
     assert [p.paper.title for p in store.load_digest(t1.date()).papers] == [
         "Day-One Baseline Self-Driving Laboratory"
     ]
 
-    # Run 2 (Wake from ~3.8-day sleep on Dec 5 09:00 UTC): queries since t1 [Dec 1 14:00, Dec 5 09:00]
     t2 = datetime(2026, 12, 5, 9, 0, tzinfo=UTC)
-    assert _run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t2) == 0
+    assert (
+        run_harness_cli(tmp_path, transport=transport, model_resolver=stub_model.resolve, now=t2)
+        == 0
+    )
     assert "submittedDate:[202612011400 TO 202612050900]" in arxiv_queries[-1]
-    assert "from_publication_date:2026-12-01,to_publication_date:2026-12-05" == openalex_filters[-1]
+    assert openalex_filters[-1] == "from_publication_date:2026-12-01,to_publication_date:2026-12-05"
     assert "FIRST_PDATE:[2026-12-01 TO 2026-12-05]" in epmc_queries[-1]
     run2_titles = {p.paper.title for p in store.load_digest(t2.date()).papers}
     assert run2_titles == {
@@ -638,21 +628,22 @@ def test_subsequent_runs_catch_up_from_last_digest_timestamp_bounded_by_max_look
         "Weekend OpenAlex Self-Driving Laboratory Study",
     }
 
-    # Run 3 (Wake from 11-day vacation on Dec 16 09:00 UTC): bounded by max_lookback_days=7 -> [Dec 9 09:00, Dec 16 09:00]
     t3 = datetime(2026, 12, 16, 9, 0, tzinfo=UTC)
-    assert _run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t3) == 0
+    assert (
+        run_harness_cli(tmp_path, transport=transport, model_resolver=stub_model.resolve, now=t3)
+        == 0
+    )
     assert "submittedDate:[202612090900 TO 202612160900]" in arxiv_queries[-1]
-    assert "from_publication_date:2026-12-09,to_publication_date:2026-12-16" == openalex_filters[-1]
+    assert openalex_filters[-1] == "from_publication_date:2026-12-09,to_publication_date:2026-12-16"
     run3_titles = {p.paper.title for p in store.load_digest(t3.date()).papers}
     assert run3_titles == {"Five-Day-Old Vacation Paper Within Seven-Day Cap"}
 
-    # Run 4 (Explicit --days 10 override on Dec 16 10:00 UTC): overrides max_lookback_days to capture Dec 7 Paper
     t4 = datetime(2026, 12, 16, 10, 0, tzinfo=UTC)
     assert (
-        _run_harness_cli(
+        run_harness_cli(
             tmp_path,
             transport=transport,
-            stub_model=stub_model,
+            model_resolver=stub_model.resolve,
             argv=("run", "--days", "10"),
             now=t4,
         )
@@ -683,18 +674,10 @@ def test_same_run_deduplicates_papers_across_sources_by_doi_arxiv_id_and_title_a
     ]
     write_workspace_configs(
         tmp_path,
-        settings={
-            "rss_feeds": ["https://feeds.example.org/journal.rss"],
-        },
+        settings={"rss_feeds": ["https://feeds.example.org/journal.rss"]},
         topics=topics,
     )
 
-    # Work 1: Matches across OpenAlex (with Unpaywall OA URL) and Europe PMC via exact DOI
-    # despite subtitle punctuation differences ("Catalyst Active Flow: Benchmarks" vs "Catalyst Active Flow - Reality")
-    # Work 2: Matches across arXiv (2612.30002v1 under Topic Alpha), OpenAlex (10.48550/arXiv.2612.30002 under Topic Beta,
-    # slightly updated v2 title), and RSS (arxiv.org/abs/2612.30002v2) via version-stripped arXiv ID.
-    # Work 3: Matches across Europe PMC bioRxiv preprint (10.1101/..., author "Schrödinger E") and RSS journal feed
-    # (10.1103/..., author "Schrodinger, Erwin") via normalized title + primary-author fingerprint.
     arxiv_alpha_xml = build_arxiv_atom_feed(
         [
             arxiv_entry(
@@ -805,14 +788,14 @@ def test_same_run_deduplicates_papers_across_sources_by_doi_arxiv_id_and_title_a
       <title>Active Flow Samplers for Lattice Gauge Fields (RSS Mirror)</title>
       <link>http://arxiv.org/abs/2612.30002v2</link>
       <description>Active flow and wave packet mirror entry on RSS.</description>
-      <dc:creator>Noether, Emmy</dc:creator>
+      <author>noether@math.uni-goettingen.de (Emmy Noether)</author>
       <pubDate>Wed, 09 Dec 2026 11:00:00 GMT</pubDate>
     </item>
     <item>
       <title>Equivariant wave packet dynamics in photoexcited chromophores.</title>
       <link>https://journals.aps.org/prx/abstract/10.1103/PhysRevX.16.041099</link>
       <description>Peer-reviewed wave packet dynamics in photoexcited chromophores.</description>
-      <dc:creator>Schrodinger, Erwin</dc:creator>
+      <author>erwin.schrodinger@univie.ac.at (Schrodinger, Erwin)</author>
       <pubDate>Wed, 09 Dec 2026 12:00:00 GMT</pubDate>
       <prism:doi>10.1103/PhysRevX.16.041099</prism:doi>
     </item>
@@ -820,40 +803,43 @@ def test_same_run_deduplicates_papers_across_sources_by_doi_arxiv_id_and_title_a
 </rss>
 """
 
-    def handle_http(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "export.arxiv.org":
-            is_alpha = "active flow" in request.url.params["search_query"]
-            return httpx.Response(
-                200,
-                text=arxiv_alpha_xml if is_alpha else build_arxiv_atom_feed([]),
+    transport = multi_source_transport(
+        arxiv=lambda req: httpx.Response(
+            200,
+            text=(
+                arxiv_alpha_xml
+                if "active flow" in req.url.params["search_query"]
+                else build_arxiv_atom_feed([])
+            ),
+        ),
+        openalex=lambda req: httpx.Response(
+            200,
+            json=openalex_alpha if "active flow" in req.url.params["search"] else openalex_beta,
+        ),
+        europe_pmc=lambda req: httpx.Response(
+            200,
+            json=epmc_alpha if "active flow" in req.url.params["query"] else epmc_beta,
+        ),
+        feeds={
+            "https://feeds.example.org/journal.rss": lambda _req: httpx.Response(
+                200, text=rss_xml
             )
-        if request.url.host == "api.openalex.org":
-            is_alpha = "active flow" in request.url.params["search"]
-            return httpx.Response(200, json=openalex_alpha if is_alpha else openalex_beta)
-        if request.url.host == "www.ebi.ac.uk":
-            is_alpha = "active flow" in request.url.params["query"]
-            return httpx.Response(200, json=epmc_alpha if is_alpha else epmc_beta)
-        if str(request.url) == "https://feeds.example.org/journal.rss":
-            return httpx.Response(200, text=rss_xml)
-        return httpx.Response(404)
-
-    stub_model = _StubCurationModel()
-    assert (
-        _run_harness_cli(
-            tmp_path,
-            transport=httpx.MockTransport(handle_http),
-            stub_model=stub_model,
-        )
-        == 0
+        },
     )
 
-    # Exactly 3 distinct Papers enter Triage and Summarizer (never 7 duplicate listings!)
+    # Also exercise mixed-case DataCite arXiv DOI decoration returned by the Triage model
+    stub_model = _StubCurationModel(
+        triage_id_decorator=lambda pid: (
+            f"10.48550/arXiv.{pid}v2" if pid == "2612.30002" else pid
+        )
+    )
+    assert run_harness_cli(tmp_path, transport=transport, model_resolver=stub_model.resolve) == 0
+
     assert len(stub_model.triage_batches) == 1
     triaged_candidates = stub_model.triage_batches[0]
     assert len(triaged_candidates) == 3
     assert len(stub_model.summarized_titles) == 3
 
-    # Multi-Topic cross-Source matches merge candidate_topics and preserve Unpaywall OA metadata
     noether_triage = next(c for c in triaged_candidates if c["paper_id"] == "2612.30002")
     assert set(noether_triage["candidate_topics"]) == {"Topic Alpha", "Topic Beta"}
 
@@ -866,7 +852,7 @@ def test_same_run_deduplicates_papers_across_sources_by_doi_arxiv_id_and_title_a
     assert langmuir_paper.open_access_url == "https://zenodo.org/records/30001/files/catalyst.pdf"
 
 
-def test_cross_run_ledger_suppresses_journal_publications_of_previously_digested_preprints(
+def test_cross_run_deduplication_suppresses_journal_publications_of_digested_preprints(
     tmp_path: Path,
 ) -> None:
     topics = [
@@ -947,14 +933,6 @@ def test_cross_run_ledger_suppresses_journal_publications_of_previously_digested
 <rss version="2.0"><channel><title>Nature</title></channel></rss>
 """
 
-    # Phase 2 (5 days later):
-    # - arXiv preprint 2612.40001v1 is now published in Nature (via OpenAlex & Nature RSS) with new DOI,
-    #   no arXiv ID, punctuated/re-cased title, and inverted author "Lovelace, Ada".
-    # - bioRxiv preprint 10.1101/2026.12.08.800111 is now published in Cell (via PubMed/Europe PMC) with new DOI
-    #   and ASCII-folded full author "Marie Curie-Sklodowska".
-    # - Early-view JACS paper reappears in PubMed with exact DOI 10.1021/JACS.6C12345 and retitled print title.
-    # - Low-scoring arXiv 2612.40099v1 reappears as v3 with a completely retitled v3 title.
-    # - One genuinely new Science paper by "Ada Lovelace" with a distinct title must still be discovered.
     run2_arxiv = build_arxiv_atom_feed(
         [
             arxiv_entry(
@@ -993,6 +971,27 @@ def test_cross_run_ledger_suppresses_journal_publications_of_previously_digested
                 },
                 "open_access": {"is_oa": False, "oa_url": None},
             },
+            # Retitled journal listing appearing in the SAME run as a retitled bioRxiv v2 update
+            # that still carries Run 1's bioRxiv DOI 10.1101/2026.12.08.800111:
+            {
+                "id": "https://openalex.org/W4399500003",
+                "doi": "https://doi.org/10.1016/j.cell.2026.12.088",
+                "title": "Confined Hydroxyl Radical Diffusion: Accepted Cell Title",
+                "publication_date": "2026-12-13",
+                "authorships": [{"author": {"display_name": "Marie Curie-Sklodowska"}}],
+                "abstract_inverted_index": {
+                    "Published": [0],
+                    "radical": [1],
+                    "diffusion": [2],
+                    "study.": [3],
+                },
+                "primary_location": {
+                    "is_oa": False,
+                    "landing_page_url": "https://www.cell.com/cell/fulltext/S0092-8674(26)01288-X",
+                    "source": {"display_name": "Cell"},
+                },
+                "open_access": {"is_oa": False, "oa_url": None},
+            },
             {
                 "id": "https://openalex.org/W4399500002",
                 "doi": "https://doi.org/10.1126/science.adz5555",
@@ -1019,18 +1018,19 @@ def test_cross_run_ledger_suppresses_journal_publications_of_previously_digested
     run2_epmc = {
         "resultList": {
             "result": [
+                # Retitled bioRxiv v2 record sharing the accepted Cell title with OpenAlex AND
+                # sharing Run 1's bioRxiv DOI 10.1101/2026.12.08.800111:
                 {
-                    "id": "39950001",
-                    "source": "MED",
-                    "pmid": "39950001",
-                    "doi": "10.1016/j.cell.2026.12.088",
-                    "title": "Radiolytic radical diffusion in aqueous nanoconfinement.",
+                    "id": "PPR940001",
+                    "source": "PPR",
+                    "doi": "10.1101/2026.12.08.800111",
+                    "title": "Confined Hydroxyl Radical Diffusion: Accepted Cell Title",
                     "firstPublicationDate": "2026-12-13",
                     "authorList": {
                         "author": [{"firstName": "Marie", "lastName": "Curie-Sklodowska"}]
                     },
-                    "journalTitle": "Cell",
-                    "abstractText": "Published Cell article on radical diffusion in nanopores.",
+                    "bookOrReportDetails": {"publisher": "bioRxiv"},
+                    "abstractText": "Retitled bioRxiv v2 matching accepted Cell title on radical diffusion.",
                 },
                 {
                     "id": "39950002",
@@ -1056,7 +1056,7 @@ def test_cross_run_ledger_suppresses_journal_publications_of_previously_digested
       <title>Equivariant flow matching for de novo protein scaffolds</title>
       <link>https://www.nature.com/articles/s41586-026-90001-z</link>
       <description>Nature RSS release for flow matching protein scaffolds.</description>
-      <dc:creator>Ada Lovelace</dc:creator>
+      <author>ada.lovelace@ox.ac.uk (Ada Lovelace)</author>
       <pubDate>Sun, 13 Dec 2026 15:00:00 GMT</pubDate>
       <prism:doi>10.1038/s41586-026-90001-z</prism:doi>
     </item>
@@ -1064,36 +1064,44 @@ def test_cross_run_ledger_suppresses_journal_publications_of_previously_digested
 </rss>
 """
 
-    def handle_http(request: httpx.Request) -> httpx.Response:
-        in_phase1 = state["phase"] == 1
-        if request.url.host == "export.arxiv.org":
-            return httpx.Response(200, text=run1_arxiv if in_phase1 else run2_arxiv)
-        if request.url.host == "api.openalex.org":
-            return httpx.Response(200, json=run1_openalex if in_phase1 else run2_openalex)
-        if request.url.host == "www.ebi.ac.uk":
-            return httpx.Response(200, json=run1_epmc if in_phase1 else run2_epmc)
-        if str(request.url) == "https://www.nature.com/nature.rss":
-            return httpx.Response(200, text=run1_rss if in_phase1 else run2_rss)
-        return httpx.Response(404)
+    transport = multi_source_transport(
+        arxiv=lambda _req: httpx.Response(
+            200, text=run1_arxiv if state["phase"] == 1 else run2_arxiv
+        ),
+        openalex=lambda _req: httpx.Response(
+            200, json=run1_openalex if state["phase"] == 1 else run2_openalex
+        ),
+        europe_pmc=lambda _req: httpx.Response(
+            200, json=run1_epmc if state["phase"] == 1 else run2_epmc
+        ),
+        feeds={
+            "https://www.nature.com/nature.rss": lambda _req: httpx.Response(
+                200, text=run1_rss if state["phase"] == 1 else run2_rss
+            )
+        },
+    )
 
     stub_model = _StubCurationModel(
         scores_by_title={"Heuristic Prompt Tuning for Flow Matching Toys": 3},
         default_score=9,
     )
-    transport = httpx.MockTransport(handle_http)
     store = SqliteDigestStore(tmp_path / "data" / "digests.sqlite3")
 
     t1 = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)
-    assert _run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t1) == 0
+    assert (
+        run_harness_cli(tmp_path, transport=transport, model_resolver=stub_model.resolve, now=t1)
+        == 0
+    )
     assert len(stub_model.triage_batches) == 1
     assert len(stub_model.triage_batches[0]) == 4
     assert len(store.load_digest(t1.date()).papers) == 3
 
-    # Run 2 five days later: all 4 previously seen works (including preprint->journal transitions!)
-    # are suppressed prior to Triage; only the genuinely new Science paper enters Triage & Summarizer.
     state["phase"] = 2
     t2 = datetime(2026, 12, 14, 14, 0, tzinfo=UTC)
-    assert _run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t2) == 0
+    assert (
+        run_harness_cli(tmp_path, transport=transport, model_resolver=stub_model.resolve, now=t2)
+        == 0
+    )
 
     assert len(stub_model.triage_batches) == 2
     assert [c["title"] for c in stub_model.triage_batches[1]] == [
@@ -1106,6 +1114,6 @@ def test_cross_run_ledger_suppresses_journal_publications_of_previously_digested
     rendered_day2 = (tmp_path / "output" / "index.html").read_text(encoding="utf-8")
     assert "Conformal Uncertainty Calibration for Flow Matching Scaffolds" in rendered_day2
     assert "Equivariant flow matching for de novo protein scaffolds" not in rendered_day2
-    assert "Radiolytic radical diffusion in aqueous nanoconfinement" not in rendered_day2
+    assert "Accepted Cell Title" not in rendered_day2
     assert "Final Print Edition" not in rendered_day2
     assert "Completely Retitled v3 Flow Matching Benchmark" not in rendered_day2

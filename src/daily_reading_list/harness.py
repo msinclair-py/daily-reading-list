@@ -19,7 +19,7 @@ from daily_reading_list.config import (
 )
 from daily_reading_list.digest_store import SqliteDigestStore
 from daily_reading_list.domain import DateWindow, DigestPaper, Paper
-from daily_reading_list.identity import deduplicate_discovered_papers, paper_identity_keys
+from daily_reading_list.identity import deduplicate_discovered_papers
 from daily_reading_list.renderer import write_digest_html
 from daily_reading_list.sources import build_sources
 
@@ -95,13 +95,14 @@ class HarnessRunner:
                     )
                 )
 
-        deduplicated_papers = deduplicate_discovered_papers(discovered_papers)
-        seen_identity_keys = store.get_seen_identity_keys()
-        unseen_candidates = [
-            p
-            for p in deduplicated_papers
-            if not (paper_identity_keys(p) & seen_identity_keys)
-        ]
+        deduplicated_candidates = deduplicate_discovered_papers(discovered_papers)
+        seen_identity = store.get_seen_identity()
+        unseen_by_id = {
+            candidate.paper.paper_id: candidate
+            for candidate in deduplicated_candidates
+            if not candidate.identity.overlaps(seen_identity)
+        }
+        unseen_candidates = [candidate.paper for candidate in unseen_by_id.values()]
 
         digest_date = now.date()
         remaining_slots = max(
@@ -130,12 +131,13 @@ class HarnessRunner:
             for selected in selected_papers
         ]
 
-        scored_id_set = set(scored_ids)
-        scored_papers = [p for p in unseen_candidates if p.paper_id in scored_id_set]
+        scored_candidates = [
+            unseen_by_id[paper_id] for paper_id in scored_ids if paper_id in unseen_by_id
+        ]
         persisted_digest = store.persist_digest_run(
             digest_date=digest_date,
             generated_at=now,
-            seen_papers=scored_papers,
+            seen_candidates=scored_candidates,
             new_papers=new_papers,
         )
         return write_digest_html(

@@ -119,8 +119,6 @@ class ArxivSource:
     ) -> tuple[list[str], list[Paper]]:
         root = ET.fromstring(xml_text)
         entries = root.findall("atom:entry", ATOM_NS)
-        start_utc = window.start.astimezone(UTC)
-        end_utc = window.end.astimezone(UTC)
         entry_base_ids: list[str] = []
         papers: list[Paper] = []
 
@@ -146,7 +144,7 @@ class ArxivSource:
             published_dt = datetime.fromisoformat(
                 published_raw.replace("Z", "+00:00")
             ).astimezone(UTC)
-            if published_dt < start_utc or published_dt > end_utc:
+            if not window.contains_datetime(published_dt):
                 continue
 
             if topic.excludes_text(f"{title}\n{abstract}"):

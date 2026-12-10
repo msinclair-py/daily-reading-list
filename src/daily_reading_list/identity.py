@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 
 from daily_reading_list.domain import Paper
 from daily_reading_list.sources._common import (
@@ -28,7 +29,8 @@ _LATIN_CHAR_FOLDS = str.maketrans(
         "Đ": "D",
     }
 )
-_EMAIL_OR_NOTE_RE = re.compile(r"<[^>]*>|\([^)]*\)")
+_RSS_EMAIL_NAME_RE = re.compile(r"^\s*[^@\s]+@[^@\s]+\s*\(([^()]+)\)\s*$")
+_EMAIL_OR_NOTE_RE = re.compile(r"<[^>]*>|\([^)]*\)|\b[^@\s]+@[^@\s]+\b")
 _NON_ALNUM_SPACE_RE = re.compile(r"[^a-z0-9]+")
 _NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]")
 _GENERATIONAL_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv"})
@@ -48,16 +50,18 @@ def normalize_title_for_fingerprint(title: str) -> str:
 def normalize_primary_author_for_fingerprint(authors: Sequence[str]) -> str:
     if not authors:
         return ""
-    raw = _EMAIL_OR_NOTE_RE.sub(" ", _strip_diacritics(authors[0])).strip()
+    folded = _strip_diacritics(authors[0]).strip()
+    rss_email_match = _RSS_EMAIL_NAME_RE.match(folded)
+    if rss_email_match is not None:
+        raw = rss_email_match.group(1).strip()
+    else:
+        raw = _EMAIL_OR_NOTE_RE.sub(" ", folded).strip()
     if not raw:
         return ""
 
     if "," in raw:
         surname_part = raw.split(",", maxsplit=1)[0]
-        tokens = [
-            _NON_ALNUM_RE.sub("", tok).lower()
-            for tok in surname_part.split()
-        ]
+        tokens = [_NON_ALNUM_RE.sub("", tok).lower() for tok in surname_part.split()]
         tokens = [tok for tok in tokens if tok and tok not in _GENERATIONAL_SUFFIXES]
         return tokens[-1] if tokens else ""
 
@@ -106,27 +110,62 @@ def compute_title_author_fingerprint(title: str, authors: Sequence[str]) -> str 
     return f"{norm_title}|{norm_author}"
 
 
-def paper_identity_keys(paper: Paper) -> set[str]:
-    """Compute canonical deduplication keys (exact DOI, base arXiv ID, title+author fingerprint)."""
-    keys: set[str] = {f"id:{paper.paper_id.strip().lower()}"}
+@dataclass(frozen=True)
+class PaperIdentity:
+    """Canonical identity key set (DOI, base arXiv ID, and title+primary-author fingerprint)."""
 
-    doi = normalize_doi(paper.doi)
-    if doi:
-        keys.add(f"doi:{doi}")
+    keys: frozenset[str] = frozenset()
 
-    arxiv_id = (
-        normalize_arxiv_base_id(paper.arxiv_id)
-        if paper.arxiv_id
-        else extract_arxiv_id(paper.doi, paper.canonical_url, paper.open_access_url)
-    )
-    if arxiv_id:
-        keys.add(f"arxiv:{arxiv_id}")
+    @staticmethod
+    def _paper_id_key(paper_id: str) -> str:
+        return f"id:{paper_id.strip().lower()}"
 
-    fingerprint = compute_title_author_fingerprint(paper.title, paper.authors)
-    if fingerprint:
-        keys.add(f"fp:{fingerprint}")
+    @classmethod
+    def from_raw_keys(
+        cls,
+        raw_keys: Iterable[str],
+        *,
+        paper_ids: Iterable[str] = (),
+    ) -> PaperIdentity:
+        combined = {key for key in raw_keys if key}
+        combined.update(cls._paper_id_key(pid) for pid in paper_ids if pid.strip())
+        return cls(frozenset(combined))
 
-    return keys
+    @classmethod
+    def from_paper(cls, paper: Paper) -> PaperIdentity:
+        keys: set[str] = {cls._paper_id_key(paper.paper_id)}
+
+        doi = normalize_doi(paper.doi)
+        if doi:
+            keys.add(f"doi:{doi}")
+
+        arxiv_id = (
+            normalize_arxiv_base_id(paper.arxiv_id)
+            if paper.arxiv_id
+            else extract_arxiv_id(paper.doi, paper.canonical_url, paper.open_access_url)
+        )
+        if arxiv_id:
+            keys.add(f"arxiv:{arxiv_id}")
+
+        fingerprint = compute_title_author_fingerprint(paper.title, paper.authors)
+        if fingerprint:
+            keys.add(f"fp:{fingerprint}")
+
+        return cls(frozenset(keys))
+
+    def union(self, other: PaperIdentity) -> PaperIdentity:
+        return PaperIdentity(self.keys | other.keys)
+
+    def overlaps(self, other: PaperIdentity) -> bool:
+        return not self.keys.isdisjoint(other.keys)
+
+
+@dataclass(frozen=True)
+class DeduplicatedCandidate:
+    """A merged candidate Paper paired with every identity key observed across Sources."""
+
+    paper: Paper
+    identity: PaperIdentity
 
 
 def _prefer_doi(first: str | None, second: str | None) -> str | None:
@@ -142,60 +181,58 @@ def _prefer_doi(first: str | None, second: str | None) -> str | None:
 
 
 def merge_duplicate_papers(existing: Paper, incoming: Paper) -> Paper:
-    merged_topics = list(existing.candidate_topics)
-    for topic_name in incoming.candidate_topics:
-        if topic_name not in merged_topics:
-            merged_topics.append(topic_name)
-
-    merged_doi = _prefer_doi(existing.doi, incoming.doi)
-    merged_arxiv = existing.arxiv_id or incoming.arxiv_id
-    merged_oa = existing.open_access_url or incoming.open_access_url
-    merged_authors = existing.authors if existing.authors else incoming.authors
-
-    return existing.model_copy(
-        update={
-            "candidate_topics": merged_topics,
-            "doi": merged_doi,
-            "arxiv_id": merged_arxiv,
-            "open_access_url": merged_oa,
-            "authors": merged_authors,
-        }
+    return existing.merge_duplicate(
+        incoming,
+        preferred_doi=_prefer_doi(existing.doi, incoming.doi),
     )
 
 
-def deduplicate_discovered_papers(papers: Sequence[Paper]) -> list[Paper]:
-    """Merge duplicate Papers across Sources within a single run while preserving order."""
-    slots: list[Paper | None] = []
+def deduplicate_discovered_papers(
+    papers: Sequence[Paper],
+) -> list[DeduplicatedCandidate]:
+    """Merge duplicate Papers across Sources while retaining every observed identity key."""
+    slots: list[DeduplicatedCandidate | None] = []
     key_to_slot: dict[str, int] = {}
 
     for paper in papers:
-        keys = paper_identity_keys(paper)
-        matched_slots = sorted({key_to_slot[k] for k in keys if k in key_to_slot})
+        incoming_identity = PaperIdentity.from_paper(paper)
+        matched_slots = sorted(
+            {key_to_slot[k] for k in incoming_identity.keys if k in key_to_slot}
+        )
 
         if not matched_slots:
             slot_idx = len(slots)
-            slots.append(paper)
-            for key in keys:
+            slots.append(DeduplicatedCandidate(paper=paper, identity=incoming_identity))
+            for key in incoming_identity.keys:
                 key_to_slot[key] = slot_idx
             continue
 
         primary_idx = matched_slots[0]
-        primary_paper = slots[primary_idx]
-        assert primary_paper is not None
+        primary_slot = slots[primary_idx]
+        assert primary_slot is not None
+        merged_paper = primary_slot.paper
+        merged_identity = primary_slot.identity
 
         for secondary_idx in matched_slots[1:]:
-            secondary_paper = slots[secondary_idx]
-            if secondary_paper is not None:
-                primary_paper = merge_duplicate_papers(primary_paper, secondary_paper)
+            secondary_slot = slots[secondary_idx]
+            if secondary_slot is not None:
+                merged_paper = merge_duplicate_papers(merged_paper, secondary_slot.paper)
+                merged_identity = merged_identity.union(secondary_slot.identity)
                 slots[secondary_idx] = None
             for existing_key, mapped_idx in list(key_to_slot.items()):
                 if mapped_idx == secondary_idx:
                     key_to_slot[existing_key] = primary_idx
 
-        primary_paper = merge_duplicate_papers(primary_paper, paper)
-        slots[primary_idx] = primary_paper
+        merged_paper = merge_duplicate_papers(merged_paper, paper)
+        merged_identity = (
+            merged_identity.union(incoming_identity).union(PaperIdentity.from_paper(merged_paper))
+        )
+        slots[primary_idx] = DeduplicatedCandidate(
+            paper=merged_paper,
+            identity=merged_identity,
+        )
 
-        for key in keys | paper_identity_keys(primary_paper):
+        for key in merged_identity.keys:
             key_to_slot[key] = primary_idx
 
-    return [item for item in slots if item is not None]
+    return [slot for slot in slots if slot is not None]
