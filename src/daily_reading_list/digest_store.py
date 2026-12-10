@@ -56,6 +56,14 @@ def _digests_columns(conn: sqlite3.Connection) -> set[str]:
     return {str(row["name"]) for row in rows}
 
 
+def _digest_select_columns(conn: sqlite3.Connection) -> str:
+    return (
+        "digest_date, generated_at, warnings_json"
+        if "warnings_json" in _digests_columns(conn)
+        else "digest_date, generated_at"
+    )
+
+
 class SqliteDigestStore:
     """Persists seen-Paper identities and dated Digest editions in local SQLite."""
 
@@ -260,13 +268,16 @@ class SqliteDigestStore:
             else:
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO digests (
+                    INSERT INTO digests (
                         digest_date,
                         generated_at,
                         warnings_json,
                         watermark_at
                     )
                     VALUES (?, ?, ?, ?)
+                    ON CONFLICT(digest_date) DO UPDATE SET
+                        warnings_json = excluded.warnings_json,
+                        watermark_at = excluded.watermark_at
                     """,
                     (date_key, generated_iso, warnings_json, watermark_iso),
                 )
@@ -293,11 +304,7 @@ class SqliteDigestStore:
         def _read(conn: sqlite3.Connection, tables: set[str]) -> list[Digest]:
             if not tables or "digests" not in tables:
                 return []
-            select_cols = (
-                "digest_date, generated_at, warnings_json"
-                if "warnings_json" in _digests_columns(conn)
-                else "digest_date, generated_at"
-            )
+            select_cols = _digest_select_columns(conn)
             digest_rows = conn.execute(
                 f"SELECT {select_cols} FROM digests ORDER BY digest_date DESC"
             ).fetchall()
@@ -327,11 +334,7 @@ class SqliteDigestStore:
         def _read(conn: sqlite3.Connection, tables: set[str]) -> Digest | None:
             if not tables or "digests" not in tables:
                 return None
-            select_cols = (
-                "digest_date, generated_at, warnings_json"
-                if "warnings_json" in _digests_columns(conn)
-                else "digest_date, generated_at"
-            )
+            select_cols = _digest_select_columns(conn)
             digest_rows = conn.execute(
                 f"SELECT {select_cols} FROM digests WHERE digest_date = ?",
                 (date_key,),

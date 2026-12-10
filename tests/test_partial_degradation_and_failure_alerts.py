@@ -794,3 +794,86 @@ def test_total_source_outage_and_split_stage_auth_errors_drive_launchctl_osascri
     assert recorded_subproc_args[2] == "--"
     assert "OPENAI_API_KEY" in recorded_subproc_args[4]
     assert "OPENAI_API_KEY" in (ws_subproc / "output" / "index.html").read_text(encoding="utf-8")
+
+
+def test_same_day_reruns_with_zero_new_papers_update_and_clear_partial_run_warnings_and_watermark(
+    tmp_path: Path,
+) -> None:
+    topics: list[dict[str, Any]] = [
+        {
+            "name": "Catalytic Surfaces",
+            "intent": "Single-atom catalytic surfaces and oxide support diffusion.",
+            "keywords": ["single-atom catalysis"],
+        }
+    ]
+    write_workspace_configs(tmp_path, topics=topics)
+
+    morning_arxiv = build_arxiv_atom_feed(
+        [
+            arxiv_entry(
+                arxiv_id_with_version="2612.96001v1",
+                title="Morning Single-Atom Catalysis on Oxide Supports",
+                authors=["Irving Langmuir"],
+                published="2026-12-09T07:00:00Z",
+                summary="Characterizes single-atom catalysis active sites on ceria.",
+            )
+        ]
+    )
+    degrade_openalex = {"down": False}
+
+    def handle_openalex(req: httpx.Request) -> httpx.Response:
+        if degrade_openalex["down"]:
+            return httpx.Response(503, text="OpenAlex 503", request=req)
+        return httpx.Response(200, json={"results": []})
+
+    transport = multi_source_transport(
+        arxiv=lambda _req: httpx.Response(200, text=morning_arxiv),
+        openalex=handle_openalex,
+    )
+    stub_model = StubModelHarness()
+    output_dir = tmp_path / "output"
+
+    # 1. Healthy morning run publishes 1 Paper with no partial-run banner
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=transport,
+            stub_model=stub_model,
+            now=datetime(2026, 12, 9, 8, 0, tzinfo=UTC),
+        )
+        == 0
+    )
+    assert 'class="partial-run-banner"' not in (output_dir / "index.html").read_text(
+        encoding="utf-8"
+    )
+
+    # 2. Noon same-day re-run hits an OpenAlex 503 outage with zero new Papers; warning banner appears
+    degrade_openalex["down"] = True
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=transport,
+            stub_model=stub_model,
+            now=datetime(2026, 12, 9, 12, 0, tzinfo=UTC),
+        )
+        == 0
+    )
+    noon_html = (output_dir / "index.html").read_text(encoding="utf-8")
+    assert 'class="partial-run-banner"' in noon_html
+    assert "OpenAlex" in noon_html
+    assert "Morning Single-Atom Catalysis on Oxide Supports" in noon_html
+
+    # 3. Afternoon same-day recovery run with zero new Papers clears the partial-run warning banner
+    degrade_openalex["down"] = False
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=transport,
+            stub_model=stub_model,
+            now=datetime(2026, 12, 9, 15, 0, tzinfo=UTC),
+        )
+        == 0
+    )
+    afternoon_html = (output_dir / "index.html").read_text(encoding="utf-8")
+    assert 'class="partial-run-banner"' not in afternoon_html
+    assert "Morning Single-Atom Catalysis on Oxide Supports" in afternoon_html

@@ -87,7 +87,7 @@ class OsHooks(Protocol):
     def notify_failure(self, *, title: str, message: str) -> None: ...
 
 
-LaunchctlRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
+SubprocessRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
 
 def _resolve_home_dir(env: Mapping[str, str] | None = None) -> Path:
@@ -147,8 +147,8 @@ class LaunchctlOsHooks:
         launch_agents_dir: Path | None = None,
         env: Mapping[str, str] | None = None,
         domain_target: str | None = None,
-        launchctl_runner: LaunchctlRunner | None = None,
-        notification_runner: LaunchctlRunner | None = None,
+        launchctl_runner: SubprocessRunner | None = None,
+        notification_runner: SubprocessRunner | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._launch_agents_dir = (
@@ -158,7 +158,7 @@ class LaunchctlOsHooks:
         )
         self._env = env
         self._domain_target = domain_target or f"gui/{os.getuid()}"
-        self._run_launchctl: LaunchctlRunner = launchctl_runner or _default_launchctl_runner
+        self._run_launchctl: SubprocessRunner = launchctl_runner or _default_launchctl_runner
         self._notification_runner = notification_runner
         self._sleep = sleep_fn
 
@@ -344,13 +344,14 @@ class LaunchdScheduler:
         self._env = env
         self._os_hooks = os_hooks
 
-    def _active_os_hooks(self) -> OsHooks:
+    @property
+    def os_hooks(self) -> OsHooks:
         if self._os_hooks is None:
             self._os_hooks = LaunchctlOsHooks(env=self._env)
         return self._os_hooks
 
     def _plist_path(self) -> Path:
-        return self._active_os_hooks().launch_agents_dir / f"{LAUNCHD_LABEL}.plist"
+        return self.os_hooks.launch_agents_dir / f"{LAUNCHD_LABEL}.plist"
 
     def install(
         self,
@@ -358,7 +359,7 @@ class LaunchdScheduler:
         schedule_time: ScheduleTime = DEFAULT_SCHEDULE_TIME,
     ) -> ScheduleStatus:
         """Write a user-level launchd plist targeting the uv-managed runner and load it."""
-        os_hooks = self._active_os_hooks()
+        os_hooks = self.os_hooks
         uv_executable, runtime_path = _resolve_uv_and_path(self._env)
         logs_dir = self._workspace_dir / "data" / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
@@ -409,7 +410,7 @@ class LaunchdScheduler:
 
     def status(self) -> ScheduleStatus:
         """Report whether the launchd plist is installed, its configured time, and loaded state."""
-        os_hooks = self._active_os_hooks()
+        os_hooks = self.os_hooks
         plist_path = self._plist_path()
         installed = plist_path.is_file()
         configured_time = _extract_plist_schedule_time(plist_path) if installed else None
@@ -424,7 +425,7 @@ class LaunchdScheduler:
 
     def uninstall(self) -> ScheduleStatus:
         """Unload the scheduled job via os_hooks and delete the plist idempotently."""
-        os_hooks = self._active_os_hooks()
+        os_hooks = self.os_hooks
         os_hooks.launchd_unload(label=LAUNCHD_LABEL)
         self._plist_path().unlink(missing_ok=True)
         return self.status()

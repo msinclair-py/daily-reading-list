@@ -254,6 +254,13 @@ class EnvAuthConfig(BaseModel):
             )
         return value
 
+    def rejected_credential_guidance(self) -> tuple[str, str]:
+        return (
+            f"Verify environment variable `{self.env_var}` and `models.json`, "
+            "then re-run `uv run daily-reading-list run`.",
+            f"Model endpoint rejected `{self.env_var}`. Verify credentials and re-run.",
+        )
+
 
 class AlcfGlobusAuthConfig(BaseModel):
     """Dynamic ALCF Globus token authentication strategy via `alcf-tokens`."""
@@ -284,6 +291,14 @@ class AlcfGlobusAuthConfig(BaseModel):
                 source_label="ALCF token resolver",
             )
         return resolve_alcf_globus_token(self.service, env=env)
+
+    def rejected_credential_guidance(self) -> tuple[str, str]:
+        command = f"alcf-tokens login {self.service}"
+        return (
+            f"Run `{command}` to refresh ALCF Globus credentials, "
+            "then re-run `uv run daily-reading-list run`.",
+            f"Model endpoint rejected credentials. Run `{command}` and re-run.",
+        )
 
 
 AuthConfig = Annotated[
