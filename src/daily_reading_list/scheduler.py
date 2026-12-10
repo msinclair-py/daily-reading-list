@@ -264,10 +264,6 @@ def _atomic_write_bytes(target_path: Path, payload: bytes) -> None:
         raise
 
 
-def _plist_path_for(os_hooks: OsHooks) -> Path:
-    return os_hooks.launch_agents_dir / f"{LAUNCHD_LABEL}.plist"
-
-
 def _extract_plist_schedule_time(plist_path: Path) -> ScheduleTime:
     try:
         raw_plist = plistlib.loads(plist_path.read_bytes())
@@ -294,79 +290,101 @@ def _extract_plist_schedule_time(plist_path: Path) -> ScheduleTime:
     return ScheduleTime(hour=raw_hour, minute=raw_minute)
 
 
-def install_launchd_schedule(
-    *,
-    workspace_dir: Path,
-    env: Mapping[str, str],
-    os_hooks: OsHooks,
-    schedule_time: ScheduleTime = DEFAULT_SCHEDULE_TIME,
-) -> ScheduleStatus:
-    """Write a user-level launchd plist targeting the uv-managed runner and load it via os_hooks."""
-    uv_executable, runtime_path = _resolve_uv_and_path(env)
-    logs_dir = workspace_dir / "data" / "logs"
-    logs_dir.mkdir(parents=True, exist_ok=True)
+class LaunchdScheduler:
+    """Manages the user-level macOS launchd daily Digest schedule for a workspace."""
 
-    stdout_path = logs_dir / "daily-reading-list.stdout.log"
-    stderr_path = logs_dir / "daily-reading-list.stderr.log"
+    def __init__(
+        self,
+        *,
+        workspace_dir: Path,
+        env: Mapping[str, str],
+        os_hooks: OsHooks | None = None,
+    ) -> None:
+        self._workspace_dir = workspace_dir
+        self._env = env
+        self._os_hooks = os_hooks
 
-    plist_payload: dict[str, Any] = {
-        "Label": LAUNCHD_LABEL,
-        "ProgramArguments": [
-            uv_executable,
-            "run",
-            "--directory",
-            str(workspace_dir),
-            "daily-reading-list",
-            "run",
-        ],
-        "WorkingDirectory": str(workspace_dir),
-        "StartCalendarInterval": schedule_time.to_calendar_interval(),
-        "StandardOutPath": str(stdout_path),
-        "StandardErrorPath": str(stderr_path),
-        "EnvironmentVariables": {
-            "PATH": runtime_path,
-            "PYDANTIC_AI_NO_BANNER": "1",
-            "UV_NO_PROGRESS": "1",
-        },
-    }
-    plist_bytes = plistlib.dumps(plist_payload, fmt=plistlib.FMT_XML, sort_keys=True)
-    plist_path = _plist_path_for(os_hooks)
-    previous_bytes = plist_path.read_bytes() if plist_path.is_file() else None
-    was_loaded = previous_bytes is not None and os_hooks.launchd_is_loaded(label=LAUNCHD_LABEL)
-    _atomic_write_bytes(plist_path, plist_bytes)
-    try:
-        os_hooks.launchd_load(plist_path, label=LAUNCHD_LABEL)
-    except BaseException:
-        if previous_bytes is None:
-            plist_path.unlink(missing_ok=True)
-        else:
-            _atomic_write_bytes(plist_path, previous_bytes)
-            if was_loaded and not os_hooks.launchd_is_loaded(label=LAUNCHD_LABEL):
-                with contextlib.suppress(Exception):
-                    os_hooks.launchd_load(plist_path, label=LAUNCHD_LABEL)
-        raise
+    def _active_os_hooks(self) -> OsHooks:
+        if self._os_hooks is None:
+            self._os_hooks = LaunchctlOsHooks(env=self._env)
+        return self._os_hooks
 
-    return inspect_launchd_schedule(os_hooks=os_hooks)
+    def _plist_path(self) -> Path:
+        return self._active_os_hooks().launch_agents_dir / f"{LAUNCHD_LABEL}.plist"
 
+    def install(
+        self,
+        *,
+        schedule_time: ScheduleTime = DEFAULT_SCHEDULE_TIME,
+    ) -> ScheduleStatus:
+        """Write a user-level launchd plist targeting the uv-managed runner and load it."""
+        os_hooks = self._active_os_hooks()
+        uv_executable, runtime_path = _resolve_uv_and_path(self._env)
+        logs_dir = self._workspace_dir / "data" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
 
-def inspect_launchd_schedule(*, os_hooks: OsHooks) -> ScheduleStatus:
-    """Report whether the launchd plist is installed, its configured time, and loaded state."""
-    plist_path = _plist_path_for(os_hooks)
-    installed = plist_path.is_file()
-    configured_time = _extract_plist_schedule_time(plist_path) if installed else None
-    loaded = os_hooks.launchd_is_loaded(label=LAUNCHD_LABEL)
-    return ScheduleStatus(
-        label=LAUNCHD_LABEL,
-        plist_path=plist_path,
-        installed=installed,
-        loaded=loaded,
-        schedule_time=configured_time,
-    )
+        stdout_path = logs_dir / "daily-reading-list.stdout.log"
+        stderr_path = logs_dir / "daily-reading-list.stderr.log"
 
+        plist_payload: dict[str, Any] = {
+            "Label": LAUNCHD_LABEL,
+            "ProgramArguments": [
+                uv_executable,
+                "run",
+                "--directory",
+                str(self._workspace_dir),
+                "daily-reading-list",
+                "run",
+            ],
+            "WorkingDirectory": str(self._workspace_dir),
+            "StartCalendarInterval": schedule_time.to_calendar_interval(),
+            "StandardOutPath": str(stdout_path),
+            "StandardErrorPath": str(stderr_path),
+            "EnvironmentVariables": {
+                "PATH": runtime_path,
+                "PYDANTIC_AI_NO_BANNER": "1",
+                "UV_NO_PROGRESS": "1",
+            },
+        }
+        plist_bytes = plistlib.dumps(plist_payload, fmt=plistlib.FMT_XML, sort_keys=True)
+        plist_path = self._plist_path()
+        previous_bytes = plist_path.read_bytes() if plist_path.is_file() else None
+        was_loaded = (
+            previous_bytes is not None and os_hooks.launchd_is_loaded(label=LAUNCHD_LABEL)
+        )
+        _atomic_write_bytes(plist_path, plist_bytes)
+        try:
+            os_hooks.launchd_load(plist_path, label=LAUNCHD_LABEL)
+        except BaseException:
+            if previous_bytes is None:
+                plist_path.unlink(missing_ok=True)
+            else:
+                _atomic_write_bytes(plist_path, previous_bytes)
+                if was_loaded and not os_hooks.launchd_is_loaded(label=LAUNCHD_LABEL):
+                    with contextlib.suppress(Exception):
+                        os_hooks.launchd_load(plist_path, label=LAUNCHD_LABEL)
+            raise
 
-def uninstall_launchd_schedule(*, os_hooks: OsHooks) -> ScheduleStatus:
-    """Unload the scheduled job via os_hooks and delete the plist idempotently."""
-    os_hooks.launchd_unload(label=LAUNCHD_LABEL)
-    plist_path = _plist_path_for(os_hooks)
-    plist_path.unlink(missing_ok=True)
-    return inspect_launchd_schedule(os_hooks=os_hooks)
+        return self.status()
+
+    def status(self) -> ScheduleStatus:
+        """Report whether the launchd plist is installed, its configured time, and loaded state."""
+        os_hooks = self._active_os_hooks()
+        plist_path = self._plist_path()
+        installed = plist_path.is_file()
+        configured_time = _extract_plist_schedule_time(plist_path) if installed else None
+        loaded = os_hooks.launchd_is_loaded(label=LAUNCHD_LABEL)
+        return ScheduleStatus(
+            label=LAUNCHD_LABEL,
+            plist_path=plist_path,
+            installed=installed,
+            loaded=loaded,
+            schedule_time=configured_time,
+        )
+
+    def uninstall(self) -> ScheduleStatus:
+        """Unload the scheduled job via os_hooks and delete the plist idempotently."""
+        os_hooks = self._active_os_hooks()
+        os_hooks.launchd_unload(label=LAUNCHD_LABEL)
+        self._plist_path().unlink(missing_ok=True)
+        return self.status()

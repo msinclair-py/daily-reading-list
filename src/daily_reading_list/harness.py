@@ -25,16 +25,7 @@ from daily_reading_list.renderer import (
     write_digest_site,
     write_dry_run_preview_html,
 )
-from daily_reading_list.scheduler import (
-    DEFAULT_SCHEDULE_TIME,
-    LaunchctlOsHooks,
-    OsHooks,
-    ScheduleStatus,
-    ScheduleTime,
-    inspect_launchd_schedule,
-    install_launchd_schedule,
-    uninstall_launchd_schedule,
-)
+from daily_reading_list.scheduler import LaunchdScheduler, OsHooks
 from daily_reading_list.sources import build_sources
 
 
@@ -43,7 +34,7 @@ def _utc_now() -> datetime:
 
 
 class HarnessRunner:
-    """Coordinates deterministic Source discovery, bounded LLM stages, SQLite, and HTML rendering."""
+    """Top-level execution seam for Digest curation, HTML rendering, and launchd scheduling."""
 
     def __init__(
         self,
@@ -62,12 +53,11 @@ class HarnessRunner:
         self._model_resolver: ModelResolver = model_resolver or build_default_model
         self._alcf_token_resolver = alcf_token_resolver
         self._clock: Callable[[], datetime] = clock or _utc_now
-        self._os_hooks = os_hooks
-
-    def _active_os_hooks(self) -> OsHooks:
-        if self._os_hooks is None:
-            self._os_hooks = LaunchctlOsHooks(env=self._env)
-        return self._os_hooks
+        self.scheduler = LaunchdScheduler(
+            workspace_dir=self._workspace_dir,
+            env=self._env,
+            os_hooks=os_hooks,
+        )
 
     @property
     def _output_dir(self) -> Path:
@@ -196,24 +186,3 @@ class HarnessRunner:
     def render(self) -> list[Path]:
         """Rebuild the latest entry page and all archived Digest HTML pages from SQLite."""
         return self._render_persisted_site(self._open_store(read_only=True)).all_paths()
-
-    def install_schedule(
-        self,
-        *,
-        schedule_time: ScheduleTime = DEFAULT_SCHEDULE_TIME,
-    ) -> ScheduleStatus:
-        """Generate and load the user-level macOS launchd scheduled job."""
-        return install_launchd_schedule(
-            workspace_dir=self._workspace_dir,
-            env=self._env,
-            os_hooks=self._active_os_hooks(),
-            schedule_time=schedule_time,
-        )
-
-    def schedule_status(self) -> ScheduleStatus:
-        """Inspect current launchd installation, daily run time, and loaded state."""
-        return inspect_launchd_schedule(os_hooks=self._active_os_hooks())
-
-    def uninstall_schedule(self) -> ScheduleStatus:
-        """Unload and remove the user-level macOS launchd scheduled job idempotently."""
-        return uninstall_launchd_schedule(os_hooks=self._active_os_hooks())

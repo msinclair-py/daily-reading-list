@@ -104,11 +104,11 @@ def main(
         return 0
     if args.command == "schedule":
         if args.schedule_command == "install":
-            status = active_runner.install_schedule(schedule_time=args.schedule_time)
+            status = active_runner.scheduler.install(schedule_time=args.schedule_time)
         elif args.schedule_command == "status":
-            status = active_runner.schedule_status()
+            status = active_runner.scheduler.status()
         elif args.schedule_command == "uninstall":
-            status = active_runner.uninstall_schedule()
+            status = active_runner.scheduler.uninstall()
         else:
             return 1
         print(status.format_summary())

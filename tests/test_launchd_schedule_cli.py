@@ -136,7 +136,7 @@ def test_custom_schedule_time_validation_rollback_and_status_reporting(
     assert "not installed" in initial_out.lower()
     assert "not loaded" in initial_out.lower()
     assert "not configured" in initial_out.lower()
-    initial_status = runner.schedule_status()
+    initial_status = runner.scheduler.status()
     assert initial_status.installed is False
     assert initial_status.loaded is False
     assert initial_status.schedule_time is None
@@ -145,8 +145,8 @@ def test_custom_schedule_time_validation_rollback_and_status_reporting(
     os_hooks.fail_next_load = True
     with pytest.raises(RuntimeError, match="simulated launchctl bootstrap failure"):
         main(("schedule", "install", "--time", "18:45"), runner=runner)
-    assert runner.schedule_status().installed is False
-    assert runner.schedule_status().loaded is False
+    assert runner.scheduler.status().installed is False
+    assert runner.scheduler.status().loaded is False
 
     # Install custom 18:45 schedule
     assert main(("schedule", "install", "--time", "18:45"), runner=runner) == 0
@@ -160,7 +160,7 @@ def test_custom_schedule_time_validation_rollback_and_status_reporting(
     # Update schedule to single-digit hour 6:05 -> formatted 06:05
     assert main(("schedule", "install", "--time", "6:05"), runner=runner) == 0
     capsys.readouterr()
-    updated_status = runner.schedule_status()
+    updated_status = runner.scheduler.status()
     assert updated_status.installed is True
     assert updated_status.loaded is True
     assert updated_status.schedule_time == ScheduleTime(hour=6, minute=5)
@@ -174,7 +174,7 @@ def test_custom_schedule_time_validation_rollback_and_status_reporting(
     os_hooks.fail_next_load = True
     with pytest.raises(RuntimeError, match="simulated launchctl bootstrap failure"):
         main(("schedule", "install", "--time", "22:15"), runner=runner)
-    rolled_back_status = runner.schedule_status()
+    rolled_back_status = runner.scheduler.status()
     assert rolled_back_status.schedule_time == ScheduleTime(hour=6, minute=5)
     assert rolled_back_status.loaded is True
 
@@ -221,7 +221,7 @@ def test_schedule_uninstall_unloads_removes_plist_and_succeeds_idempotently(
     assert LAUNCHD_LABEL not in os_hooks.loaded_labels
     assert os_hooks.unload_calls == [LAUNCHD_LABEL]
 
-    post_status = runner.schedule_status()
+    post_status = runner.scheduler.status()
     assert post_status.installed is False
     assert post_status.loaded is False
     assert post_status.schedule_time is None
@@ -233,11 +233,11 @@ def test_schedule_uninstall_unloads_removes_plist_and_succeeds_idempotently(
 
     # Orphaned in-memory launchd job without plist on disk is still unloaded cleanly
     os_hooks.loaded_labels.add(LAUNCHD_LABEL)
-    assert runner.schedule_status().loaded is True
-    assert runner.schedule_status().installed is False
+    assert runner.scheduler.status().loaded is True
+    assert runner.scheduler.status().installed is False
     assert main(("schedule", "uninstall"), runner=runner) == 0
     capsys.readouterr()
-    assert runner.schedule_status().loaded is False
+    assert runner.scheduler.status().loaded is False
 
 
 def test_launchctl_os_hooks_drives_gui_domain_bootstrap_print_and_bootout_via_harness_seam(
