@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from daily_reading_list.domain import Paper
 from daily_reading_list.sources._common import (
+    clean_author_display_name,
     extract_arxiv_id,
     normalize_arxiv_base_id,
     normalize_doi,
@@ -29,7 +30,6 @@ _LATIN_CHAR_FOLDS = str.maketrans(
         "Đ": "D",
     }
 )
-_RSS_EMAIL_NAME_RE = re.compile(r"^\s*[^@\s]+@[^@\s]+\s*\(([^()]+)\)\s*$")
 _EMAIL_OR_NOTE_RE = re.compile(r"<[^>]*>|\([^)]*\)|\b[^@\s]+@[^@\s]+\b")
 _NON_ALNUM_SPACE_RE = re.compile(r"[^a-z0-9]+")
 _NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]")
@@ -50,12 +50,8 @@ def normalize_title_for_fingerprint(title: str) -> str:
 def normalize_primary_author_for_fingerprint(authors: Sequence[str]) -> str:
     if not authors:
         return ""
-    folded = _strip_diacritics(authors[0]).strip()
-    rss_email_match = _RSS_EMAIL_NAME_RE.match(folded)
-    if rss_email_match is not None:
-        raw = rss_email_match.group(1).strip()
-    else:
-        raw = _EMAIL_OR_NOTE_RE.sub(" ", folded).strip()
+    folded = clean_author_display_name(_strip_diacritics(authors[0]))
+    raw = _EMAIL_OR_NOTE_RE.sub(" ", folded).strip()
     if not raw:
         return ""
 

@@ -12,6 +12,7 @@ _VERSION_SUFFIX_RE = re.compile(r"v\d+$", flags=re.IGNORECASE)
 _INLINE_MARKUP_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s[^<>]*)?>")
 _DOI_EXTRACT_RE = re.compile(r"(10\.\d{4,9}/[^\s\"'<>?#]+)", flags=re.IGNORECASE)
 _ARXIV_DATACITE_PREFIX = "10.48550/arxiv."
+_RSS_EMAIL_WITH_NAME_RE = re.compile(r"^\s*[^@\s]+@[^@\s]+\s*\(([^()]+)\)\s*$")
 _ARXIV_URL_OR_TAG_RE = re.compile(
     r"(?:arxiv\.org/(?:abs|pdf)/|arxiv:|10\.48550/arxiv\.)"
     r"([a-z\-]+(?:\.[a-z]{2})?/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?",
@@ -46,6 +47,15 @@ def clean_scholarly_text(raw: str) -> str:
     """Strip inline HTML/JATS tags without corrupting numeric inequalities like `< 10^6`."""
     without_tags = _INLINE_MARKUP_RE.sub(" ", raw)
     return collapse_whitespace(html.unescape(without_tags))
+
+
+def clean_author_display_name(raw: str) -> str:
+    """Normalize author display strings, extracting `(Full Name)` from RSS 2.0 `email (Full Name)`."""
+    collapsed = collapse_whitespace(raw)
+    email_match = _RSS_EMAIL_WITH_NAME_RE.match(collapsed)
+    if email_match is not None:
+        return collapse_whitespace(email_match.group(1))
+    return collapsed
 
 
 def format_or_keyword_query(keywords: Sequence[str], *, field_prefix: str = "") -> str:

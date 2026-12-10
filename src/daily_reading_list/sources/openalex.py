@@ -49,16 +49,23 @@ def reconstruct_openalex_abstract(
         if pos not in seen_positions:
             seen_positions.add(pos)
             ordered_words.append(word)
-    return collapse_whitespace(" ".join(ordered_words))
+    return clean_scholarly_text(" ".join(ordered_words))
+
+
+def _first_location_url(location: Any) -> str | None:
+    if not isinstance(location, Mapping):
+        return None
+    for key in ("pdf_url", "landing_page_url"):
+        val = location.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
 
 
 def _extract_unpaywall_oa_url(work: Mapping[str, Any]) -> str | None:
-    best_oa = work.get("best_oa_location")
-    if isinstance(best_oa, Mapping):
-        for key in ("pdf_url", "landing_page_url"):
-            val = best_oa.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
+    best_oa_url = _first_location_url(work.get("best_oa_location"))
+    if best_oa_url:
+        return best_oa_url
 
     open_access = work.get("open_access")
     if isinstance(open_access, Mapping) and open_access.get("is_oa"):
@@ -68,19 +75,17 @@ def _extract_unpaywall_oa_url(work: Mapping[str, Any]) -> str | None:
 
     primary_loc = work.get("primary_location")
     if isinstance(primary_loc, Mapping) and primary_loc.get("is_oa"):
-        for key in ("pdf_url", "landing_page_url"):
-            val = primary_loc.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
+        primary_oa_url = _first_location_url(primary_loc)
+        if primary_oa_url:
+            return primary_oa_url
 
     locations = work.get("locations")
     if isinstance(locations, Sequence):
         for loc in locations:
             if isinstance(loc, Mapping) and loc.get("is_oa"):
-                for key in ("pdf_url", "landing_page_url"):
-                    val = loc.get(key)
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()
+                loc_oa_url = _first_location_url(loc)
+                if loc_oa_url:
+                    return loc_oa_url
     return None
 
 

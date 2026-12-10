@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Self
 
@@ -18,7 +19,7 @@ from daily_reading_list.auth import (
     NonBlankStr,
     resolve_alcf_globus_token,
 )
-from daily_reading_list.domain import Topic
+from daily_reading_list.domain import DateWindow, Topic
 from daily_reading_list.providers import (
     ModelResolver,
     ProviderType,
@@ -89,6 +90,21 @@ class CurationSettings(BaseModel):
             stripped = value.strip()
             return stripped or None
         return value
+
+    def compute_lookback_window(
+        self,
+        *,
+        now: datetime,
+        days_override: int | None,
+        last_digest_timestamp: datetime | None,
+    ) -> DateWindow:
+        if days_override is not None:
+            return DateWindow(start=now - timedelta(days=days_override), end=now)
+        if last_digest_timestamp is None:
+            return DateWindow(start=now - timedelta(days=self.initial_lookback_days), end=now)
+        earliest_allowed = now - timedelta(days=self.max_lookback_days)
+        bounded_start = min(now, max(last_digest_timestamp, earliest_allowed))
+        return DateWindow(start=bounded_start, end=now)
 
 
 class TopicsConfig(BaseModel):

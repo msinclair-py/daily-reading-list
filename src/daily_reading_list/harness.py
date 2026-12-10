@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -18,7 +18,7 @@ from daily_reading_list.config import (
     load_topics_config,
 )
 from daily_reading_list.digest_store import SqliteDigestStore
-from daily_reading_list.domain import DateWindow, DigestPaper, Paper
+from daily_reading_list.domain import DigestPaper, Paper
 from daily_reading_list.identity import deduplicate_discovered_papers
 from daily_reading_list.renderer import write_digest_html
 from daily_reading_list.sources import build_sources
@@ -64,22 +64,16 @@ class HarnessRunner:
         settings = topics_config.settings
         store = SqliteDigestStore(self._workspace_dir / "data" / "digests.sqlite3")
         now = self._clock()
-        window = self._compute_lookback_window(
+        window = settings.compute_lookback_window(
             now=now,
             days_override=days,
-            initial_lookback_days=settings.initial_lookback_days,
-            max_lookback_days=settings.max_lookback_days,
             last_digest_timestamp=store.get_latest_digest_timestamp(),
         )
-
-        headers = {"User-Agent": "daily-reading-list/0.1.0"}
-        if settings.mailto:
-            headers["User-Agent"] = f"daily-reading-list/0.1.0 (mailto:{settings.mailto})"
 
         discovered_papers: list[Paper] = []
         with httpx.Client(
             transport=self._http_transport,
-            headers=headers,
+            headers={"User-Agent": "daily-reading-list/0.1.0"},
             timeout=30.0,
         ) as http_client:
             for source in build_sources(
@@ -97,6 +91,11 @@ class HarnessRunner:
 
         deduplicated_candidates = deduplicate_discovered_papers(discovered_papers)
         seen_identity = store.get_seen_identity()
+        already_seen_candidates = [
+            candidate
+            for candidate in deduplicated_candidates
+            if candidate.identity.overlaps(seen_identity)
+        ]
         unseen_by_id = {
             candidate.paper.paper_id: candidate
             for candidate in deduplicated_candidates
@@ -137,27 +136,10 @@ class HarnessRunner:
         persisted_digest = store.persist_digest_run(
             digest_date=digest_date,
             generated_at=now,
-            seen_candidates=scored_candidates,
+            seen_candidates=[*already_seen_candidates, *scored_candidates],
             new_papers=new_papers,
         )
         return write_digest_html(
             output_dir=self._workspace_dir / "output",
             digest=persisted_digest,
         )
-
-    @staticmethod
-    def _compute_lookback_window(
-        *,
-        now: datetime,
-        days_override: int | None,
-        initial_lookback_days: int,
-        max_lookback_days: int,
-        last_digest_timestamp: datetime | None,
-    ) -> DateWindow:
-        if days_override is not None:
-            return DateWindow(start=now - timedelta(days=days_override), end=now)
-        if last_digest_timestamp is None:
-            return DateWindow(start=now - timedelta(days=initial_lookback_days), end=now)
-        earliest_allowed = now - timedelta(days=max_lookback_days)
-        bounded_start = min(now, max(last_digest_timestamp, earliest_allowed))
-        return DateWindow(start=bounded_start, end=now)

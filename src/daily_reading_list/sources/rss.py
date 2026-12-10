@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import email.utils
-import re
 import xml.etree.ElementTree as ET
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from urllib.parse import urlparse
@@ -15,8 +14,8 @@ import httpx
 from daily_reading_list.config import RssFeedConfig
 from daily_reading_list.domain import DateWindow, Paper, Topic
 from daily_reading_list.sources._common import (
+    clean_author_display_name,
     clean_scholarly_text,
-    collapse_whitespace,
     discover_across_topics,
     extract_arxiv_id,
     format_venue_source_label,
@@ -30,53 +29,29 @@ _RSS1_NS = "http://purl.org/rss/1.0/"
 _CONTENT_NS = "http://purl.org/rss/1.0/modules/content/"
 _DC_NS = "http://purl.org/dc/elements/1.1/"
 _PRISM_NS = "http://prismstandard.org/namespaces/basic/2.0/"
-_RSS_EMAIL_WITH_NAME_RE = re.compile(r"^\s*[^@\s]+@[^@\s]+\s*\(([^()]+)\)\s*$")
 
 
 @dataclass(frozen=True)
 class _ParsedFeedEntry:
     order_index: int
-    paper_id: str
-    title: str
-    authors: list[str]
-    published_date: date
     published_dt: datetime | None
-    source_label: str
-    abstract: str
-    canonical_url: str
-    doi: str | None
-    arxiv_id: str | None
+    base_paper: Paper
 
     def within_window(self, window: DateWindow) -> bool:
         if self.published_dt is not None:
             return window.contains_datetime(self.published_dt)
-        return window.contains_date(self.published_date)
+        return window.contains_date(self.base_paper.published_date)
 
     def sort_key(self) -> tuple[float, int]:
         if self.published_dt is not None:
             ts = self.published_dt.timestamp()
         else:
-            ts = datetime(
-                self.published_date.year,
-                self.published_date.month,
-                self.published_date.day,
-                tzinfo=UTC,
-            ).timestamp()
+            pub_date = self.base_paper.published_date
+            ts = datetime(pub_date.year, pub_date.month, pub_date.day, tzinfo=UTC).timestamp()
         return (-ts, self.order_index)
 
-    def to_paper(self, topic_name: str) -> Paper:
-        return Paper(
-            paper_id=self.paper_id,
-            title=self.title,
-            authors=self.authors,
-            published_date=self.published_date,
-            source=self.source_label,
-            abstract=self.abstract,
-            canonical_url=self.canonical_url,
-            candidate_topics=[topic_name],
-            doi=self.doi,
-            arxiv_id=self.arxiv_id,
-        )
+    def for_topic(self, topic_name: str) -> Paper:
+        return self.base_paper.with_additional_topic(topic_name)
 
 
 def _local_tag(tag: str) -> str:
@@ -95,12 +70,14 @@ def _find_first_text(elem: ET.Element, candidates: Sequence[str]) -> str:
     return ""
 
 
-def _clean_feed_author(raw: str) -> str:
-    collapsed = collapse_whitespace(raw)
-    email_match = _RSS_EMAIL_WITH_NAME_RE.match(collapsed)
-    if email_match is not None:
-        return collapse_whitespace(email_match.group(1))
-    return collapsed
+def _extract_cleaned_authors(elements: Iterable[ET.Element]) -> list[str]:
+    authors: list[str] = []
+    for elem in elements:
+        if elem.text:
+            cleaned = clean_author_display_name(elem.text)
+            if cleaned:
+                authors.append(cleaned)
+    return authors
 
 
 def _parse_feed_timestamp(raw: str) -> tuple[date, datetime | None] | None:
@@ -134,6 +111,63 @@ def _parse_feed_timestamp(raw: str) -> tuple[date, datetime | None] | None:
         return rfc_dt.date(), rfc_dt
     except (TypeError, ValueError):
         return None
+
+
+def _build_feed_entry(
+    *,
+    idx: int,
+    source_label: str,
+    raw_title: str,
+    raw_abstract: str,
+    raw_date: str,
+    canonical_url: str,
+    fallback_id: str,
+    authors: list[str],
+    doi_candidates: Sequence[str],
+    arxiv_candidates: Sequence[str | None],
+) -> _ParsedFeedEntry | None:
+    title = clean_scholarly_text(raw_title)
+    abstract = clean_scholarly_text(raw_abstract)
+    if not title or not abstract or not canonical_url:
+        return None
+
+    parsed_time = _parse_feed_timestamp(raw_date)
+    if parsed_time is None:
+        return None
+    pub_date, pub_dt = parsed_time
+
+    doi: str | None = None
+    for candidate in doi_candidates:
+        doi = normalize_doi(candidate)
+        if doi is not None:
+            break
+
+    arxiv_id = extract_arxiv_id(*arxiv_candidates, doi)
+    paper_id = resolve_candidate_paper_id(
+        arxiv_id=arxiv_id,
+        doi=doi,
+        source_prefix="rss",
+        fallback_id=fallback_id or canonical_url,
+    )
+    if paper_id is None:
+        return None
+
+    return _ParsedFeedEntry(
+        order_index=idx,
+        published_dt=pub_dt,
+        base_paper=Paper(
+            paper_id=paper_id,
+            title=title,
+            authors=authors,
+            published_date=pub_date,
+            source=source_label,
+            abstract=abstract,
+            canonical_url=canonical_url,
+            candidate_topics=[],
+            doi=doi,
+            arxiv_id=arxiv_id,
+        ),
+    )
 
 
 class RssSource:
@@ -175,15 +209,14 @@ class RssSource:
         matched: list[Paper] = []
         seen_in_topic: set[str] = set()
         for entry in entries:
-            combined = f"{entry.title}\n{entry.abstract}"
-            if not topic.matches_text(combined):
+            paper = entry.base_paper
+            combined = f"{paper.title}\n{paper.abstract}"
+            if not topic.matches_text(combined) or topic.excludes_text(combined):
                 continue
-            if topic.excludes_text(combined):
+            if paper.paper_id in seen_in_topic:
                 continue
-            if entry.paper_id in seen_in_topic:
-                continue
-            seen_in_topic.add(entry.paper_id)
-            matched.append(entry.to_paper(topic.name))
+            seen_in_topic.add(paper.paper_id)
+            matched.append(entry.for_topic(topic.name))
             if len(matched) >= candidate_limit:
                 break
         return matched
@@ -233,11 +266,30 @@ class RssSource:
         idx: int,
         source_label: str,
     ) -> _ParsedFeedEntry | None:
-        title = clean_scholarly_text(
-            _find_first_text(entry, [f"{{{_ATOM_NS}}}title", "title"])
+        raw_id = _find_first_text(entry, [f"{{{_ATOM_NS}}}id", "id"])
+        canonical_url = ""
+        for link_el in list(entry.findall(f"{{{_ATOM_NS}}}link")) + list(entry.findall("link")):
+            href = (link_el.attrib.get("href") or "").strip()
+            if not href or (link_el.attrib.get("type") or "").lower() == "application/pdf":
+                continue
+            rel = (link_el.attrib.get("rel") or "alternate").lower()
+            if rel == "alternate" and not canonical_url:
+                canonical_url = href
+            elif not canonical_url:
+                canonical_url = href
+        if not canonical_url and raw_id.startswith(("http://", "https://")):
+            canonical_url = raw_id
+
+        authors = _extract_cleaned_authors(
+            list(entry.findall(f"{{{_ATOM_NS}}}author/{{{_ATOM_NS}}}name"))
+            + list(entry.findall("author/name"))
+            + list(entry.findall(f"{{{_DC_NS}}}creator"))
         )
-        abstract = clean_scholarly_text(
-            _find_first_text(
+        return _build_feed_entry(
+            idx=idx,
+            source_label=source_label,
+            raw_title=_find_first_text(entry, [f"{{{_ATOM_NS}}}title", "title"]),
+            raw_abstract=_find_first_text(
                 entry,
                 [
                     f"{{{_ATOM_NS}}}summary",
@@ -246,84 +298,27 @@ class RssSource:
                     "content",
                     f"{{{_DC_NS}}}description",
                 ],
-            )
-        )
-        if not title or not abstract:
-            return None
-
-        date_raw = _find_first_text(
-            entry,
-            [
-                f"{{{_ATOM_NS}}}published",
-                f"{{{_ATOM_NS}}}updated",
-                "published",
-                "updated",
-                f"{{{_PRISM_NS}}}publicationDate",
-                f"{{{_DC_NS}}}date",
-            ],
-        )
-        parsed_time = _parse_feed_timestamp(date_raw)
-        if parsed_time is None:
-            return None
-        pub_date, pub_dt = parsed_time
-
-        raw_id = _find_first_text(entry, [f"{{{_ATOM_NS}}}id", "id"])
-        canonical_url = ""
-        for link_el in list(entry.findall(f"{{{_ATOM_NS}}}link")) + list(entry.findall("link")):
-            href = (link_el.attrib.get("href") or "").strip()
-            if not href:
-                continue
-            rel = (link_el.attrib.get("rel") or "alternate").lower()
-            media_type = (link_el.attrib.get("type") or "").lower()
-            if media_type == "application/pdf":
-                continue
-            if rel == "alternate" and not canonical_url:
-                canonical_url = href
-            elif not canonical_url:
-                canonical_url = href
-
-        if not canonical_url and raw_id.startswith(("http://", "https://")):
-            canonical_url = raw_id
-        if not canonical_url:
-            return None
-
-        authors = [
-            _clean_feed_author(name_el.text)
-            for name_el in (
-                list(entry.findall(f"{{{_ATOM_NS}}}author/{{{_ATOM_NS}}}name"))
-                + list(entry.findall("author/name"))
-                + list(entry.findall(f"{{{_DC_NS}}}creator"))
-            )
-            if name_el.text and _clean_feed_author(name_el.text)
-        ]
-
-        doi_raw = _find_first_text(
-            entry,
-            [f"{{{_PRISM_NS}}}doi", f"{{{_DC_NS}}}identifier"],
-        )
-        doi = normalize_doi(doi_raw) or normalize_doi(raw_id) or normalize_doi(canonical_url)
-        arxiv_id = extract_arxiv_id(raw_id, canonical_url, doi)
-        paper_id = resolve_candidate_paper_id(
-            arxiv_id=arxiv_id,
-            doi=doi,
-            source_prefix="rss",
-            fallback_id=raw_id.strip() or canonical_url,
-        )
-        if paper_id is None:
-            return None
-
-        return _ParsedFeedEntry(
-            order_index=idx,
-            paper_id=paper_id,
-            title=title,
-            authors=authors,
-            published_date=pub_date,
-            published_dt=pub_dt,
-            source_label=source_label,
-            abstract=abstract,
+            ),
+            raw_date=_find_first_text(
+                entry,
+                [
+                    f"{{{_ATOM_NS}}}published",
+                    f"{{{_ATOM_NS}}}updated",
+                    "published",
+                    "updated",
+                    f"{{{_PRISM_NS}}}publicationDate",
+                    f"{{{_DC_NS}}}date",
+                ],
+            ),
             canonical_url=canonical_url,
-            doi=doi,
-            arxiv_id=arxiv_id,
+            fallback_id=raw_id.strip(),
+            authors=authors,
+            doi_candidates=(
+                _find_first_text(entry, [f"{{{_PRISM_NS}}}doi", f"{{{_DC_NS}}}identifier"]),
+                raw_id,
+                canonical_url,
+            ),
+            arxiv_candidates=(raw_id, canonical_url),
         )
 
     def _parse_rss_item(
@@ -333,11 +328,24 @@ class RssSource:
         idx: int,
         source_label: str,
     ) -> _ParsedFeedEntry | None:
-        title = clean_scholarly_text(
-            _find_first_text(item, ["title", f"{{{_RSS1_NS}}}title", f"{{{_DC_NS}}}title"])
+        guid = _find_first_text(item, ["guid"])
+        link = _find_first_text(item, ["link", f"{{{_RSS1_NS}}}link"])
+        rdf_about = (item.attrib.get(f"{{{_RDF_NS}}}about") or "").strip()
+        canonical_url = (
+            link
+            or (guid if guid.startswith(("http://", "https://")) else "")
+            or rdf_about
         )
-        abstract = clean_scholarly_text(
-            _find_first_text(
+        authors = _extract_cleaned_authors(
+            list(item.findall(f"{{{_DC_NS}}}creator")) + list(item.findall("author"))
+        )
+        return _build_feed_entry(
+            idx=idx,
+            source_label=source_label,
+            raw_title=_find_first_text(
+                item, ["title", f"{{{_RSS1_NS}}}title", f"{{{_DC_NS}}}title"]
+            ),
+            raw_abstract=_find_first_text(
                 item,
                 [
                     "description",
@@ -345,68 +353,19 @@ class RssSource:
                     f"{{{_CONTENT_NS}}}encoded",
                     f"{{{_DC_NS}}}description",
                 ],
-            )
-        )
-        if not title or not abstract:
-            return None
-
-        date_raw = _find_first_text(
-            item,
-            [
-                "pubDate",
-                f"{{{_PRISM_NS}}}publicationDate",
-                f"{{{_DC_NS}}}date",
-            ],
-        )
-        parsed_time = _parse_feed_timestamp(date_raw)
-        if parsed_time is None:
-            return None
-        pub_date, pub_dt = parsed_time
-
-        guid = _find_first_text(item, ["guid"])
-        link = _find_first_text(item, ["link", f"{{{_RSS1_NS}}}link"])
-        rdf_about = (item.attrib.get(f"{{{_RDF_NS}}}about") or "").strip()
-        canonical_url = link or (
-            guid if guid.startswith(("http://", "https://")) else ""
-        ) or rdf_about
-        if not canonical_url:
-            return None
-
-        authors = [
-            _clean_feed_author(author_el.text)
-            for author_el in (
-                list(item.findall(f"{{{_DC_NS}}}creator"))
-                + list(item.findall("author"))
-            )
-            if author_el.text and _clean_feed_author(author_el.text)
-        ]
-
-        doi = (
-            normalize_doi(_find_first_text(item, [f"{{{_PRISM_NS}}}doi"]))
-            or normalize_doi(_find_first_text(item, [f"{{{_DC_NS}}}identifier"]))
-            or normalize_doi(guid)
-            or normalize_doi(canonical_url)
-        )
-        arxiv_id = extract_arxiv_id(guid, canonical_url, doi)
-        paper_id = resolve_candidate_paper_id(
-            arxiv_id=arxiv_id,
-            doi=doi,
-            source_prefix="rss",
-            fallback_id=(guid or rdf_about).strip() or canonical_url,
-        )
-        if paper_id is None:
-            return None
-
-        return _ParsedFeedEntry(
-            order_index=idx,
-            paper_id=paper_id,
-            title=title,
-            authors=authors,
-            published_date=pub_date,
-            published_dt=pub_dt,
-            source_label=source_label,
-            abstract=abstract,
+            ),
+            raw_date=_find_first_text(
+                item,
+                ["pubDate", f"{{{_PRISM_NS}}}publicationDate", f"{{{_DC_NS}}}date"],
+            ),
             canonical_url=canonical_url,
-            doi=doi,
-            arxiv_id=arxiv_id,
+            fallback_id=(guid or rdf_about).strip(),
+            authors=authors,
+            doi_candidates=(
+                _find_first_text(item, [f"{{{_PRISM_NS}}}doi"]),
+                _find_first_text(item, [f"{{{_DC_NS}}}identifier"]),
+                guid,
+                canonical_url,
+            ),
+            arxiv_candidates=(guid, canonical_url),
         )

@@ -153,14 +153,15 @@ def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_exclus
                 ],
                 "abstract_inverted_index": {
                     "lattices": [4, 9],
-                    "We": [0],
+                    "<jats:p>We": [0],
                     "model": [1],
-                    "perovskite": [2],
+                    "<i>perovskite</i>": [2],
                     "crystal": [3],
                     "via": [5],
                     "periodic": [6],
                     "diffusion": [7],
                     "over": [8],
+                    "</jats:p>": [10],
                 },
                 "primary_location": {
                     "is_oa": False,
@@ -433,6 +434,7 @@ def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_exclus
 
     assert len(arxiv_requests) == 1
     assert len(rss_requests) == 2
+    assert "mailto" not in rss_requests[0].headers.get("user-agent", "")
 
     store = SqliteDigestStore(tmp_path / "data" / "digests.sqlite3")
     digest = store.load_digest(FIXED_NOW.date())
@@ -1018,8 +1020,8 @@ def test_cross_run_deduplication_suppresses_journal_publications_of_digested_pre
     run2_epmc = {
         "resultList": {
             "result": [
-                # Retitled bioRxiv v2 record sharing the accepted Cell title with OpenAlex AND
-                # sharing Run 1's bioRxiv DOI 10.1101/2026.12.08.800111:
+            # Retitled bioRxiv v2 Paper sharing the accepted Cell title with OpenAlex AND
+            # sharing Run 1's bioRxiv DOI 10.1101/2026.12.08.800111:
                 {
                     "id": "PPR940001",
                     "source": "PPR",
@@ -1117,3 +1119,45 @@ def test_cross_run_deduplication_suppresses_journal_publications_of_digested_pre
     assert "Accepted Cell Title" not in rendered_day2
     assert "Final Print Edition" not in rendered_day2
     assert "Completely Retitled v3 Flow Matching Benchmark" not in rendered_day2
+
+    # Run 3 two days later: because Run 2 recorded the newly linked Cell DOI (10.1016/j.cell.2026.12.088)
+    # when suppressing the merged bioRxiv+Cell cluster, a standalone PubMed listing carrying ONLY the Cell DOI
+    # (and yet another subtitle variant) is also suppressed before Triage.
+    run3_epmc = {
+        "resultList": {
+            "result": [
+                {
+                    "id": "39960001",
+                    "source": "MED",
+                    "pmid": "39960001",
+                    "doi": "10.1016/j.cell.2026.12.088",
+                    "title": "Confined Hydroxyl Radical Diffusion: PubMed Indexed Subtitle",
+                    "firstPublicationDate": "2026-12-15",
+                    "authorList": {
+                        "author": [{"firstName": "Marie", "lastName": "Curie-Sklodowska"}]
+                    },
+                    "journalTitle": "Cell",
+                    "abstractText": "Standalone PubMed listing carrying only the Cell DOI.",
+                }
+            ]
+        }
+    }
+    run3_transport = multi_source_transport(
+        europe_pmc=lambda _req: httpx.Response(200, json=run3_epmc),
+        feeds={
+            "https://www.nature.com/nature.rss": lambda _req: httpx.Response(
+                200, text=run1_rss
+            )
+        },
+    )
+    t3 = datetime(2026, 12, 16, 14, 0, tzinfo=UTC)
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=run3_transport,
+            model_resolver=stub_model.resolve,
+            now=t3,
+        )
+        == 0
+    )
+    assert len(stub_model.triage_batches) == 2
