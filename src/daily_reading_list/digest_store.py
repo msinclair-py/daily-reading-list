@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from contextlib import closing
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+import sqlite3
+from typing import TypeVar
 
 from daily_reading_list.domain import Digest, DigestPaper
 from daily_reading_list.identity import DeduplicatedCandidate, PaperIdentity
+
+_T = TypeVar("_T")
 
 
 def _extract_legacy_identity_rows(rows: Iterable[sqlite3.Row]) -> list[tuple[str, str]]:
@@ -59,19 +62,22 @@ class SqliteDigestStore:
         conn.row_factory = sqlite3.Row
         return conn
 
-    def _query_rows(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+    def _read_snapshot(self, reader: Callable[[sqlite3.Connection, set[str]], _T], default: _T) -> _T:
         if not self.db_path.is_file():
-            return []
-        try:
-            with self._connect() as conn:
-                return conn.execute(sql, tuple(params)).fetchall()
-        except sqlite3.OperationalError:
-            if self._read_only:
-                return []
-            raise
+            return default
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            try:
+                table_rows = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+                tables = {str(row["name"]) for row in table_rows}
+                return reader(conn, tables)
+            finally:
+                conn.rollback()
 
     def _initialize_schema(self) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS seen_papers (
@@ -115,28 +121,49 @@ class SqliteDigestStore:
                     )
 
     def get_seen_identity(self) -> PaperIdentity:
-        id_rows = self._query_rows("SELECT paper_id FROM seen_papers")
-        key_rows = self._query_rows("SELECT identity_key FROM seen_paper_identities")
-        raw_keys = [str(row["identity_key"]) for row in key_rows]
-        if not raw_keys:
-            legacy_rows = self._query_rows("SELECT payload_json FROM digest_papers")
-            raw_keys = [key for key, _ in _extract_legacy_identity_rows(legacy_rows)]
-        return PaperIdentity.from_raw_keys(
-            raw_keys,
-            paper_ids=(str(row["paper_id"]) for row in id_rows),
+        def _read(conn: sqlite3.Connection, tables: set[str]) -> PaperIdentity:
+            id_rows = (
+                conn.execute("SELECT paper_id FROM seen_papers").fetchall()
+                if "seen_papers" in tables
+                else []
+            )
+            key_rows = (
+                conn.execute("SELECT identity_key FROM seen_paper_identities").fetchall()
+                if "seen_paper_identities" in tables
+                else []
+            )
+            raw_keys = [str(row["identity_key"]) for row in key_rows]
+            if not raw_keys and "digest_papers" in tables:
+                legacy_rows = conn.execute("SELECT payload_json FROM digest_papers").fetchall()
+                raw_keys = [key for key, _ in _extract_legacy_identity_rows(legacy_rows)]
+            return PaperIdentity.from_raw_keys(
+                raw_keys,
+                paper_ids=(str(row["paper_id"]) for row in id_rows),
+            )
+
+        return self._read_snapshot(
+            _read,
+            default=PaperIdentity.from_raw_keys((), paper_ids=()),
         )
 
     def get_latest_digest_timestamp(self) -> datetime | None:
-        rows = self._query_rows("SELECT generated_at FROM digests")
-        if not rows:
-            return None
-        timestamps: list[datetime] = []
-        for row in rows:
-            parsed = datetime.fromisoformat(str(row["generated_at"]))
-            timestamps.append(
-                parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
-            )
-        return max(timestamps)
+        def _read(conn: sqlite3.Connection, tables: set[str]) -> datetime | None:
+            if "digests" not in tables:
+                return None
+            rows = conn.execute("SELECT generated_at FROM digests").fetchall()
+            if not rows:
+                return None
+            timestamps: list[datetime] = []
+            for row in rows:
+                parsed = datetime.fromisoformat(str(row["generated_at"]))
+                timestamps.append(
+                    parsed.replace(tzinfo=UTC)
+                    if parsed.tzinfo is None
+                    else parsed.astimezone(UTC)
+                )
+            return max(timestamps)
+
+        return self._read_snapshot(_read, default=None)
 
     def persist_digest_run(
         self,
@@ -168,7 +195,7 @@ class SqliteDigestStore:
             for identity_key in candidate.identity.keys
         ]
 
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.executemany(
                 "INSERT OR IGNORE INTO seen_papers (paper_id) VALUES (?)",
                 [(candidate.paper.paper_id,) for candidate in all_candidates],
@@ -214,37 +241,53 @@ class SqliteDigestStore:
             return None
 
     def list_digests(self) -> list[Digest]:
-        digest_rows = self._query_rows(
-            "SELECT digest_date, generated_at FROM digests ORDER BY digest_date DESC"
-        )
-        if not digest_rows:
-            return []
+        def _read(conn: sqlite3.Connection, tables: set[str]) -> list[Digest]:
+            if not tables:
+                return []
+            digest_rows = conn.execute(
+                "SELECT digest_date, generated_at FROM digests ORDER BY digest_date DESC"
+            ).fetchall()
+            if not digest_rows:
+                return []
 
-        paper_rows = self._query_rows("SELECT digest_date, payload_json FROM digest_papers")
-        paper_rows_by_date: dict[str, list[sqlite3.Row]] = {}
-        for row in paper_rows:
-            paper_rows_by_date.setdefault(str(row["digest_date"]), []).append(row)
+            paper_rows = conn.execute(
+                "SELECT digest_date, payload_json FROM digest_papers"
+            ).fetchall()
+            paper_rows_by_date: dict[str, list[sqlite3.Row]] = {}
+            for row in paper_rows:
+                paper_rows_by_date.setdefault(str(row["digest_date"]), []).append(row)
 
-        return [
-            _hydrate_digest(
-                digest_row,
-                paper_rows_by_date.get(str(digest_row["digest_date"]), ()),
-            )
-            for digest_row in digest_rows
-        ]
+            return [
+                _hydrate_digest(
+                    digest_row,
+                    paper_rows_by_date.get(str(digest_row["digest_date"]), ()),
+                )
+                for digest_row in digest_rows
+            ]
+
+        return self._read_snapshot(_read, default=[])
 
     def load_digest(self, digest_date: date) -> Digest:
         date_key = digest_date.isoformat()
-        digest_rows = self._query_rows(
-            "SELECT digest_date, generated_at FROM digests WHERE digest_date = ?",
-            (date_key,),
-        )
-        if not digest_rows:
+
+        def _read(conn: sqlite3.Connection, tables: set[str]) -> Digest | None:
+            if not tables:
+                return None
+            digest_rows = conn.execute(
+                "SELECT digest_date, generated_at FROM digests WHERE digest_date = ?",
+                (date_key,),
+            ).fetchall()
+            if not digest_rows:
+                return None
+
+            paper_rows = conn.execute(
+                "SELECT payload_json FROM digest_papers WHERE digest_date = ?",
+                (date_key,),
+            ).fetchall()
+            return _hydrate_digest(digest_rows[0], paper_rows)
+
+        loaded = self._read_snapshot(_read, default=None)
+        if loaded is None:
             msg = f"Digest for {date_key} not found in SQLite store."
             raise KeyError(msg)
-
-        paper_rows = self._query_rows(
-            "SELECT payload_json FROM digest_papers WHERE digest_date = ?",
-            (date_key,),
-        )
-        return _hydrate_digest(digest_rows[0], paper_rows)
+        return loaded

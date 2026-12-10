@@ -33,6 +33,7 @@ _TOPIC_FILTER_SCRIPT_HTML = """  <script>
       var buttons = Array.prototype.slice.call(document.querySelectorAll("[data-topic-filter]"));
       var cards = Array.prototype.slice.call(document.querySelectorAll(".brief-card[data-topics]"));
       var statusEl = document.querySelector("[data-topic-filter-status]");
+      var defaultStatus = statusEl ? statusEl.textContent : "";
       if (!buttons.length) {
         return;
       }
@@ -60,10 +61,12 @@ _TOPIC_FILTER_SCRIPT_HTML = """  <script>
           button.setAttribute("aria-pressed", isSelected ? "true" : "false");
         });
         if (statusEl) {
-          var noun = visibleCount === 1 ? "Paper" : "Papers";
-          statusEl.textContent = selectedTopic
-            ? "Showing " + visibleCount + " " + noun + " matching " + selectedTopic
-            : "Showing all " + visibleCount + " " + noun;
+          if (selectedTopic) {
+            var noun = visibleCount === 1 ? "Paper" : "Papers";
+            statusEl.textContent = "Showing " + visibleCount + " " + noun + " matching " + selectedTopic;
+          } else {
+            statusEl.textContent = defaultStatus;
+          }
         }
       }
       buttons.forEach(function (button) {
@@ -172,11 +175,9 @@ def _render_paper_card(entry: DigestPaper) -> str:
 
 def _render_archive_nav(
     *,
-    current_date: date | None,
+    current_date: date,
     archive_dates: Sequence[date],
 ) -> str:
-    if not archive_dates:
-        return ""
     ordered_dates = sorted(set(archive_dates), reverse=True)
     link_lines = ['        <a class="archive-link archive-latest-link" href="index.html">Latest</a>']
     for item_date in ordered_dates:
@@ -232,7 +233,7 @@ def _render_topic_filter_bar(papers: Sequence[DigestPaper]) -> str:
 def render_digest_html(
     digest: Digest,
     *,
-    archive_dates: Sequence[date] | None = None,
+    archive_dates: Sequence[date] = (),
     dry_run: bool = False,
 ) -> str:
     """Render a self-contained static HTML Digest safe for direct file:// browsing."""
@@ -244,24 +245,22 @@ def render_digest_html(
     )
     generated_label = html.escape(utc_generated.strftime("%Y-%m-%d %H:%M UTC"), quote=True)
     count_label = _format_paper_count(len(digest.papers))
-    title_prefix = "Dry-Run Preview &mdash; " if dry_run else ""
-    dry_run_banner_html = (
-        '    <div class="dry-run-banner" role="status">'
-        "<strong>Dry-Run Preview</strong> &mdash; Candidate Papers were not marked seen in SQLite "
-        "and historical Digest records remain unchanged."
-        "</div>\n"
-        if dry_run
-        else ""
-    )
-    resolved_archive_dates: Sequence[date] = (
-        (() if dry_run else (digest.digest_date,))
-        if archive_dates is None
-        else archive_dates
-    )
-    archive_nav_html = _render_archive_nav(
-        current_date=None if dry_run else digest.digest_date,
-        archive_dates=resolved_archive_dates,
-    )
+    if dry_run:
+        title_prefix = "Dry-Run Preview &mdash; "
+        dry_run_banner_html = (
+            '    <div class="dry-run-banner" role="status">'
+            "<strong>Dry-Run Preview</strong> &mdash; Candidate Papers were not marked seen in SQLite "
+            "and historical Digest records remain unchanged."
+            "</div>\n"
+        )
+        archive_nav_html = ""
+    else:
+        title_prefix = ""
+        dry_run_banner_html = ""
+        archive_nav_html = _render_archive_nav(
+            current_date=digest.digest_date,
+            archive_dates=archive_dates or (digest.digest_date,),
+        )
     topic_filter_html = _render_topic_filter_bar(digest.papers)
     script_html = _TOPIC_FILTER_SCRIPT_HTML if digest.papers else ""
 

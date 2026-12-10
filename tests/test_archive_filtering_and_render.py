@@ -3,10 +3,13 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 import json
+import os
 from pathlib import Path
+import sqlite3
 from typing import Any
 
 import httpx
+import pytest
 from pydantic_ai.models import Model
 
 from daily_reading_list import HarnessRunner
@@ -579,5 +582,24 @@ def test_cli_render_rebuilds_latest_and_archived_digests_exclusively_from_sqlite
     assert (output_dir / "index.html").read_text(encoding="utf-8") == expected_index
     assert (output_dir / "2026-12-10.html").read_text(encoding="utf-8") == expected_day2
     assert (output_dir / "2026-12-08.html").read_text(encoding="utf-8") == expected_day1
+
+    # Operational failures on an existing SQLite database must raise rather than silently
+    # exiting 0 or overwriting archived Digests with empty states.
+    if os.geteuid() != 0:
+        sqlite_path.chmod(0)
+        try:
+            with pytest.raises(sqlite3.OperationalError):
+                main(("render",), runner=offline_runner)
+        finally:
+            sqlite_path.chmod(0o644)
+        assert (output_dir / "index.html").read_text(encoding="utf-8") == expected_index
+
+    with sqlite3.connect(sqlite_path) as conn:
+        conn.execute("DROP TABLE digest_papers")
+    with pytest.raises(sqlite3.OperationalError):
+        main(("render",), runner=offline_runner)
+    assert (output_dir / "index.html").read_text(encoding="utf-8") == expected_index
+    assert (output_dir / "2026-12-08.html").read_text(encoding="utf-8") == expected_day1
+
 
 
