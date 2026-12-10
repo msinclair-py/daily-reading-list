@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from pydantic_ai import Agent, ModelRetry, RunContext
 
-from daily_reading_list.arxiv import normalize_arxiv_base_id
+from daily_reading_list.sources import normalize_arxiv_base_id
 from daily_reading_list.config import ResolvedStageModel
 from daily_reading_list.domain import (
     ABSTRACT_ONLY_BASIS,
@@ -82,7 +82,11 @@ def triage_papers(
         normalized_assessments: list[PaperTriageAssessment] = []
         seen_ids: set[str] = set()
         for item in output.assessments:
-            normalized_id = normalize_arxiv_base_id(item.paper_id)
+            raw_id = item.paper_id.strip()
+            if raw_id in ctx.deps:
+                normalized_id = raw_id
+            else:
+                normalized_id = normalize_arxiv_base_id(raw_id)
             candidate = ctx.deps.get(normalized_id)
             if candidate is None:
                 msg = (

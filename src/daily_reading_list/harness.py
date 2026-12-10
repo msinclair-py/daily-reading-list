@@ -10,7 +10,6 @@ from pathlib import Path
 import httpx
 
 from daily_reading_list.agents import summarize_paper_abstract, triage_papers
-from daily_reading_list.arxiv import ArxivSource
 from daily_reading_list.config import (
     AlcfTokenResolver,
     ModelResolver,
@@ -19,8 +18,10 @@ from daily_reading_list.config import (
     load_topics_config,
 )
 from daily_reading_list.digest_store import SqliteDigestStore
-from daily_reading_list.domain import DateWindow, DigestPaper
+from daily_reading_list.domain import DateWindow, DigestPaper, Paper
+from daily_reading_list.identity import deduplicate_discovered_papers, paper_identity_keys
 from daily_reading_list.renderer import write_digest_html
+from daily_reading_list.sources import build_sources
 
 
 def _utc_now() -> datetime:
@@ -63,18 +64,44 @@ class HarnessRunner:
         settings = topics_config.settings
         store = SqliteDigestStore(self._workspace_dir / "data" / "digests.sqlite3")
         now = self._clock()
-        lookback_days = days if days is not None else settings.initial_lookback_days
-        window = DateWindow(start=now - timedelta(days=lookback_days), end=now)
+        window = self._compute_lookback_window(
+            now=now,
+            days_override=days,
+            initial_lookback_days=settings.initial_lookback_days,
+            max_lookback_days=settings.max_lookback_days,
+            last_digest_timestamp=store.get_latest_digest_timestamp(),
+        )
 
-        with httpx.Client(transport=self._http_transport, timeout=30.0) as http_client:
-            discovered_papers = ArxivSource(http_client).discover_papers(
-                topics=topics_config.topics,
-                window=window,
-                candidate_limit=settings.per_source_candidate_limit,
-            )
+        headers = {"User-Agent": "daily-reading-list/0.1.0"}
+        if settings.mailto:
+            headers["User-Agent"] = f"daily-reading-list/0.1.0 (mailto:{settings.mailto})"
 
-        seen_ids = store.get_seen_paper_ids()
-        unseen_candidates = [p for p in discovered_papers if p.paper_id not in seen_ids]
+        discovered_papers: list[Paper] = []
+        with httpx.Client(
+            transport=self._http_transport,
+            headers=headers,
+            timeout=30.0,
+        ) as http_client:
+            for source in build_sources(
+                client=http_client,
+                mailto=settings.mailto,
+                rss_feeds=settings.rss_feeds,
+            ):
+                discovered_papers.extend(
+                    source.discover_papers(
+                        topics=topics_config.topics,
+                        window=window,
+                        candidate_limit=settings.per_source_candidate_limit,
+                    )
+                )
+
+        deduplicated_papers = deduplicate_discovered_papers(discovered_papers)
+        seen_identity_keys = store.get_seen_identity_keys()
+        unseen_candidates = [
+            p
+            for p in deduplicated_papers
+            if not (paper_identity_keys(p) & seen_identity_keys)
+        ]
 
         digest_date = now.date()
         remaining_slots = max(
@@ -103,13 +130,32 @@ class HarnessRunner:
             for selected in selected_papers
         ]
 
+        scored_id_set = set(scored_ids)
+        scored_papers = [p for p in unseen_candidates if p.paper_id in scored_id_set]
         persisted_digest = store.persist_digest_run(
             digest_date=digest_date,
             generated_at=now,
-            seen_paper_ids=scored_ids,
+            seen_papers=scored_papers,
             new_papers=new_papers,
         )
         return write_digest_html(
             output_dir=self._workspace_dir / "output",
             digest=persisted_digest,
         )
+
+    @staticmethod
+    def _compute_lookback_window(
+        *,
+        now: datetime,
+        days_override: int | None,
+        initial_lookback_days: int,
+        max_lookback_days: int,
+        last_digest_timestamp: datetime | None,
+    ) -> DateWindow:
+        if days_override is not None:
+            return DateWindow(start=now - timedelta(days=days_override), end=now)
+        if last_digest_timestamp is None:
+            return DateWindow(start=now - timedelta(days=initial_lookback_days), end=now)
+        earliest_allowed = now - timedelta(days=max_lookback_days)
+        bounded_start = min(now, max(last_digest_timestamp, earliest_allowed))
+        return DateWindow(start=bounded_start, end=now)

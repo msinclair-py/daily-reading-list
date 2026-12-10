@@ -37,6 +37,7 @@ from tests.support import (
     FIXED_NOW,
     arxiv_entry,
     build_arxiv_atom_feed,
+    empty_scholarly_source_response,
     extract_initial_user_prompt,
     single_paper_arxiv_transport,
     write_workspace_configs,
@@ -503,7 +504,9 @@ def test_alcf_globus_auth_resolves_python_interface_cli_fallback_rotation_and_ex
     current_time = {"now": FIXED_NOW}
     call_idx = {"n": 0}
 
-    def rotating_feed_handler(_request: httpx.Request) -> httpx.Response:
+    def rotating_feed_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host != "export.arxiv.org":
+            return empty_scholarly_source_response(request)
         call_idx["n"] += 1
         idx = call_idx["n"]
         published = (current_time["now"] - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")

@@ -24,11 +24,21 @@ def extract_initial_user_prompt(messages: list[ModelMessage]) -> str:
     return ""
 
 
+def empty_scholarly_source_response(request: httpx.Request) -> httpx.Response:
+    if request.url.host == "api.openalex.org":
+        return httpx.Response(200, json={"results": []})
+    if request.url.host == "www.ebi.ac.uk":
+        return httpx.Response(200, json={"resultList": {"result": []}})
+    return httpx.Response(404)
+
+
 def recording_arxiv_transport(
     xml_text: str,
     captured: list[httpx.Request] | None = None,
 ) -> httpx.MockTransport:
     def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host != "export.arxiv.org":
+            return empty_scholarly_source_response(request)
         if captured is not None:
             captured.append(request)
         return httpx.Response(

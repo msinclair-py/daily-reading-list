@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Self
+from typing import Annotated, Any, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 from pydantic_ai.profiles import ModelProfile as PydanticAIModelProfile
 
 from daily_reading_list.auth import (
@@ -40,6 +40,7 @@ __all__ = [
     "ModelsConfig",
     "ProviderType",
     "ResolvedStageModel",
+    "RssFeedConfig",
     "StructuredOutputStrategy",
     "TopicsConfig",
     "build_default_model",
@@ -47,6 +48,24 @@ __all__ = [
     "load_topics_config",
     "resolve_alcf_globus_token",
 ]
+
+
+class RssFeedConfig(BaseModel):
+    """Configured custom RSS or Atom Source feed."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    url: NonBlankStr
+    name: NonBlankStr | None = None
+
+
+def _coerce_rss_feed_entry(value: Any) -> Any:
+    if isinstance(value, str):
+        return {"url": value}
+    return value
+
+
+RssFeedEntry = Annotated[RssFeedConfig, BeforeValidator(_coerce_rss_feed_entry)]
 
 
 class CurationSettings(BaseModel):
@@ -59,6 +78,17 @@ class CurationSettings(BaseModel):
     per_source_candidate_limit: int = Field(default=50, ge=1)
     triage_batch_size: int = Field(default=18, ge=1, le=20)
     initial_lookback_days: int = Field(default=2, ge=1)
+    max_lookback_days: int = Field(default=7, ge=1)
+    mailto: str | None = None
+    rss_feeds: list[RssFeedEntry] = Field(default_factory=list)
+
+    @field_validator("mailto", mode="before")
+    @classmethod
+    def _normalize_optional_mailto(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
 
 
 class TopicsConfig(BaseModel):

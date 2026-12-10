@@ -44,9 +44,13 @@ class Topic(BaseModel):
     def has_exclusions(self) -> bool:
         return any(kw.strip() for kw in self.exclude_keywords)
 
+    def matches_text(self, text: str) -> bool:
+        lowered = text.lower()
+        return any(kw.strip().lower() in lowered for kw in self.keywords if kw.strip())
+
     def excludes_text(self, text: str) -> bool:
         lowered = text.lower()
-        return any(kw.lower() in lowered for kw in self.exclude_keywords if kw.strip())
+        return any(kw.strip().lower() in lowered for kw in self.exclude_keywords if kw.strip())
 
     def to_prompt_dict(self) -> dict[str, str]:
         return {"name": self.name, "intent": self.intent}
@@ -65,6 +69,9 @@ class Paper(BaseModel):
     abstract: str
     canonical_url: str
     candidate_topics: list[str]
+    doi: str | None = None
+    arxiv_id: str | None = None
+    open_access_url: str | None = None
 
     def with_additional_topic(self, topic_name: str) -> Paper:
         if topic_name in self.candidate_topics:
@@ -72,10 +79,18 @@ class Paper(BaseModel):
         return self.model_copy(update={"candidate_topics": [*self.candidate_topics, topic_name]})
 
     def to_triage_prompt_dict(self) -> dict[str, Any]:
-        return self.model_dump(mode="json", exclude={"canonical_url"})
+        return self.model_dump(
+            mode="json",
+            exclude={"canonical_url", "open_access_url"},
+            exclude_none=True,
+        )
 
     def to_summary_prompt_dict(self) -> dict[str, Any]:
-        return self.model_dump(mode="json", exclude={"candidate_topics"})
+        return self.model_dump(
+            mode="json",
+            exclude={"candidate_topics"},
+            exclude_none=True,
+        )
 
 
 class PaperTriageAssessment(BaseModel):

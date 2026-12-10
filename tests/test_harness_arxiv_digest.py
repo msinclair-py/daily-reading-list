@@ -31,6 +31,7 @@ from tests.support import (
     FIXED_NOW,
     arxiv_entry as _arxiv_entry,
     build_arxiv_atom_feed as _build_arxiv_atom_feed,
+    empty_scholarly_source_response as _empty_scholarly_source_response,
     extract_initial_user_prompt as _extract_initial_user_prompt,
     recording_arxiv_transport as _recording_transport,
     write_workspace_configs as _write_workspace_configs,
@@ -440,6 +441,8 @@ def test_arxiv_source_excludes_keywords_locally_and_enforces_per_topic_candidate
     ]
 
     def handle_http(request: httpx.Request) -> httpx.Response:
+        if request.url.host != "export.arxiv.org":
+            return _empty_scholarly_source_response(request)
         start_idx = int(request.url.params.get("start", "0"))
         max_results = int(request.url.params["max_results"])
         if "scientific workflow" in request.url.params["search_query"]:
@@ -641,6 +644,7 @@ def test_subsequent_run_skips_seen_arxiv_papers_across_version_updates_before_tr
     assert (
         _run_cli(
             tmp_path,
+            argv=("run", "--days", "2"),
             transport=_recording_transport(run2_feed),
             stub_model=stub_model,
             now=datetime(2026, 12, 10, 10, 0, tzinfo=UTC),
@@ -658,6 +662,7 @@ def test_subsequent_run_skips_seen_arxiv_papers_across_version_updates_before_tr
     assert (
         _run_cli(
             tmp_path,
+            argv=("run", "--days", "2"),
             transport=_recording_transport(run2_feed),
             stub_model=stub_model,
             now=datetime(2026, 12, 10, 11, 0, tzinfo=UTC),
