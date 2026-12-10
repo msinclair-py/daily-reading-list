@@ -15,8 +15,10 @@ from daily_reading_list.sources._common import (
     compute_fetch_page_size,
     discover_across_topics,
     extract_arxiv_id,
+    extract_pmcid,
     format_or_keyword_query,
     format_venue_source_label,
+    infer_full_text_urls,
     normalize_doi,
     resolve_candidate_paper_id,
 )
@@ -261,6 +263,13 @@ class OpenAlexSource:
             else ""
         )
 
+        resolved_urls = infer_full_text_urls(
+            arxiv_id=arxiv_id,
+            pmcid=extract_pmcid(str(ids_dict.get("pmcid") or "")),
+            canonical_url=canonical_url,
+            open_access_url=open_access_url,
+        )
+
         return Paper(
             paper_id=paper_id,
             title=title,
@@ -272,5 +281,6 @@ class OpenAlexSource:
             candidate_topics=[topic.name],
             doi=doi,
             arxiv_id=arxiv_id,
-            open_access_url=open_access_url,
+            open_access_url=resolved_urls.open_access_url,
+            structured_url=resolved_urls.structured_url,
         )

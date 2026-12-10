@@ -9,7 +9,7 @@ from pathlib import Path
 
 import httpx
 
-from daily_reading_list.agents import summarize_paper_abstract, triage_papers
+from daily_reading_list.agents import summarize_paper, triage_papers
 from daily_reading_list.config import (
     AlcfTokenResolver,
     ModelResolver,
@@ -19,7 +19,13 @@ from daily_reading_list.config import (
 )
 from daily_reading_list.digest_store import SqliteDigestStore
 from daily_reading_list.domain import Digest, DigestPaper, Paper
+from daily_reading_list.full_text import (
+    ExtractedFullText,
+    PdfSaveContext,
+    resolve_paper_full_text,
+)
 from daily_reading_list.identity import deduplicate_discovered_papers
+from daily_reading_list.pdf_cache import PdfCache
 from daily_reading_list.renderer import (
     RenderedDigestSite,
     write_digest_site,
@@ -63,16 +69,28 @@ class HarnessRunner:
     def _output_dir(self) -> Path:
         return self._workspace_dir / "output"
 
+    @property
+    def _pdf_cache(self) -> PdfCache:
+        return PdfCache(self._workspace_dir / "data" / "pdfs")
+
     def _open_store(self, *, read_only: bool = False) -> SqliteDigestStore:
         return SqliteDigestStore(
             self._workspace_dir / "data" / "digests.sqlite3",
             read_only=read_only,
         )
 
+    def _open_http_client(self) -> httpx.Client:
+        return httpx.Client(
+            transport=self._http_transport,
+            headers={"User-Agent": "daily-reading-list/0.1.0"},
+            timeout=30.0,
+        )
+
     def _render_persisted_site(self, store: SqliteDigestStore) -> RenderedDigestSite:
         return write_digest_site(
             output_dir=self._output_dir,
             digests=store.list_digests(),
+            pdf_cache=self._pdf_cache,
         )
 
     def run(self, *, days: int | None = None, dry_run: bool = False) -> Path:
@@ -98,11 +116,7 @@ class HarnessRunner:
         )
 
         discovered_papers: list[Paper] = []
-        with httpx.Client(
-            transport=self._http_transport,
-            headers={"User-Agent": "daily-reading-list/0.1.0"},
-            timeout=30.0,
-        ) as http_client:
+        with self._open_http_client() as http_client:
             for source in build_sources(
                 client=http_client,
                 mailto=settings.mailto,
@@ -144,18 +158,30 @@ class HarnessRunner:
             existing_digest_papers=existing_papers,
         )
 
-        new_papers = [
-            DigestPaper.from_synthesis(
-                paper=selected.paper,
-                assessment=selected.assessment,
-                synthesis=summarize_paper_abstract(
-                    stage_model=summarizer_stage,
-                    paper=selected.paper,
-                    matched_topics=selected.matched_topics,
-                ),
-            )
-            for selected in selected_papers
-        ]
+        new_papers: list[DigestPaper] = []
+        if selected_papers:
+            pdf_save = None if dry_run else PdfSaveContext(cache=self._pdf_cache, now=now)
+            with self._open_http_client() as full_text_client:
+                for selected in selected_papers:
+                    extracted: ExtractedFullText | None = resolve_paper_full_text(
+                        client=full_text_client,
+                        paper=selected.paper,
+                        pdf_save=pdf_save,
+                    )
+                    basis, synthesis = summarize_paper(
+                        stage_model=summarizer_stage,
+                        paper=selected.paper,
+                        matched_topics=selected.matched_topics,
+                        full_text=extracted,
+                    )
+                    new_papers.append(
+                        DigestPaper.from_synthesis(
+                            paper=selected.paper,
+                            assessment=selected.assessment,
+                            synthesis_basis=basis,
+                            synthesis=synthesis,
+                        )
+                    )
 
         if dry_run:
             preview_digest = Digest(
@@ -166,6 +192,7 @@ class HarnessRunner:
             return write_dry_run_preview_html(
                 output_dir=self._output_dir,
                 digest=preview_digest,
+                pdf_cache=self._pdf_cache,
             )
 
         scored_candidates = [
@@ -176,6 +203,10 @@ class HarnessRunner:
             generated_at=now,
             seen_candidates=[*already_seen_candidates, *scored_candidates],
             new_papers=new_papers,
+        )
+        self._pdf_cache.prune(
+            now=now,
+            retention_days=settings.pdf_retention_days,
         )
         rendered_site = self._render_persisted_site(store)
         if rendered_site.index_path is None:

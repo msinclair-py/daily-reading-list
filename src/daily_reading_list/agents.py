@@ -7,25 +7,37 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai.usage import UsageLimits
 
 from daily_reading_list.config import ResolvedStageModel
 from daily_reading_list.domain import (
     ABSTRACT_ONLY_BASIS,
+    FULL_TEXT_BASIS,
     DigestPaper,
     Paper,
     PaperSynthesis,
     PaperTriageAssessment,
+    SynthesisBasis,
     Topic,
     TriageBatchOutput,
+)
+from daily_reading_list.full_text import (
+    ExtractedFullText,
+    ReadSectionNotFound,
+    ReadSectionSuccess,
+    SearchPaperResult,
+    SectionTocEntry,
 )
 from daily_reading_list.selection import SelectedPaper, select_digest_papers
 from daily_reading_list.sources import normalize_arxiv_base_id
 
 __all__ = [
-    "SUMMARIZER_INSTRUCTIONS",
+    "ABSTRACT_ONLY_SUMMARIZER_INSTRUCTIONS",
+    "FULL_TEXT_SUMMARIZER_INSTRUCTIONS",
     "SelectedPaper",
+    "TOOL_SUMMARIZER_INSTRUCTIONS",
     "TRIAGE_INSTRUCTIONS",
-    "summarize_paper_abstract",
+    "summarize_paper",
     "triage_papers",
 ]
 
@@ -37,13 +49,30 @@ TRIAGE_INSTRUCTIONS = (
     "rationale."
 )
 
-SUMMARIZER_INSTRUCTIONS = (
+ABSTRACT_ONLY_SUMMARIZER_INSTRUCTIONS = (
     "You synthesize a single selected scholarly Paper into a concise Brief (2-3 sentence takeaway hook) "
     "and an in-depth structured Extended Summary addressing relevance across all matched_topics. "
     "Only the public abstract is provided for this Paper (Abstract Only synthesis), so "
     "limitations_and_caveats must explicitly note that findings are synthesized from the abstract "
     "alone without full-text inspection."
 )
+
+FULL_TEXT_SUMMARIZER_INSTRUCTIONS = (
+    "You synthesize a single selected scholarly Paper from its extracted Full Text sections into a "
+    "concise Brief (2-3 sentence takeaway hook) and an in-depth structured Extended Summary "
+    "addressing relevance across all matched_topics. Ground problem_and_motivation, "
+    "methodology_and_approach, key_findings, and limitations_and_caveats in the extracted sections."
+)
+
+TOOL_SUMMARIZER_INSTRUCTIONS = (
+    "You synthesize a single selected scholarly Paper from its parsed Full Text sections into a "
+    "concise Brief (2-3 sentence takeaway hook) and an in-depth structured Extended Summary "
+    "addressing relevance across all matched_topics. Inspect the Paper's sections using "
+    "list_sections, read_section, and search_paper so methodology_and_approach, key_findings, "
+    "and limitations_and_caveats reflect concrete details from the full text."
+)
+
+_SUMMARIZER_TOOL_REQUEST_LIMIT = 12
 
 
 @dataclass(frozen=True)
@@ -202,7 +231,107 @@ def triage_papers(
     return scored_ids, selected
 
 
-def summarize_paper_abstract(
+def _run_tool_equipped_summarizer(
+    *,
+    stage_model: ResolvedStageModel,
+    paper: Paper,
+    matched_topics: Sequence[Topic],
+    full_text: ExtractedFullText,
+) -> PaperSynthesis:
+    agent: Agent[ExtractedFullText, PaperSynthesis] = Agent(
+        stage_model.model,
+        output_type=stage_model.output_type(PaperSynthesis),
+        deps_type=ExtractedFullText,
+        instructions=TOOL_SUMMARIZER_INSTRUCTIONS,
+    )
+
+    @agent.tool
+    def list_sections(ctx: RunContext[ExtractedFullText]) -> list[SectionTocEntry]:
+        """List all parsed sections of the Paper with section_id, heading, and character count."""
+        return ctx.deps.table_of_contents()
+
+    @agent.tool
+    def read_section(
+        ctx: RunContext[ExtractedFullText],
+        section: str,
+    ) -> ReadSectionSuccess | ReadSectionNotFound:
+        """Read the full cleaned text of a specific section by section_id or heading."""
+        return ctx.deps.read_section(section)
+
+    @agent.tool
+    def search_paper(ctx: RunContext[ExtractedFullText], query: str) -> SearchPaperResult:
+        """Search across all parsed sections of the Paper for a keyword or phrase."""
+        return ctx.deps.search(query)
+
+    prompt = json.dumps(
+        {
+            "synthesis_basis": FULL_TEXT_BASIS,
+            "matched_topics": [topic.to_prompt_dict() for topic in matched_topics],
+            "paper": paper.to_summary_prompt_dict(),
+            "full_text_mode": "tools",
+            "table_of_contents": full_text.table_of_contents(),
+        },
+        indent=2,
+    )
+    result = agent.run_sync(
+        prompt,
+        deps=full_text,
+        usage_limits=UsageLimits(request_limit=_SUMMARIZER_TOOL_REQUEST_LIMIT),
+    )
+    return result.output
+
+
+def summarize_paper(
+    *,
+    stage_model: ResolvedStageModel,
+    paper: Paper,
+    matched_topics: Sequence[Topic],
+    full_text: ExtractedFullText | None = None,
+) -> tuple[SynthesisBasis, PaperSynthesis]:
+    """Run an isolated single-Paper pydantic-ai Summarizer invocation."""
+    if full_text is None:
+        return (
+            ABSTRACT_ONLY_BASIS,
+            _summarize_paper_abstract(
+                stage_model=stage_model,
+                paper=paper,
+                matched_topics=matched_topics,
+            ),
+        )
+
+    if full_text.exceeds_inline_threshold and stage_model.profile.supports_tools:
+        return (
+            FULL_TEXT_BASIS,
+            _run_tool_equipped_summarizer(
+                stage_model=stage_model,
+                paper=paper,
+                matched_topics=matched_topics,
+                full_text=full_text,
+            ),
+        )
+
+    trimmed = full_text.trimmed_inline_sections()
+    agent: Agent[None, PaperSynthesis] = Agent(
+        stage_model.model,
+        output_type=stage_model.output_type(PaperSynthesis),
+        instructions=FULL_TEXT_SUMMARIZER_INSTRUCTIONS,
+    )
+    prompt = json.dumps(
+        {
+            "synthesis_basis": FULL_TEXT_BASIS,
+            "matched_topics": [topic.to_prompt_dict() for topic in matched_topics],
+            "paper": paper.to_summary_prompt_dict(),
+            "full_text_mode": "inline",
+            "truncated": trimmed.truncated,
+            "full_text_sections": trimmed.sections,
+        },
+        indent=2,
+    )
+    result = agent.run_sync(prompt)
+    return FULL_TEXT_BASIS, result.output
+
+
+def _summarize_paper_abstract(
     *,
     stage_model: ResolvedStageModel,
     paper: Paper,
@@ -212,7 +341,7 @@ def summarize_paper_abstract(
     agent: Agent[None, PaperSynthesis] = Agent(
         stage_model.model,
         output_type=stage_model.output_type(PaperSynthesis),
-        instructions=SUMMARIZER_INSTRUCTIONS,
+        instructions=ABSTRACT_ONLY_SUMMARIZER_INSTRUCTIONS,
     )
     prompt = json.dumps(
         {

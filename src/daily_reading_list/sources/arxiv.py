@@ -14,6 +14,7 @@ from daily_reading_list.sources._common import (
     compute_fetch_page_size,
     discover_across_topics,
     format_or_keyword_query,
+    infer_full_text_urls,
     normalize_arxiv_base_id,
     normalize_doi,
 )
@@ -157,6 +158,10 @@ class ArxivSource:
             ]
             doi = normalize_doi(entry.findtext("arxiv:doi", default="", namespaces=ATOM_NS))
 
+            full_text_urls = infer_full_text_urls(
+                arxiv_id=base_id,
+                canonical_url=f"https://arxiv.org/abs/{base_id}",
+            )
             papers.append(
                 Paper(
                     paper_id=base_id,
@@ -169,6 +174,8 @@ class ArxivSource:
                     candidate_topics=[topic.name],
                     doi=doi,
                     arxiv_id=base_id,
+                    open_access_url=full_text_urls.open_access_url,
+                    structured_url=full_text_urls.structured_url,
                 )
             )
 

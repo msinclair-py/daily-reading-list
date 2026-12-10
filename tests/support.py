@@ -44,10 +44,21 @@ def extract_brief_card_html(rendered_html: str, title: str) -> str:
     return f'<details class="brief-card"{card_prefix}{title}{card_suffix}</details>'
 
 
+def _is_openalex_works_request(request: httpx.Request) -> bool:
+    return request.url.host == "api.openalex.org" and request.url.path == "/works"
+
+
+def _is_europe_pmc_search_request(request: httpx.Request) -> bool:
+    return (
+        request.url.host == "www.ebi.ac.uk"
+        and request.url.path == "/europepmc/webservices/rest/search"
+    )
+
+
 def empty_scholarly_source_response(request: httpx.Request) -> httpx.Response:
-    if request.url.host == "api.openalex.org":
+    if _is_openalex_works_request(request):
         return httpx.Response(200, json={"results": []})
-    if request.url.host == "www.ebi.ac.uk":
+    if _is_europe_pmc_search_request(request):
         return httpx.Response(200, json={"resultList": {"result": []}})
     return httpx.Response(404)
 
@@ -61,6 +72,7 @@ def multi_source_transport(
     openalex: RequestHandler | None = None,
     europe_pmc: RequestHandler | None = None,
     feeds: Mapping[str, RequestHandler] | None = None,
+    extra: RequestHandler | None = None,
 ) -> httpx.MockTransport:
     feed_handlers = dict(feeds) if feeds is not None else {}
 
@@ -72,14 +84,16 @@ def multi_source_transport(
             if arxiv is not None:
                 return arxiv(request)
             return httpx.Response(200, text=build_arxiv_atom_feed([]))
-        if request.url.host == "api.openalex.org":
+        if _is_openalex_works_request(request):
             if openalex is not None:
                 return openalex(request)
             return empty_scholarly_source_response(request)
-        if request.url.host == "www.ebi.ac.uk":
+        if _is_europe_pmc_search_request(request):
             if europe_pmc is not None:
                 return europe_pmc(request)
             return empty_scholarly_source_response(request)
+        if extra is not None:
+            return extra(request)
         return httpx.Response(404)
 
     return httpx.MockTransport(_dispatch)
@@ -201,6 +215,7 @@ class StubModelHarness:
                 )
 
             paper = prompt_data["paper"]
+            basis = str(prompt_data.get("synthesis_basis") or "Abstract Only")
             topic_names = ", ".join(t["name"] for t in prompt_data["matched_topics"])
             self.summarizer_calls.append((len(messages), paper["paper_id"]))
             self.summarized_titles.append(paper["title"])
@@ -216,7 +231,9 @@ class StubModelHarness:
                         "methodology_and_approach": "Controlled mathematical formulation.",
                         "key_findings": f"Findings reported in {paper['source']}.",
                         "limitations_and_caveats": (
-                            "Synthesized from Abstract Only without full text."
+                            "Evaluated across full-text sections; empirical scope limited to benchmark regime."
+                            if basis == "Full Text"
+                            else "Synthesized from Abstract Only without full text."
                         ),
                         "topic_relevance": f"Advances {topic_names}.",
                     },

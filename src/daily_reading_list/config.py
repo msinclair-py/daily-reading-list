@@ -80,6 +80,7 @@ class CurationSettings(BaseModel):
     triage_batch_size: int = Field(default=18, ge=1, le=20)
     initial_lookback_days: int = Field(default=2, ge=1)
     max_lookback_days: int = Field(default=7, ge=1)
+    pdf_retention_days: int = Field(default=7, ge=1)
     mailto: str | None = None
     rss_feeds: list[RssFeedEntry] = Field(default_factory=list)
 
