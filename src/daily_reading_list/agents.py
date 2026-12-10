@@ -7,9 +7,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from pydantic_ai import Agent, ModelRetry, RunContext
-from pydantic_ai.models import Model
 
 from daily_reading_list.arxiv import normalize_arxiv_base_id
+from daily_reading_list.config import ResolvedStageModel
 from daily_reading_list.domain import (
     ABSTRACT_ONLY_BASIS,
     Paper,
@@ -53,7 +53,7 @@ class SelectedPaper:
 
 def triage_papers(
     *,
-    model: Model,
+    stage_model: ResolvedStageModel,
     topics: Sequence[Topic],
     candidates: Sequence[Paper],
     batch_size: int,
@@ -68,8 +68,8 @@ def triage_papers(
     assessments_by_id: dict[str, PaperTriageAssessment] = {}
 
     agent: Agent[dict[str, Paper], TriageBatchOutput] = Agent(
-        model,
-        output_type=TriageBatchOutput,
+        stage_model.model,
+        output_type=stage_model.output_type(TriageBatchOutput),
         deps_type=dict,
         instructions=TRIAGE_INSTRUCTIONS,
     )
@@ -156,14 +156,14 @@ def triage_papers(
 
 def summarize_paper_abstract(
     *,
-    model: Model,
+    stage_model: ResolvedStageModel,
     paper: Paper,
     matched_topic: Topic,
 ) -> PaperSynthesis:
     """Run an isolated single-Paper pydantic-ai Summarizer invocation on an abstract."""
-    agent = Agent(
-        model,
-        output_type=PaperSynthesis,
+    agent: Agent[None, PaperSynthesis] = Agent(
+        stage_model.model,
+        output_type=stage_model.output_type(PaperSynthesis),
         instructions=SUMMARIZER_INSTRUCTIONS,
     )
     prompt = json.dumps(
