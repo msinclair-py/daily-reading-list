@@ -8,7 +8,7 @@ from typing import TypedDict
 
 import httpx
 
-from daily_reading_list.domain import Paper
+from daily_reading_list.domain import Paper, is_structured_xml_url
 from daily_reading_list.pdf_cache import PdfCache
 from daily_reading_list.section_parsers import (
     PaperSection,
@@ -95,6 +95,14 @@ class _ScoredParagraph:
     order: int
     section: PaperSection
     paragraph: str
+
+
+@dataclass(frozen=True)
+class TrimmedInlineFullText:
+    """Deterministically budgeted inline full-text sections for single-pass synthesis."""
+
+    sections: list[dict[str, str]]
+    truncated: bool
 
 
 @dataclass(frozen=True)
@@ -251,29 +259,30 @@ class ExtractedFullText:
 
         return SearchPaperResult(query=cleaned_query, matches=matches)
 
-    def trimmed_inline_sections(self) -> tuple[list[dict[str, str]], bool]:
+    def trimmed_inline_sections(self) -> TrimmedInlineFullText:
         if not self.sections:
-            return [], False
+            return TrimmedInlineFullText(sections=[], truncated=False)
         lengths = [len(section.content) for section in self.sections]
         if sum(lengths) <= MAX_INLINE_FULL_TEXT_CHARS:
-            return [section.to_prompt_dict() for section in self.sections], False
+            return TrimmedInlineFullText(
+                sections=[section.to_prompt_dict() for section in self.sections],
+                truncated=False,
+            )
 
         budgets = _allocate_section_budgets(lengths, max_total_chars=MAX_INLINE_FULL_TEXT_CHARS)
         trimmed_payloads: list[dict[str, str]] = []
         for section, budget in zip(self.sections, budgets, strict=True):
-            content = (
-                section.content
+            trimmed_section = (
+                section
                 if len(section.content) <= budget
-                else _trim_text_to_budget(section.content, budget)
+                else PaperSection(
+                    section_id=section.section_id,
+                    heading=section.heading,
+                    content=_trim_text_to_budget(section.content, budget),
+                )
             )
-            trimmed_payloads.append(
-                {
-                    "section_id": section.section_id,
-                    "heading": section.heading,
-                    "content": content,
-                }
-            )
-        return trimmed_payloads, True
+            trimmed_payloads.append(trimmed_section.to_prompt_dict())
+        return TrimmedInlineFullText(sections=trimmed_payloads, truncated=True)
 
 
 def _extract_snippet(text: str, *, start: int, end: int) -> str:
@@ -376,7 +385,7 @@ def resolve_paper_full_text(
         stripped = body.lstrip()
         looks_like_xml = (
             "xml" in content_type
-            or url.lower().endswith((".xml", "/fulltextxml"))
+            or is_structured_xml_url(url)
             or stripped.startswith("<?xml")
             or stripped.startswith("<article")
         ) and not stripped.lower().startswith("<!doctype html")

@@ -14,8 +14,10 @@ import pymupdf
 from daily_reading_list.sources._common import collapse_whitespace
 
 _HEADING_PREFIX_RE = re.compile(
-    r"^(?:section\s+)?(?:[0-9]+(?:\.[0-9]+)*|[ivxlcdm]+|[a-z])(?:[.):\s-]+)\s*",
-    flags=re.IGNORECASE,
+    r"^(?:(?i:section)\s+[A-Za-z0-9.]+(?:[.):\s-]+)|"
+    r"[0-9]+(?:\.[0-9]+)*(?:[.):\s-]+)|"
+    r"[IVXLCDM]+[.):](?:[\s-]+)?|"
+    r"[A-Z][.):](?:[\s-]+)?)\s*"
 )
 _NUMBERED_HEADING_RE = re.compile(
     r"^(?:[1-9]\d*(?:\.\d+)*|[IVXLC]+\.)(?:[.):\s-]+)[A-Z][A-Za-z0-9,:;/()&'\" -]{1,85}$"
@@ -151,6 +153,22 @@ def _is_abstract_heading(heading: str) -> bool:
     return normalize_heading_title(heading) == "abstract"
 
 
+def _number_filtered_sections(raw_sections: list[tuple[str, str]]) -> tuple[PaperSection, ...]:
+    filtered: list[PaperSection] = []
+    for heading, content in raw_sections:
+        cleaned = content.strip()
+        if not cleaned or _is_abstract_heading(heading) or _is_backmatter_section(heading):
+            continue
+        filtered.append(
+            PaperSection(
+                section_id=f"s{len(filtered) + 1}",
+                heading=heading,
+                content=cleaned,
+            )
+        )
+    return tuple(filtered)
+
+
 def _format_jats_heading(sec: ET.Element, *, fallback: str) -> str:
     label = ""
     title = ""
@@ -231,10 +249,7 @@ def parse_jats_xml_sections(xml_text: str) -> tuple[PaperSection, ...]:
     if orphan_paragraphs:
         raw_sections.append(("Main Text", "\n\n".join(orphan_paragraphs)))
 
-    return tuple(
-        PaperSection(section_id=f"s{idx}", heading=heading, content=content)
-        for idx, (heading, content) in enumerate(raw_sections, start=1)
-    )
+    return _number_filtered_sections(raw_sections)
 
 
 @dataclass(frozen=True)
@@ -360,6 +375,7 @@ def parse_semantic_html_sections(html_text: str) -> tuple[PaperSection, ...]:
     current_heading: str | None = None
     current_paragraphs: list[str] = []
     pending_subheading: str | None = None
+    in_backmatter_subheading = False
 
     for ev in parser.events:
         if ev.kind == "heading":
@@ -369,12 +385,15 @@ def parse_semantic_html_sections(html_text: str) -> tuple[PaperSection, ...]:
                 current_heading = ev.text
                 current_paragraphs = []
                 pending_subheading = None
+                in_backmatter_subheading = False
             elif current_heading is not None:
-                pending_subheading = ev.text
+                in_backmatter_subheading = _is_backmatter_section(ev.text)
+                pending_subheading = None if in_backmatter_subheading else ev.text
         elif ev.kind == "para" and current_heading is not None:
+            if in_backmatter_subheading:
+                continue
             if pending_subheading is not None:
-                if not _is_backmatter_section(pending_subheading):
-                    current_paragraphs.append(f"{pending_subheading}\n{ev.text}")
+                current_paragraphs.append(f"{pending_subheading}\n{ev.text}")
                 pending_subheading = None
             else:
                 current_paragraphs.append(ev.text)
@@ -382,21 +401,9 @@ def parse_semantic_html_sections(html_text: str) -> tuple[PaperSection, ...]:
     if current_heading is not None and current_paragraphs:
         sections.append((current_heading, current_paragraphs))
 
-    filtered: list[PaperSection] = []
-    for heading, paragraphs in sections:
-        if _is_abstract_heading(heading) or _is_backmatter_section(heading):
-            continue
-        content = "\n\n".join(paragraphs).strip()
-        if not content:
-            continue
-        filtered.append(
-            PaperSection(
-                section_id=f"s{len(filtered) + 1}",
-                heading=heading,
-                content=content,
-            )
-        )
-    return tuple(filtered)
+    return _number_filtered_sections(
+        [(heading, "\n\n".join(paragraphs)) for heading, paragraphs in sections]
+    )
 
 
 @dataclass(frozen=True)
@@ -469,7 +476,7 @@ def _is_pdf_section_heading(
     normalized_title: str,
 ) -> bool:
     text = line.text.strip()
-    if not text or len(text) > 95:
+    if not text or len(text) > 95 or text[0].islower() or text.endswith("."):
         return False
     lowered = text.lower()
     if line.page_index == 0 and normalized_title and (
@@ -481,14 +488,13 @@ def _is_pdf_section_heading(
     if normalized_heading in _CANONICAL_BODY_HEADINGS or normalized_heading in _BACKMATTER_TITLES:
         return True
 
-    if _NUMBERED_HEADING_RE.fullmatch(text) and not text.endswith("."):
+    if _NUMBERED_HEADING_RE.fullmatch(text):
         return True
 
     if (
         body_font_size > 0.0
         and line.font_size >= body_font_size + 1.2
         and len(text.split()) <= 12
-        and not text.endswith(".")
         and (text[0].isupper() or text[0].isdigit())
     ):
         return True
@@ -581,20 +587,12 @@ def parse_pdf_sections(pdf_bytes: bytes, *, paper_title: str = "") -> tuple[Pape
     if current_heading is not None and not in_references:
         raw_sections.append((current_heading, current_lines))
 
-    filtered: list[PaperSection] = []
-    for heading, sec_lines in raw_sections:
-        if _is_abstract_heading(heading) or _is_backmatter_section(heading):
-            continue
-        content = _join_pdf_lines_into_paragraphs(sec_lines)
-        if not content:
-            continue
-        filtered.append(
-            PaperSection(
-                section_id=f"s{len(filtered) + 1}",
-                heading=heading,
-                content=content,
-            )
-        )
+    filtered = _number_filtered_sections(
+        [
+            (heading, _join_pdf_lines_into_paragraphs(sec_lines))
+            for heading, sec_lines in raw_sections
+        ]
+    )
 
     if not filtered and preamble_lines:
         fallback_lines = [
@@ -618,4 +616,4 @@ def parse_pdf_sections(pdf_bytes: bytes, *, paper_title: str = "") -> tuple[Pape
                 ),
             )
 
-    return tuple(filtered)
+    return filtered

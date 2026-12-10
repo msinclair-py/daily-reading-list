@@ -13,6 +13,19 @@ ABSTRACT_ONLY_BASIS: Final[Literal["Abstract Only"]] = "Abstract Only"
 FULL_TEXT_BASIS: Final[Literal["Full Text"]] = "Full Text"
 SynthesisBasis = Literal["Full Text", "Abstract Only"]
 _PMCID_RE = re.compile(r"\b(PMC\d+)\b", flags=re.IGNORECASE)
+_STRUCTURED_XML_SUFFIXES = (".xml", "/fulltextxml")
+
+
+def is_structured_xml_url(url: str) -> bool:
+    return url.lower().endswith(_STRUCTURED_XML_SUFFIXES)
+
+
+def _deduplicated_urls(candidates: list[str | None]) -> list[str]:
+    urls: list[str] = []
+    for candidate in candidates:
+        if candidate and candidate not in urls:
+            urls.append(candidate)
+    return urls
 
 
 def arxiv_html_url(arxiv_id: str) -> str:
@@ -147,39 +160,37 @@ class Paper(BaseModel):
         return None
 
     def structured_full_text_urls(self) -> list[str]:
-        urls: list[str] = []
-
-        def _add(candidate: str | None) -> None:
-            if candidate and candidate not in urls:
-                urls.append(candidate)
-
-        _add(self.structured_url)
-        if self.arxiv_id:
-            _add(arxiv_html_url(self.arxiv_id))
+        pmc_candidates: list[str | None] = []
         for source_url in (self.open_access_url, self.canonical_url):
-            if not source_url:
-                continue
-            match = _PMCID_RE.search(source_url)
-            if match is not None:
-                _add(europe_pmc_full_text_xml_url(match.group(1).upper()))
-        if self.open_access_url and (
-            "/html/" in self.open_access_url.lower()
-            or self.open_access_url.lower().endswith((".xml", "/fulltextxml"))
-        ):
-            _add(self.open_access_url)
-        return urls
+            if source_url:
+                match = _PMCID_RE.search(source_url)
+                if match is not None:
+                    pmc_candidates.append(europe_pmc_full_text_xml_url(match.group(1).upper()))
+        oa_structured = (
+            self.open_access_url
+            if self.open_access_url
+            and (
+                "/html/" in self.open_access_url.lower()
+                or is_structured_xml_url(self.open_access_url)
+            )
+            else None
+        )
+        return _deduplicated_urls(
+            [
+                self.structured_url,
+                arxiv_html_url(self.arxiv_id) if self.arxiv_id else None,
+                *pmc_candidates,
+                oa_structured,
+            ]
+        )
 
     def open_access_pdf_urls(self) -> list[str]:
-        urls: list[str] = []
-
-        def _add(candidate: str | None) -> None:
-            if candidate and candidate not in urls:
-                urls.append(candidate)
-
-        _add(self.open_access_url)
-        if self.arxiv_id:
-            _add(arxiv_pdf_url(self.arxiv_id))
-        return urls
+        return _deduplicated_urls(
+            [
+                self.open_access_url,
+                arxiv_pdf_url(self.arxiv_id) if self.arxiv_id else None,
+            ]
+        )
 
 
 class PaperTriageAssessment(BaseModel):

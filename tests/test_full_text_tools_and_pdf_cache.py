@@ -121,6 +121,11 @@ def test_tier1_resolves_arxiv_semantic_html_and_europe_pmc_jats_xml_with_full_te
     <section id="S4" class="ltx_section">
       <h2 class="ltx_title ltx_title_section"><span class="ltx_tag ltx_tag_section">4 </span>Summary</h2>
       <div class="ltx_para"><p class="ltx_p">Concluding summary: torsion transport unifies multi-chain protein scaffolds.</p></div>
+      <section id="S4.SS1" class="ltx_subsection">
+        <h3 class="ltx_title ltx_title_subsection">Acknowledgments</h3>
+        <div class="ltx_para"><p class="ltx_p">First subsection acknowledgment paragraph ACK-NOISE.</p></div>
+        <div class="ltx_para"><p class="ltx_p">Second subsection acknowledgment paragraph ACK-NOISE-2.</p></div>
+      </section>
     </section>
     <section id="S5" class="ltx_section">
       <h2 class="ltx_title ltx_title_section">Acknowledgments</h2>
@@ -407,12 +412,22 @@ def test_tier2_extracts_real_pymupdf_sections_without_backmatter_and_tier3_degra
     )
     letter_page.insert_text(
         (56.0, 90.0),
+        "We calibrate the thermometer against",
+        fontsize=11.0,
+    )
+    letter_page.insert_text(
+        (56.0, 105.0),
+        "a reference.",
+        fontsize=11.0,
+    )
+    letter_page.insert_text(
+        (56.0, 125.0),
         "We observe half-integer quantized thermal Hall plateau kappa_xy = 0.5 at 25 mK in clean crystals.",
         fontsize=11.0,
     )
-    letter_page.insert_text((56.0, 130.0), "References", fontsize=13.5)
+    letter_page.insert_text((56.0, 155.0), "References", fontsize=13.5)
     letter_page.insert_text(
-        (56.0, 152.0),
+        (56.0, 177.0),
         "[1] Trailing Letter Reference Noise Zeta, Phys. Rev. Lett. 134, 010001 (2025).",
         fontsize=10.0,
     )

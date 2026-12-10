@@ -311,7 +311,7 @@ def summarize_paper(
             ),
         )
 
-    trimmed_sections, truncated = full_text.trimmed_inline_sections()
+    trimmed = full_text.trimmed_inline_sections()
     agent: Agent[None, PaperSynthesis] = Agent(
         stage_model.model,
         output_type=stage_model.output_type(PaperSynthesis),
@@ -323,8 +323,8 @@ def summarize_paper(
             "matched_topics": [topic.to_prompt_dict() for topic in matched_topics],
             "paper": paper.to_summary_prompt_dict(),
             "full_text_mode": "inline",
-            "truncated": truncated,
-            "full_text_sections": trimmed_sections,
+            "truncated": trimmed.truncated,
+            "full_text_sections": trimmed.sections,
         },
         indent=2,
     )

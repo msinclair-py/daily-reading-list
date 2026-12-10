@@ -44,13 +44,21 @@ def extract_brief_card_html(rendered_html: str, title: str) -> str:
     return f'<details class="brief-card"{card_prefix}{title}{card_suffix}</details>'
 
 
-def empty_scholarly_source_response(request: httpx.Request) -> httpx.Response:
-    if request.url.host == "api.openalex.org" and request.url.path == "/works":
-        return httpx.Response(200, json={"results": []})
-    if (
+def _is_openalex_works_request(request: httpx.Request) -> bool:
+    return request.url.host == "api.openalex.org" and request.url.path == "/works"
+
+
+def _is_europe_pmc_search_request(request: httpx.Request) -> bool:
+    return (
         request.url.host == "www.ebi.ac.uk"
         and request.url.path == "/europepmc/webservices/rest/search"
-    ):
+    )
+
+
+def empty_scholarly_source_response(request: httpx.Request) -> httpx.Response:
+    if _is_openalex_works_request(request):
+        return httpx.Response(200, json={"results": []})
+    if _is_europe_pmc_search_request(request):
         return httpx.Response(200, json={"resultList": {"result": []}})
     return httpx.Response(404)
 
@@ -76,14 +84,11 @@ def multi_source_transport(
             if arxiv is not None:
                 return arxiv(request)
             return httpx.Response(200, text=build_arxiv_atom_feed([]))
-        if request.url.host == "api.openalex.org" and request.url.path == "/works":
+        if _is_openalex_works_request(request):
             if openalex is not None:
                 return openalex(request)
             return empty_scholarly_source_response(request)
-        if (
-            request.url.host == "www.ebi.ac.uk"
-            and request.url.path == "/europepmc/webservices/rest/search"
-        ):
+        if _is_europe_pmc_search_request(request):
             if europe_pmc is not None:
                 return europe_pmc(request)
             return empty_scholarly_source_response(request)
