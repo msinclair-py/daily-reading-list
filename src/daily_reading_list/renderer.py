@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC
 import html
 from pathlib import Path
 
@@ -33,7 +34,11 @@ def _render_paper_card(entry: DigestPaper) -> str:
     published = html.escape(paper.published_date.isoformat(), quote=True)
     source = html.escape(paper.source, quote=True)
     badge = html.escape(entry.synthesis_basis, quote=True)
-    topic = html.escape(entry.matched_topic, quote=True)
+    escaped_topics = [html.escape(topic_name, quote=True) for topic_name in entry.matched_topics]
+    topic_pills_html = "\n            ".join(
+        f'<span class="topic-pill">{topic_label}</span>' for topic_label in escaped_topics
+    )
+    topics_heading = ", ".join(escaped_topics)
     score = f"{entry.relevance_score}/10"
     takeaway = html.escape(entry.brief.takeaway, quote=True)
     canonical_url = html.escape(paper.canonical_url, quote=True)
@@ -54,7 +59,7 @@ def _render_paper_card(entry: DigestPaper) -> str:
     return f"""      <details class="brief-card">
         <summary class="brief-summary">
           <div class="brief-meta">
-            <span class="topic-pill">{topic}</span>
+            {topic_pills_html}
             <span class="basis-badge">{badge}</span>
             <span class="score-badge">Triage {score}</span>
             <span class="source-meta">{source} &middot; {published}</span>
@@ -85,7 +90,7 @@ def _render_paper_card(entry: DigestPaper) -> str:
             <p>{limitations}</p>
           </section>
           <section class="extended-section">
-            <h3>Relevance to {topic}</h3>
+            <h3>Relevance to {topics_heading}</h3>
             <p>{relevance}</p>
           </section>
           <div class="paper-actions">
@@ -95,27 +100,41 @@ def _render_paper_card(entry: DigestPaper) -> str:
       </details>"""
 
 
-def render_digest_html(digest: Digest) -> str:
+def render_digest_html(digest: Digest, *, dry_run: bool = False) -> str:
     """Render a self-contained static HTML Digest safe for direct file:// browsing."""
     date_label = html.escape(digest.digest_date.isoformat(), quote=True)
+    utc_generated = (
+        digest.generated_at.replace(tzinfo=UTC)
+        if digest.generated_at.tzinfo is None
+        else digest.generated_at.astimezone(UTC)
+    )
+    generated_label = html.escape(utc_generated.strftime("%Y-%m-%d %H:%M UTC"), quote=True)
     paper_count = len(digest.papers)
     count_label = f"{paper_count} Paper" if paper_count == 1 else f"{paper_count} Papers"
+    title_prefix = "Dry-Run Preview &mdash; " if dry_run else ""
+    dry_run_banner_html = (
+        '    <div class="dry-run-banner" role="status">'
+        "<strong>Dry-Run Preview</strong> &mdash; Candidate Papers were not marked seen in SQLite "
+        "and historical Digest records remain unchanged."
+        "</div>\n"
+        if dry_run
+        else ""
+    )
 
     if digest.papers:
         cards_html = "\n".join(_render_paper_card(entry) for entry in digest.papers)
     else:
-        cards_html = (
-            '      <div class="empty-digest">'
-            "No newly published Papers met Triage thresholds for this Digest edition."
-            "</div>"
-        )
+        cards_html = f"""      <div class="empty-digest">
+        <h2>No Qualifying Papers Today</h2>
+        <p>Scheduled curation run succeeded cleanly at {generated_label} for the {date_label} Digest edition with no qualifying Papers passing Triage thresholds today.</p>
+      </div>"""
 
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Daily Reading List Digest &mdash; {date_label}</title>
+  <title>{title_prefix}Daily Reading List Digest &mdash; {date_label}</title>
   <style>
     :root {{
       --bg: #f8fafc;
@@ -282,19 +301,37 @@ def render_digest_html(digest: Digest) -> str:
       padding: 0.5rem 1rem;
       border-radius: 8px;
     }}
+    .dry-run-banner {{
+      background: var(--badge-bg);
+      color: var(--badge-text);
+      border: 1px solid #fcd34d;
+      border-radius: 10px;
+      padding: 0.85rem 1.15rem;
+      margin-bottom: 1.5rem;
+      font-size: 0.92rem;
+    }}
     .empty-digest {{
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 2rem;
+      padding: 2.25rem 2rem;
       text-align: center;
       color: var(--muted);
+    }}
+    .empty-digest h2 {{
+      margin: 0 0 0.5rem;
+      font-size: 1.25rem;
+      color: var(--text);
+    }}
+    .empty-digest p {{
+      margin: 0;
+      font-size: 0.96rem;
     }}
   </style>
 </head>
 <body>
   <main class="container">
-    <header class="digest-header">
+{dry_run_banner_html}    <header class="digest-header">
       <h1>Daily Reading List Digest</h1>
       <p class="digest-subtitle">{date_label} &middot; {count_label}</p>
     </header>
@@ -307,10 +344,14 @@ def render_digest_html(digest: Digest) -> str:
 """
 
 
-def write_digest_html(*, output_dir: Path, digest: Digest) -> Path:
-    """Write the self-contained dated Digest HTML and update the top-level index.html entry page."""
+def write_digest_html(*, output_dir: Path, digest: Digest, dry_run: bool = False) -> Path:
+    """Write the self-contained dated Digest HTML (or isolated dry-run.html preview)."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    html_content = render_digest_html(digest)
+    html_content = render_digest_html(digest, dry_run=dry_run)
+    if dry_run:
+        preview_html_path = output_dir / "dry-run.html"
+        preview_html_path.write_text(html_content, encoding="utf-8")
+        return preview_html_path
     dated_html_path = output_dir / f"{digest.digest_date.isoformat()}.html"
     index_html_path = output_dir / "index.html"
     dated_html_path.write_text(html_content, encoding="utf-8")

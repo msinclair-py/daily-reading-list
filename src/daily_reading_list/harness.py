@@ -18,7 +18,7 @@ from daily_reading_list.config import (
     load_topics_config,
 )
 from daily_reading_list.digest_store import SqliteDigestStore
-from daily_reading_list.domain import DigestPaper, Paper
+from daily_reading_list.domain import Digest, DigestPaper, Paper
 from daily_reading_list.identity import deduplicate_discovered_papers
 from daily_reading_list.renderer import write_digest_html
 from daily_reading_list.sources import build_sources
@@ -48,7 +48,7 @@ class HarnessRunner:
         self._alcf_token_resolver = alcf_token_resolver
         self._clock: Callable[[], datetime] = clock or _utc_now
 
-    def run(self, *, days: int | None = None) -> Path:
+    def run(self, *, days: int | None = None, dry_run: bool = False) -> Path:
         if days is not None and days < 1:
             msg = "Lookback window in days must be at least 1."
             raise ValueError(msg)
@@ -62,7 +62,10 @@ class HarnessRunner:
         )
 
         settings = topics_config.settings
-        store = SqliteDigestStore(self._workspace_dir / "data" / "digests.sqlite3")
+        store = SqliteDigestStore(
+            self._workspace_dir / "data" / "digests.sqlite3",
+            read_only=dry_run,
+        )
         now = self._clock()
         window = settings.compute_lookback_window(
             now=now,
@@ -104,9 +107,12 @@ class HarnessRunner:
         unseen_candidates = [candidate.paper for candidate in unseen_by_id.values()]
 
         digest_date = now.date()
-        remaining_slots = max(
-            0,
-            settings.max_papers_per_digest - store.count_digest_papers(digest_date),
+        existing_digest = None if dry_run else store.find_digest(digest_date)
+        existing_papers = existing_digest.papers if existing_digest is not None else []
+        remaining_slots = (
+            settings.max_papers_per_digest
+            if dry_run
+            else max(0, settings.max_papers_per_digest - len(existing_papers))
         )
         scored_ids, selected_papers = triage_papers(
             stage_model=triage_stage,
@@ -115,6 +121,7 @@ class HarnessRunner:
             batch_size=settings.triage_batch_size,
             min_relevance_score=settings.min_relevance_score,
             limit=remaining_slots,
+            existing_digest_papers=existing_papers,
         )
 
         new_papers = [
@@ -124,11 +131,23 @@ class HarnessRunner:
                 synthesis=summarize_paper_abstract(
                     stage_model=summarizer_stage,
                     paper=selected.paper,
-                    matched_topic=selected.matched_topic,
+                    matched_topics=selected.matched_topics,
                 ),
             )
             for selected in selected_papers
         ]
+
+        if dry_run:
+            preview_digest = Digest(
+                digest_date=digest_date,
+                generated_at=now,
+                papers=sorted(new_papers, key=DigestPaper.rank_key),
+            )
+            return write_digest_html(
+                output_dir=self._workspace_dir / "output",
+                digest=preview_digest,
+                dry_run=True,
+            )
 
         scored_candidates = [
             unseen_by_id[paper_id] for paper_id in scored_ids if paper_id in unseen_by_id

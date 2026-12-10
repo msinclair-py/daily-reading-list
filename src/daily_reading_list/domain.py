@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ABSTRACT_ONLY_BASIS: Final[Literal["Abstract Only"]] = "Abstract Only"
 SynthesisBasis = Literal["Abstract Only"]
@@ -44,12 +44,13 @@ def paper_rank_key(
 class Topic(BaseModel):
     """A named research interest pairing search keywords/exclusions with natural-language intent."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     name: str = Field(min_length=1)
     intent: str = Field(min_length=1)
     keywords: list[str] = Field(min_length=1)
     exclude_keywords: list[str] = Field(default_factory=list)
+    max_papers: int | None = Field(default=None, ge=1)
 
     @property
     def has_exclusions(self) -> bool:
@@ -126,7 +127,7 @@ class PaperTriageAssessment(BaseModel):
 
     paper_id: str
     relevance_score: int = Field(ge=1, le=10)
-    matched_topic: str
+    matched_topics: list[str] = Field(default_factory=list)
     rationale: str
 
 
@@ -188,12 +189,22 @@ class DigestPaper(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     paper: Paper
-    matched_topic: str
+    matched_topics: list[str] = Field(min_length=1)
     relevance_score: int = Field(ge=1, le=10)
     triage_rationale: str
     synthesis_basis: SynthesisBasis = ABSTRACT_ONLY_BASIS
     brief: Brief
     extended_summary: ExtendedSummary
+
+    @model_validator(mode="before")
+    @classmethod
+    def _upgrade_legacy_matched_topic(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "matched_topics" not in data and "matched_topic" in data:
+            legacy = data["matched_topic"]
+            copied = {k: v for k, v in data.items() if k != "matched_topic"}
+            copied["matched_topics"] = [legacy] if isinstance(legacy, str) and legacy else []
+            return copied
+        return data
 
     @classmethod
     def from_synthesis(
@@ -205,7 +216,7 @@ class DigestPaper(BaseModel):
     ) -> DigestPaper:
         return cls(
             paper=paper,
-            matched_topic=assessment.matched_topic,
+            matched_topics=list(assessment.matched_topics),
             relevance_score=assessment.relevance_score,
             triage_rationale=assessment.rationale,
             synthesis_basis=ABSTRACT_ONLY_BASIS,

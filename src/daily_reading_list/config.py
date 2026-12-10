@@ -115,6 +115,16 @@ class TopicsConfig(BaseModel):
     settings: CurationSettings = Field(default_factory=CurationSettings)
     topics: list[Topic] = Field(min_length=1)
 
+    @model_validator(mode="after")
+    def _validate_unique_topic_names(self) -> Self:
+        seen_names: set[str] = set()
+        for topic in self.topics:
+            if topic.name in seen_names:
+                msg = f"Duplicate Topic name '{topic.name}' in topics.json."
+                raise ValueError(msg)
+            seen_names.add(topic.name)
+        return self
+
 
 class ModelProfile(BaseModel):
     """Named model endpoint profile across cloud and OpenAI-compatible inference servers."""

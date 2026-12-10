@@ -33,6 +33,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Explicit publication lookback window in days.",
     )
+    run_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Execute discovery, Triage, summarization, and preview HTML output without modifying SQLite.",
+    )
     return parser
 
 
@@ -46,7 +52,7 @@ def main(
 
     if args.command == "run":
         active_runner = runner or HarnessRunner()
-        active_runner.run(days=args.days)
+        active_runner.run(days=args.days, dry_run=args.dry_run)
         return 0
 
     return 1
