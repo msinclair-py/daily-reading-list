@@ -1,86 +1,20 @@
 from __future__ import annotations
 
-import json
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import httpx
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
-from pydantic_ai.models import Model
-from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from daily_reading_list.config import ModelProfile
 from daily_reading_list.digest_store import SqliteDigestStore
 from tests.support import (
     FIXED_NOW,
+    StubModelHarness,
     arxiv_entry,
     build_arxiv_atom_feed,
-    extract_initial_user_prompt,
     multi_source_transport,
     run_harness_cli,
     write_workspace_configs,
 )
-
-
-@dataclass
-class _StubCurationModel:
-    scores_by_title: Mapping[str, int] = field(default_factory=dict)
-    default_score: int = 8
-    triage_id_decorator: Callable[[str], str] = lambda pid: pid
-    triage_batches: list[list[dict[str, Any]]] = field(default_factory=list)
-    summarized_titles: list[str] = field(default_factory=list)
-
-    def resolve(self, _profile: ModelProfile, _api_key: str) -> Model:
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            prompt_data = json.loads(extract_initial_user_prompt(messages))
-            output_tool = info.output_tools[0]
-
-            if "candidate_papers" in prompt_data:
-                candidates: list[dict[str, Any]] = prompt_data["candidate_papers"]
-                if len(messages) == 1:
-                    self.triage_batches.append(candidates)
-                assessments = [
-                    {
-                        "paper_id": self.triage_id_decorator(item["paper_id"]),
-                        "relevance_score": self.scores_by_title.get(
-                            item["title"], self.default_score
-                        ),
-                        "matched_topic": item["candidate_topics"][0],
-                        "rationale": f"Matched {item['title']} against Topic intent.",
-                    }
-                    for item in candidates
-                ]
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart(
-                            tool_name=output_tool.name,
-                            args={"assessments": assessments},
-                        )
-                    ]
-                )
-
-            paper = prompt_data["paper"]
-            self.summarized_titles.append(paper["title"])
-            payload = {
-                "brief": {
-                    "takeaway": f"Takeaway for {paper['title']}: {paper['abstract']}"
-                },
-                "extended_summary": {
-                    "problem_and_motivation": f"Motivation for {paper['title']}.",
-                    "methodology_and_approach": "Controlled multi-source benchmark evaluation.",
-                    "key_findings": f"Findings reported in {paper['source']}.",
-                    "limitations_and_caveats": "Synthesized from Abstract Only.",
-                    "topic_relevance": f"Directly advances {prompt_data['matched_topic']['name']}.",
-                },
-            }
-            return ModelResponse(
-                parts=[ToolCallPart(tool_name=output_tool.name, args=payload)]
-            )
-
-        return FunctionModel(respond)
 
 
 def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_exclusions_and_caps(
@@ -415,8 +349,8 @@ def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_exclus
         },
     )
 
-    stub_model = _StubCurationModel()
-    assert run_harness_cli(tmp_path, transport=transport, model_resolver=stub_model.resolve) == 0
+    stub_model = StubModelHarness()
+    assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model) == 0
 
     assert len(openalex_requests) == 1
     oa_params = openalex_requests[0].url.params
@@ -505,7 +439,7 @@ def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_exclus
         run_harness_cli(
             ws_no_mailto,
             transport=transport,
-            model_resolver=_StubCurationModel().resolve,
+            stub_model=StubModelHarness(),
         )
         == 0
     )
@@ -602,14 +536,11 @@ def test_subsequent_runs_catch_up_from_last_digest_timestamp_bounded_by_max_look
         openalex=handle_openalex,
         europe_pmc=handle_epmc,
     )
-    stub_model = _StubCurationModel()
+    stub_model = StubModelHarness()
     store = SqliteDigestStore(tmp_path / "data" / "digests.sqlite3")
 
     t1 = datetime(2026, 12, 1, 14, 0, tzinfo=UTC)
-    assert (
-        run_harness_cli(tmp_path, transport=transport, model_resolver=stub_model.resolve, now=t1)
-        == 0
-    )
+    assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t1) == 0
     assert "submittedDate:[202611291400 TO 202612011400]" in arxiv_queries[-1]
     assert openalex_filters[-1] == "from_publication_date:2026-11-29,to_publication_date:2026-12-01"
     assert [p.paper.title for p in store.load_digest(t1.date()).papers] == [
@@ -617,10 +548,7 @@ def test_subsequent_runs_catch_up_from_last_digest_timestamp_bounded_by_max_look
     ]
 
     t2 = datetime(2026, 12, 5, 9, 0, tzinfo=UTC)
-    assert (
-        run_harness_cli(tmp_path, transport=transport, model_resolver=stub_model.resolve, now=t2)
-        == 0
-    )
+    assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t2) == 0
     assert "submittedDate:[202612011400 TO 202612050900]" in arxiv_queries[-1]
     assert openalex_filters[-1] == "from_publication_date:2026-12-01,to_publication_date:2026-12-05"
     assert "FIRST_PDATE:[2026-12-01 TO 2026-12-05]" in epmc_queries[-1]
@@ -631,10 +559,7 @@ def test_subsequent_runs_catch_up_from_last_digest_timestamp_bounded_by_max_look
     }
 
     t3 = datetime(2026, 12, 16, 9, 0, tzinfo=UTC)
-    assert (
-        run_harness_cli(tmp_path, transport=transport, model_resolver=stub_model.resolve, now=t3)
-        == 0
-    )
+    assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t3) == 0
     assert "submittedDate:[202612090900 TO 202612160900]" in arxiv_queries[-1]
     assert openalex_filters[-1] == "from_publication_date:2026-12-09,to_publication_date:2026-12-16"
     run3_titles = {p.paper.title for p in store.load_digest(t3.date()).papers}
@@ -645,7 +570,7 @@ def test_subsequent_runs_catch_up_from_last_digest_timestamp_bounded_by_max_look
         run_harness_cli(
             tmp_path,
             transport=transport,
-            model_resolver=stub_model.resolve,
+            stub_model=stub_model,
             argv=("run", "--days", "10"),
             now=t4,
         )
@@ -830,15 +755,15 @@ def test_same_run_deduplicates_papers_across_sources_by_doi_arxiv_id_and_title_a
     )
 
     # Also exercise mixed-case DataCite arXiv DOI decoration returned by the Triage model
-    stub_model = _StubCurationModel(
+    stub_model = StubModelHarness(
         triage_id_decorator=lambda pid: (
             f"10.48550/arXiv.{pid}v2" if pid == "2612.30002" else pid
         )
     )
-    assert run_harness_cli(tmp_path, transport=transport, model_resolver=stub_model.resolve) == 0
+    assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model) == 0
 
-    assert len(stub_model.triage_batches) == 1
-    triaged_candidates = stub_model.triage_batches[0]
+    assert len(stub_model.triage_candidate_batches) == 1
+    triaged_candidates = stub_model.triage_candidate_batches[0]
     assert len(triaged_candidates) == 3
     assert len(stub_model.summarized_titles) == 3
 
@@ -1083,30 +1008,24 @@ def test_cross_run_deduplication_suppresses_journal_publications_of_digested_pre
         },
     )
 
-    stub_model = _StubCurationModel(
+    stub_model = StubModelHarness(
         scores_by_title={"Heuristic Prompt Tuning for Flow Matching Toys": 3},
         default_score=9,
     )
     store = SqliteDigestStore(tmp_path / "data" / "digests.sqlite3")
 
     t1 = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)
-    assert (
-        run_harness_cli(tmp_path, transport=transport, model_resolver=stub_model.resolve, now=t1)
-        == 0
-    )
-    assert len(stub_model.triage_batches) == 1
-    assert len(stub_model.triage_batches[0]) == 4
+    assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t1) == 0
+    assert len(stub_model.triage_candidate_batches) == 1
+    assert len(stub_model.triage_candidate_batches[0]) == 4
     assert len(store.load_digest(t1.date()).papers) == 3
 
     state["phase"] = 2
     t2 = datetime(2026, 12, 14, 14, 0, tzinfo=UTC)
-    assert (
-        run_harness_cli(tmp_path, transport=transport, model_resolver=stub_model.resolve, now=t2)
-        == 0
-    )
+    assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t2) == 0
 
-    assert len(stub_model.triage_batches) == 2
-    assert [c["title"] for c in stub_model.triage_batches[1]] == [
+    assert len(stub_model.triage_candidate_batches) == 2
+    assert [c["title"] for c in stub_model.triage_candidate_batches[1]] == [
         "Conformal Uncertainty Calibration for Flow Matching Scaffolds"
     ]
     run2_digest = store.load_digest(t2.date())
@@ -1155,9 +1074,9 @@ def test_cross_run_deduplication_suppresses_journal_publications_of_digested_pre
         run_harness_cli(
             tmp_path,
             transport=run3_transport,
-            model_resolver=stub_model.resolve,
+            stub_model=stub_model,
             now=t3,
         )
         == 0
     )
-    assert len(stub_model.triage_batches) == 2
+    assert len(stub_model.triage_candidate_batches) == 2

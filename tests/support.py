@@ -5,16 +5,25 @@ from __future__ import annotations
 import html
 import json
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    ToolCallPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import Model
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from daily_reading_list import HarnessRunner
 from daily_reading_list.cli import main
-from daily_reading_list.config import ModelResolver
+from daily_reading_list.config import ModelProfile, ModelResolver
 
 FIXED_NOW = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)
 
@@ -69,21 +78,124 @@ def multi_source_transport(
     return httpx.MockTransport(_dispatch)
 
 
+@dataclass
+class StubModelHarness:
+    scores_by_id: Mapping[str, int] = field(default_factory=dict)
+    scores_by_title: Mapping[str, int] = field(default_factory=dict)
+    default_score: int = 8
+    first_try_invalid_topic: Mapping[str, str] = field(default_factory=dict)
+    first_try_omit_ids: set[str] = field(default_factory=set)
+    triage_id_decorator: Callable[[str], str] = lambda pid: pid
+    summary_builder: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    resolved_profiles: list[tuple[str, str, str | None, str]] = field(default_factory=list)
+    triage_batches: list[list[str]] = field(default_factory=list)
+    triage_candidate_batches: list[list[dict[str, Any]]] = field(default_factory=list)
+    triage_prompts: list[str] = field(default_factory=list)
+    triage_retries: int = 0
+    summarizer_calls: list[tuple[int, str]] = field(default_factory=list)
+    summarized_titles: list[str] = field(default_factory=list)
+
+    def _score_for(self, candidate: Mapping[str, Any]) -> int:
+        paper_id = str(candidate["paper_id"])
+        if paper_id in self.scores_by_id:
+            return self.scores_by_id[paper_id]
+        title = str(candidate["title"])
+        if title in self.scores_by_title:
+            return self.scores_by_title[title]
+        return self.default_score
+
+    def resolve(self, profile: ModelProfile, api_key: str) -> Model:
+        self.resolved_profiles.append(
+            (profile.provider, profile.model, profile.base_url, api_key)
+        )
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raw_prompt = extract_initial_user_prompt(messages)
+            prompt_data = json.loads(raw_prompt)
+            output_tool = info.output_tools[0]
+
+            if "candidate_papers" in prompt_data:
+                is_retry = len(messages) > 1
+                candidates: list[dict[str, Any]] = prompt_data["candidate_papers"]
+                if is_retry:
+                    self.triage_retries += 1
+                else:
+                    self.triage_prompts.append(raw_prompt)
+                    self.triage_batches.append([item["paper_id"] for item in candidates])
+                    self.triage_candidate_batches.append(candidates)
+
+                assessments = [
+                    {
+                        "paper_id": self.triage_id_decorator(item["paper_id"]),
+                        "relevance_score": self._score_for(item),
+                        "matched_topic": (
+                            self.first_try_invalid_topic[item["paper_id"]]
+                            if not is_retry and item["paper_id"] in self.first_try_invalid_topic
+                            else item["candidate_topics"][0]
+                        ),
+                        "rationale": f"Evaluated {item['paper_id']} against Topic intent.",
+                    }
+                    for item in candidates
+                    if is_retry or item["paper_id"] not in self.first_try_omit_ids
+                ]
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name=output_tool.name,
+                            args={"assessments": assessments},
+                        )
+                    ]
+                )
+
+            paper = prompt_data["paper"]
+            self.summarizer_calls.append((len(messages), paper["paper_id"]))
+            self.summarized_titles.append(paper["title"])
+            payload = (
+                self.summary_builder(paper)
+                if self.summary_builder is not None
+                else {
+                    "brief": {
+                        "takeaway": f"Takeaway hook for {paper['title']}: {paper['abstract']}"
+                    },
+                    "extended_summary": {
+                        "problem_and_motivation": f"Problem framing for {paper['title']}.",
+                        "methodology_and_approach": "Controlled mathematical formulation.",
+                        "key_findings": f"Findings reported in {paper['source']}.",
+                        "limitations_and_caveats": (
+                            "Synthesized from Abstract Only without full text."
+                        ),
+                        "topic_relevance": f"Advances {prompt_data['matched_topic']['name']}.",
+                    },
+                }
+            )
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name=output_tool.name, args=payload)]
+            )
+
+        return FunctionModel(respond)
+
+
 def run_harness_cli(
     workspace_dir: Path,
     *,
     transport: httpx.BaseTransport,
+    stub_model: StubModelHarness | None = None,
     model_resolver: ModelResolver | None = None,
     argv: Sequence[str] = ("run",),
     env: Mapping[str, str] | None = None,
     now: datetime = FIXED_NOW,
 ) -> int:
     effective_env = {"OPENAI_API_KEY": "sk-key"} if env is None else env
+    resolved_adapter = (
+        model_resolver
+        if model_resolver is not None
+        else (stub_model.resolve if stub_model is not None else None)
+    )
     runner = HarnessRunner(
         workspace_dir=workspace_dir,
         env=effective_env,
         http_transport=transport,
-        model_resolver=model_resolver,
+        model_resolver=resolved_adapter,
         clock=lambda: now,
     )
     return main(argv, runner=runner)
