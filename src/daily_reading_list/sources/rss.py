@@ -187,6 +187,13 @@ class RssSource:
         self._client = client
         self._feed = feed
 
+    @property
+    def name(self) -> str:
+        if self._feed.name:
+            return f"{self._feed.name} (RSS)"
+        host = urlparse(self._feed.url).hostname or self._feed.url
+        return f"RSS ({host})"
+
     def discover_papers(
         self,
         *,

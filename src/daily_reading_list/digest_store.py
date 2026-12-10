@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing
 from datetime import UTC, date, datetime
+import json
 from pathlib import Path
 import sqlite3
 from typing import TypeVar
@@ -30,10 +31,36 @@ def _hydrate_digest(digest_row: sqlite3.Row, paper_rows: Iterable[sqlite3.Row]) 
         for row in paper_rows
     ]
     papers.sort(key=DigestPaper.rank_key)
+    row_keys = set(digest_row.keys())
+    raw_warnings = (
+        str(digest_row["warnings_json"])
+        if "warnings_json" in row_keys and digest_row["warnings_json"] is not None
+        else "[]"
+    )
+    parsed_warnings = json.loads(raw_warnings)
+    warnings = (
+        [str(item) for item in parsed_warnings]
+        if isinstance(parsed_warnings, list)
+        else []
+    )
     return Digest(
         digest_date=date.fromisoformat(str(digest_row["digest_date"])),
         generated_at=datetime.fromisoformat(str(digest_row["generated_at"])),
         papers=papers,
+        warnings=warnings,
+    )
+
+
+def _digests_columns(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute("PRAGMA table_info(digests)").fetchall()
+    return {str(row["name"]) for row in rows}
+
+
+def _digest_select_columns(conn: sqlite3.Connection) -> str:
+    return (
+        "digest_date, generated_at, warnings_json"
+        if "warnings_json" in _digests_columns(conn)
+        else "digest_date, generated_at"
     )
 
 
@@ -91,7 +118,9 @@ class SqliteDigestStore:
 
                 CREATE TABLE IF NOT EXISTS digests (
                     digest_date TEXT PRIMARY KEY,
-                    generated_at TEXT NOT NULL
+                    generated_at TEXT NOT NULL,
+                    warnings_json TEXT NOT NULL DEFAULT '[]',
+                    watermark_at TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS digest_papers (
@@ -103,6 +132,13 @@ class SqliteDigestStore:
                 );
                 """
             )
+            digest_cols = _digests_columns(conn)
+            if "warnings_json" not in digest_cols:
+                conn.execute(
+                    "ALTER TABLE digests ADD COLUMN warnings_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "watermark_at" not in digest_cols:
+                conn.execute("ALTER TABLE digests ADD COLUMN watermark_at TEXT")
             existing_identities = conn.execute(
                 "SELECT 1 FROM seen_paper_identities LIMIT 1"
             ).fetchone()
@@ -150,12 +186,18 @@ class SqliteDigestStore:
         def _read(conn: sqlite3.Connection, tables: set[str]) -> datetime | None:
             if "digests" not in tables:
                 return None
-            rows = conn.execute("SELECT generated_at FROM digests").fetchall()
+            cols = _digests_columns(conn)
+            expr = (
+                "COALESCE(watermark_at, generated_at) AS effective_ts"
+                if "watermark_at" in cols
+                else "generated_at AS effective_ts"
+            )
+            rows = conn.execute(f"SELECT {expr} FROM digests").fetchall()
             if not rows:
                 return None
             timestamps: list[datetime] = []
             for row in rows:
-                parsed = datetime.fromisoformat(str(row["generated_at"]))
+                parsed = datetime.fromisoformat(str(row["effective_ts"]))
                 timestamps.append(
                     parsed.replace(tzinfo=UTC)
                     if parsed.tzinfo is None
@@ -172,6 +214,8 @@ class SqliteDigestStore:
         generated_at: datetime,
         seen_candidates: Sequence[DeduplicatedCandidate],
         new_papers: Sequence[DigestPaper],
+        warnings: Sequence[str] = (),
+        watermark_at: datetime | None = None,
     ) -> Digest:
         if self._read_only:
             msg = "Cannot persist Digest run on a read-only SqliteDigestStore."
@@ -179,6 +223,8 @@ class SqliteDigestStore:
 
         date_key = digest_date.isoformat()
         generated_iso = generated_at.isoformat()
+        watermark_iso = (watermark_at or generated_at).isoformat()
+        warnings_json = json.dumps(list(warnings))
         all_candidates = [
             *seen_candidates,
             *(
@@ -207,20 +253,26 @@ class SqliteDigestStore:
                 """,
                 identity_rows,
             )
-            if new_papers:
-                conn.execute(
-                    """
-                    INSERT INTO digests (digest_date, generated_at)
-                    VALUES (?, ?)
-                    ON CONFLICT(digest_date) DO UPDATE SET generated_at = excluded.generated_at
-                    """,
-                    (date_key, generated_iso),
-                )
-            else:
-                conn.execute(
-                    "INSERT OR IGNORE INTO digests (digest_date, generated_at) VALUES (?, ?)",
-                    (date_key, generated_iso),
-                )
+            conn.execute(
+                """
+                INSERT INTO digests (digest_date, generated_at, warnings_json, watermark_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(digest_date) DO UPDATE SET
+                    generated_at = CASE
+                        WHEN ? THEN excluded.generated_at
+                        ELSE digests.generated_at
+                    END,
+                    warnings_json = excluded.warnings_json,
+                    watermark_at = excluded.watermark_at
+                """,
+                (
+                    date_key,
+                    generated_iso,
+                    warnings_json,
+                    watermark_iso,
+                    1 if new_papers else 0,
+                ),
+            )
             conn.executemany(
                 """
                 INSERT OR IGNORE INTO digest_papers (digest_date, paper_id, payload_json)
@@ -242,10 +294,11 @@ class SqliteDigestStore:
 
     def list_digests(self) -> list[Digest]:
         def _read(conn: sqlite3.Connection, tables: set[str]) -> list[Digest]:
-            if not tables:
+            if not tables or "digests" not in tables:
                 return []
+            select_cols = _digest_select_columns(conn)
             digest_rows = conn.execute(
-                "SELECT digest_date, generated_at FROM digests ORDER BY digest_date DESC"
+                f"SELECT {select_cols} FROM digests ORDER BY digest_date DESC"
             ).fetchall()
             if not digest_rows:
                 return []
@@ -271,10 +324,11 @@ class SqliteDigestStore:
         date_key = digest_date.isoformat()
 
         def _read(conn: sqlite3.Connection, tables: set[str]) -> Digest | None:
-            if not tables:
+            if not tables or "digests" not in tables:
                 return None
+            select_cols = _digest_select_columns(conn)
             digest_rows = conn.execute(
-                "SELECT digest_date, generated_at FROM digests WHERE digest_date = ?",
+                f"SELECT {select_cols} FROM digests WHERE digest_date = ?",
                 (date_key,),
             ).fetchall()
             if not digest_rows:

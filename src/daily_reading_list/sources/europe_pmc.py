@@ -154,6 +154,10 @@ class EuropePmcSource:
     def __init__(self, client: httpx.Client) -> None:
         self._client = client
 
+    @property
+    def name(self) -> str:
+        return "Europe PMC"
+
     def discover_papers(
         self,
         *,

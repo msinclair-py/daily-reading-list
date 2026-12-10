@@ -19,6 +19,9 @@ from daily_reading_list.sources.rss import RssSource
 class Source(Protocol):
     """Uniform Source interface for discovering newly published Papers across Topics."""
 
+    @property
+    def name(self) -> str: ...
+
     def discover_papers(
         self,
         *,

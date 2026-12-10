@@ -15,7 +15,9 @@ from daily_reading_list.auth import (
     AlcfGlobusAuthConfig,
     AlcfTokenResolver,
     AuthConfig,
+    CredentialGuidance,
     EnvAuthConfig,
+    EnvAuthenticationError,
     NonBlankStr,
     resolve_alcf_globus_token,
 )
@@ -34,8 +36,10 @@ __all__ = [
     "AlcfGlobusAuthConfig",
     "AlcfTokenResolver",
     "AuthConfig",
+    "CredentialGuidance",
     "CurationSettings",
     "EnvAuthConfig",
+    "EnvAuthenticationError",
     "ModelProfile",
     "ModelResolver",
     "ModelsConfig",
@@ -178,6 +182,11 @@ class ModelProfile(BaseModel):
             profile_label=f"{self.provider}:{self.model}",
         )
 
+    def rejected_credential_guidance(self) -> CredentialGuidance | None:
+        if self.auth is None:
+            return None
+        return self.auth.rejected_credential_guidance()
+
 
 class ModelsConfig(BaseModel):
     """Root models.json configuration selecting default and per-stage model profiles."""
@@ -204,6 +213,16 @@ class ModelsConfig(BaseModel):
             raise ValueError(msg)
         return self
 
+    def stage_profile_names(self) -> tuple[str, str]:
+        return (
+            self.triage_profile or self.active_profile,
+            self.summarizer_profile or self.active_profile,
+        )
+
+    def stage_profiles(self) -> tuple[ModelProfile, ModelProfile]:
+        triage_name, summarizer_name = self.stage_profile_names()
+        return self.profiles[triage_name], self.profiles[summarizer_name]
+
     def resolve_stage_models(
         self,
         *,
@@ -212,8 +231,7 @@ class ModelsConfig(BaseModel):
         alcf_token_resolver: AlcfTokenResolver | None = None,
     ) -> tuple[ResolvedStageModel, ResolvedStageModel]:
         """Resolve runtime credentials and Models for Triage and Summarizer stages."""
-        triage_name = self.triage_profile or self.active_profile
-        summarizer_name = self.summarizer_profile or self.active_profile
+        triage_name, summarizer_name = self.stage_profile_names()
         resolved_by_name: dict[str, ResolvedStageModel] = {}
         for profile_name in (triage_name, summarizer_name):
             if profile_name not in resolved_by_name:

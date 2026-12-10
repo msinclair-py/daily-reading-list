@@ -1,0 +1,899 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+import json
+from pathlib import Path
+import stat
+import subprocess
+import sys
+from typing import Any
+
+import httpx
+import pytest
+from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.models import Model
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+from daily_reading_list import HarnessRunner
+from daily_reading_list.cli import main
+from daily_reading_list.config import AlcfAuthenticationError, ModelProfile
+from daily_reading_list.os_hooks import MacOsHooks
+from tests.support import (
+    RecordingOsHooks,
+    StubModelHarness,
+    arxiv_entry,
+    build_arxiv_atom_feed,
+    extract_initial_user_prompt,
+    multi_source_transport,
+    run_harness_cli,
+    write_workspace_configs,
+)
+
+
+def test_partial_source_outage_publishes_digest_with_degraded_source_notice_and_catches_up_next_run(
+    tmp_path: Path,
+) -> None:
+    topics: list[dict[str, Any]] = [
+        {
+            "name": "Quantum & Materials Design",
+            "intent": "Fault-tolerant quantum LDPC codes and perovskite crystal diffusion.",
+            "keywords": ["quantum LDPC", "perovskite diffusion"],
+        }
+    ]
+    write_workspace_configs(
+        tmp_path,
+        settings={
+            "initial_lookback_days": 2,
+            "rss_feeds": [
+                {
+                    "name": "Nature Chemistry",
+                    "url": "https://www.nature.com/nchem.rss",
+                }
+            ],
+        },
+        topics=topics,
+    )
+
+    day1_arxiv_xml = build_arxiv_atom_feed(
+        [
+            arxiv_entry(
+                arxiv_id_with_version="2612.91001v1",
+                title="Fault-Tolerant Quantum LDPC Lattice Surgery",
+                authors=["Niels Bohr", "Emmy Noether"],
+                published="2026-12-09T09:00:00Z",
+                summary="Demonstrates low-overhead logical gates across quantum LDPC code blocks.",
+            )
+        ]
+    )
+    recovered_openalex_payload = {
+        "results": [
+            {
+                "id": "https://openalex.org/W439991002",
+                "doi": "https://doi.org/10.1038/s41563-026-91002-1",
+                "title": "Missed Day-One Perovskite Diffusion Study",
+                "publication_date": "2026-12-08",
+                "authorships": [{"author": {"display_name": "Linus Pauling"}}],
+                "abstract_inverted_index": {
+                    "Models": [0],
+                    "perovskite": [1],
+                    "diffusion": [2],
+                    "barriers": [3],
+                    "across": [4],
+                    "grain": [5],
+                    "boundaries.": [6],
+                },
+                "primary_location": {
+                    "is_oa": False,
+                    "landing_page_url": "https://www.nature.com/articles/s41563-026-91002-1",
+                    "source": {"display_name": "Nature Materials"},
+                },
+                "open_access": {"is_oa": False, "oa_url": None},
+            }
+        ]
+    }
+
+    outage_active = {"degraded": True}
+
+    def handle_openalex(request: httpx.Request) -> httpx.Response:
+        if outage_active["degraded"]:
+            return httpx.Response(
+                503,
+                text="503 Service Unavailable: OpenAlex upstream maintenance",
+                request=request,
+            )
+        return httpx.Response(200, json=recovered_openalex_payload)
+
+    def handle_epmc(request: httpx.Request) -> httpx.Response:
+        if outage_active["degraded"]:
+            msg = "Europe PMC search timed out"
+            raise httpx.ReadTimeout(msg, request=request)
+        return httpx.Response(200, json={"resultList": {"result": []}})
+
+    def handle_rss(request: httpx.Request) -> httpx.Response:
+        if outage_active["degraded"]:
+            return httpx.Response(502, text="502 Bad Gateway", request=request)
+        empty_rss = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<rss version=\"2.0\"><channel><title>Nature Chemistry</title></channel></rss>"
+        )
+        return httpx.Response(200, text=empty_rss)
+
+    transport = multi_source_transport(
+        arxiv=lambda _req: httpx.Response(200, text=day1_arxiv_xml),
+        openalex=handle_openalex,
+        europe_pmc=handle_epmc,
+        feeds={"https://www.nature.com/nchem.rss": handle_rss},
+    )
+    stub_model = StubModelHarness()
+
+    # Day 1: OpenAlex (503), Europe PMC (timeout), and Nature Chemistry RSS (502) fail; arXiv succeeds
+    day1_now = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=transport,
+            stub_model=stub_model,
+            now=day1_now,
+        )
+        == 0
+    )
+
+    output_dir = tmp_path / "output"
+    day1_html = (output_dir / "index.html").read_text(encoding="utf-8")
+    assert day1_html == (output_dir / "2026-12-09.html").read_text(encoding="utf-8")
+    assert "Fault-Tolerant Quantum LDPC Lattice Surgery" in day1_html
+    assert 'class="partial-run-banner"' in day1_html
+    assert "OpenAlex" in day1_html
+    assert "Europe PMC" in day1_html
+    assert "Nature Chemistry" in day1_html
+
+    # Zero-token `render` from SQLite preserves the partial-run notice on the 2026-12-09 edition
+    (output_dir / "index.html").unlink()
+    (output_dir / "2026-12-09.html").unlink()
+    offline_runner = HarnessRunner(workspace_dir=tmp_path, env={})
+    assert main(("render",), runner=offline_runner) == 0
+    rerendered_day1_html = (output_dir / "2026-12-09.html").read_text(encoding="utf-8")
+    assert 'class="partial-run-banner"' in rerendered_day1_html
+    assert "OpenAlex" in rerendered_day1_html
+    assert "Europe PMC" in rerendered_day1_html
+    assert "Nature Chemistry" in rerendered_day1_html
+
+    # Day 2: Degraded Sources recover; yesterday's 2026-12-08 OpenAlex Paper is caught up without
+    # re-triaging yesterday's already-seen arXiv Paper, and today's clean Digest has no warning banner.
+    outage_active["degraded"] = False
+    day2_now = datetime(2026, 12, 10, 14, 0, tzinfo=UTC)
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=transport,
+            stub_model=stub_model,
+            now=day2_now,
+        )
+        == 0
+    )
+
+    assert stub_model.triage_batches == [
+        ["2612.91001"],
+        ["doi:10.1038/s41563-026-91002-1"],
+    ]
+    day2_html = (output_dir / "index.html").read_text(encoding="utf-8")
+    assert day2_html == (output_dir / "2026-12-10.html").read_text(encoding="utf-8")
+    assert "Missed Day-One Perovskite Diffusion Study" in day2_html
+    assert 'class="partial-run-banner"' not in day2_html
+
+
+def test_failed_paper_summarization_publishes_healthy_siblings_and_leaves_failed_paper_unseen_for_next_run(
+    tmp_path: Path,
+) -> None:
+    topics: list[dict[str, Any]] = [
+        {
+            "name": "Generative Catalysis",
+            "intent": "Equivariant flow matching for protein enzymes and quantum catalyst design.",
+            "keywords": ["equivariant flow", "quantum catalyst"],
+        }
+    ]
+    write_workspace_configs(tmp_path, topics=topics)
+
+    healthy_title = "Healthy Equivariant Flow Matching for Enzymes"
+    failing_title = "Transiently Failing Quantum Catalyst Synthesis"
+    rejected_title = "Below-Threshold Equivariant Flow Lecture Notes"
+
+    feed_xml = build_arxiv_atom_feed(
+        [
+            arxiv_entry(
+                arxiv_id_with_version="2612.92001v1",
+                title=healthy_title,
+                authors=["Ada Lovelace"],
+                published="2026-12-09T09:00:00Z",
+                summary="Applies equivariant flow matching to metalloenzyme active sites.",
+            ),
+            arxiv_entry(
+                arxiv_id_with_version="2612.92002v1",
+                title=failing_title,
+                authors=["Marie Curie", "Linus Pauling"],
+                published="2026-12-09T08:00:00Z",
+                summary="Synthesizes heterogeneous quantum catalyst surfaces via diffusion.",
+            ),
+            arxiv_entry(
+                arxiv_id_with_version="2612.92003v1",
+                title=rejected_title,
+                authors=["Undergraduate Note"],
+                published="2026-12-09T07:00:00Z",
+                summary="Introductory slides mentioning equivariant flow notation.",
+            ),
+        ]
+    )
+    # Mirror the failing Paper on OpenAlex with a DOI so all identity keys (DOI, arXiv ID, fingerprint)
+    # are tested for remaining unmarked as seen when summarization fails.
+    openalex_mirror = {
+        "results": [
+            {
+                "id": "https://openalex.org/W439992002",
+                "doi": "https://doi.org/10.1038/s41557-026-92002-9",
+                "title": failing_title,
+                "publication_date": "2026-12-09",
+                "authorships": [
+                    {"author": {"display_name": "Marie Curie"}},
+                    {"author": {"display_name": "Linus Pauling"}},
+                ],
+                "abstract_inverted_index": {
+                    "Synthesizes": [0],
+                    "quantum": [1],
+                    "catalyst": [2],
+                    "surfaces.": [3],
+                },
+                "primary_location": {
+                    "is_oa": True,
+                    "landing_page_url": "https://arxiv.org/abs/2612.92002",
+                    "source": {"display_name": "arXiv"},
+                },
+                "open_access": {"is_oa": False, "oa_url": None},
+            }
+        ]
+    }
+
+    fail_catalyst_summary = {"active": True}
+    triage_batches: list[list[str]] = []
+    summarizer_attempts: list[str] = []
+
+    def model_resolver(_profile: ModelProfile, _api_key: str) -> Model:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            prompt_data = json.loads(extract_initial_user_prompt(messages))
+            output_tool = info.output_tools[0]
+
+            if "candidate_papers" in prompt_data:
+                candidates = prompt_data["candidate_papers"]
+                if len(messages) == 1:
+                    triage_batches.append([item["paper_id"] for item in candidates])
+                scores = {"2612.92001": 9, "2612.92002": 10, "2612.92003": 3}
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name=output_tool.name,
+                            args={
+                                "assessments": [
+                                    {
+                                        "paper_id": item["paper_id"],
+                                        "relevance_score": scores[item["paper_id"]],
+                                        "matched_topics": list(item["candidate_topics"]),
+                                        "rationale": "Evaluated against Topic intent.",
+                                    }
+                                    for item in candidates
+                                ]
+                            },
+                        )
+                    ]
+                )
+
+            paper = prompt_data["paper"]
+            summarizer_attempts.append(paper["paper_id"])
+            if paper["paper_id"] == "2612.92002" and fail_catalyst_summary["active"]:
+                # Exhaust pydantic-ai output validation retries with an invalid schema payload
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name=output_tool.name,
+                            args={"brief": {"takeaway": ""}},
+                        )
+                    ]
+                )
+
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name=output_tool.name,
+                        args={
+                            "brief": {"takeaway": f"Valid takeaway for {paper['title']}."},
+                            "extended_summary": {
+                                "problem_and_motivation": "Catalytic bottleneck.",
+                                "methodology_and_approach": "Equivariant generative formulation.",
+                                "key_findings": "Improves turnover frequency.",
+                                "limitations_and_caveats": "Synthesized from Abstract Only.",
+                                "topic_relevance": "Directly advances Generative Catalysis.",
+                            },
+                        },
+                    )
+                ]
+            )
+
+        return FunctionModel(respond)
+
+    transport = multi_source_transport(
+        arxiv=lambda _req: httpx.Response(200, text=feed_xml),
+        openalex=lambda _req: httpx.Response(200, json=openalex_mirror),
+    )
+
+    # Day 1: 2612.92002 exhausts summarization validation retries while 2612.92001 succeeds
+    day1_now = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=transport,
+            model_resolver=model_resolver,
+            now=day1_now,
+        )
+        == 0
+    )
+    assert summarizer_attempts.count("2612.92002") >= 2
+
+    output_dir = tmp_path / "output"
+    day1_html = (output_dir / "index.html").read_text(encoding="utf-8")
+    assert day1_html == (output_dir / "2026-12-09.html").read_text(encoding="utf-8")
+    assert f'<h2 class="paper-title">{healthy_title}</h2>' in day1_html
+    assert f'<h2 class="paper-title">{failing_title}</h2>' not in day1_html
+    assert 'class="partial-run-banner"' in day1_html
+    assert failing_title in day1_html
+
+    # Day 2: Model recovers; 2612.92001 (healthy) and 2612.92003 (below floor) stay marked seen,
+    # while 2612.92002 remained unseen across all identity keys and is retried & published cleanly.
+    fail_catalyst_summary["active"] = False
+    day2_now = datetime(2026, 12, 10, 14, 0, tzinfo=UTC)
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=transport,
+            model_resolver=model_resolver,
+            now=day2_now,
+        )
+        == 0
+    )
+
+    assert triage_batches == [
+        ["2612.92001", "2612.92002", "2612.92003"],
+        ["2612.92002"],
+    ]
+    day2_html = (output_dir / "index.html").read_text(encoding="utf-8")
+    assert day2_html == (output_dir / "2026-12-10.html").read_text(encoding="utf-8")
+    assert f'<h2 class="paper-title">{failing_title}</h2>' in day2_html
+    assert f'<h2 class="paper-title">{healthy_title}</h2>' not in day2_html
+    assert 'class="partial-run-banner"' not in day2_html
+
+
+def test_expired_alcf_globus_auth_preserves_prior_digest_injects_banner_emits_alert_and_clears_on_recovery(
+    tmp_path: Path,
+) -> None:
+    topics: list[dict[str, Any]] = [
+        {
+            "name": "Leadership Computing Foundation Models",
+            "intent": "Scalable scientific foundation models on HPC inference clusters.",
+            "keywords": ["foundation model"],
+        }
+    ]
+    write_workspace_configs(
+        tmp_path,
+        topics=topics,
+        models_config={
+            "active_profile": "alcf-sophia-vllm",
+            "profiles": {
+                "alcf-sophia-vllm": {
+                    "provider": "openai_compatible",
+                    "model": "meta-llama/Llama-3.3-70B-Instruct",
+                    "base_url": "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
+                    "auth": {"type": "alcf_globus", "service": "inference"},
+                }
+            },
+        },
+    )
+
+    feeds_by_phase = {
+        1: build_arxiv_atom_feed(
+            [
+                arxiv_entry(
+                    arxiv_id_with_version="2612.93001v1",
+                    title="Day-One Sophia Foundation Model Scaling",
+                    authors=["Enrico Fermi"],
+                    published="2026-12-08T09:00:00Z",
+                    summary="Benchmarks distributed foundation model inference on Sophia.",
+                )
+            ]
+        ),
+        2: build_arxiv_atom_feed(
+            [
+                arxiv_entry(
+                    arxiv_id_with_version="2612.93002v1",
+                    title="Day-Two Sophia Materials Foundation Model",
+                    authors=["Maria Goeppert Mayer"],
+                    published="2026-12-09T09:00:00Z",
+                    summary="Trains a crystalline foundation model across leadership nodes.",
+                )
+            ]
+        ),
+        3: build_arxiv_atom_feed(
+            [
+                arxiv_entry(
+                    arxiv_id_with_version="2612.93003v1",
+                    title="Day-Three Post-Login Sophia Synthesis",
+                    authors=["Subrahmanyan Chandrasekhar"],
+                    published="2026-12-10T06:30:00Z",
+                    summary="Restores daily foundation model curation after Globus login.",
+                )
+            ]
+        ),
+    }
+
+    state: dict[str, Any] = {
+        "phase": 1,
+        "now": datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
+        "token_expired": False,
+    }
+
+    def alcf_resolver(service: str) -> str:
+        assert service == "inference"
+        if state["token_expired"]:
+            msg = "invalid_grant: 30-day Globus refresh session expired"
+            raise RuntimeError(msg)
+        return "valid-globus-bearer-token"
+
+    os_hooks = RecordingOsHooks(launch_agents_dir=tmp_path / "LaunchAgents")
+    stub_model = StubModelHarness()
+    runner = HarnessRunner(
+        workspace_dir=tmp_path,
+        env={},
+        http_transport=multi_source_transport(
+            arxiv=lambda _req: httpx.Response(200, text=feeds_by_phase[state["phase"]])
+        ),
+        model_resolver=stub_model.resolve,
+        alcf_token_resolver=alcf_resolver,
+        clock=lambda: state["now"],
+        os_hooks=os_hooks,
+    )
+
+    # Day 1 and Day 2 establish archived and latest good Digests
+    assert main(("run",), runner=runner) == 0
+    state["phase"] = 2
+    state["now"] = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    assert main(("run",), runner=runner) == 0
+    assert os_hooks.notifications == []
+
+    output_dir = tmp_path / "output"
+    sqlite_path = tmp_path / "data" / "digests.sqlite3"
+    sqlite_bytes_before_failure = sqlite_path.read_bytes()
+    day1_archive_bytes = (output_dir / "2026-12-08.html").read_bytes()
+    day2_archive_bytes = (output_dir / "2026-12-09.html").read_bytes()
+
+    # Day 3 (07:00 UTC): 30-day ALCF Globus session expires during unattended run
+    state["phase"] = 3
+    state["now"] = datetime(2026, 12, 10, 7, 0, tzinfo=UTC)
+    state["token_expired"] = True
+
+    with pytest.raises(AlcfAuthenticationError, match="alcf-tokens login inference"):
+        main(("run",), runner=runner)
+
+    # SQLite and all dated Digest archive pages remain byte-for-byte untouched
+    assert sqlite_path.read_bytes() == sqlite_bytes_before_failure
+    assert (output_dir / "2026-12-08.html").read_bytes() == day1_archive_bytes
+    assert (output_dir / "2026-12-09.html").read_bytes() == day2_archive_bytes
+    assert not (output_dir / "2026-12-10.html").exists()
+
+    # Main entry page preserves Day 2's Digest intact while rendering a prominent diagnostic banner
+    failed_index_html = (output_dir / "index.html").read_text(encoding="utf-8")
+    assert 'class="failure-banner"' in failed_index_html
+    assert 'role="alert"' in failed_index_html
+    assert "2026-12-10 07:00 UTC" in failed_index_html
+    assert "alcf-tokens login inference" in failed_index_html
+    assert failed_index_html.index('class="failure-banner"') < failed_index_html.index(
+        '<header class="digest-header">'
+    )
+    assert "Day-Two Sophia Materials Foundation Model" in failed_index_html
+    assert 'href="2026-12-09.html"' in failed_index_html
+    assert 'href="2026-12-08.html"' in failed_index_html
+    assert 'data-topic-filter="Leadership Computing Foundation Models"' in failed_index_html
+
+    # Native macOS desktop notification emitted via OsHooks summarizing failure and remediation
+    assert len(os_hooks.notifications) == 1
+    notif_title, notif_message = os_hooks.notifications[0]
+    assert "Daily Reading List" in notif_title
+    assert "alcf-tokens login inference" in notif_message
+
+    # Subsequent healthy run after re-authentication clears the failure banner from index.html
+    state["token_expired"] = False
+    state["now"] = datetime(2026, 12, 10, 8, 15, tzinfo=UTC)
+    assert main(("run",), runner=runner) == 0
+    assert len(os_hooks.notifications) == 1
+
+    recovered_index_html = (output_dir / "index.html").read_text(encoding="utf-8")
+    assert recovered_index_html == (output_dir / "2026-12-10.html").read_text(encoding="utf-8")
+    assert "Day-Three Post-Login Sophia Synthesis" in recovered_index_html
+    assert 'class="failure-banner"' not in recovered_index_html
+    assert "alcf-tokens login inference" not in recovered_index_html
+
+
+def test_total_source_outage_and_split_stage_auth_errors_drive_launchctl_osascript_alerts_safely(
+    tmp_path: Path,
+) -> None:
+    topics: list[dict[str, Any]] = [
+        {
+            "name": "Quantum Simulation",
+            "intent": "Tensor-network and quantum Monte Carlo simulation of strongly correlated matter.",
+            "keywords": ["tensor network"],
+        }
+    ]
+    split_models_config: dict[str, Any] = {
+        "active_profile": "openai-triage",
+        "triage_profile": "openai-triage",
+        "summarizer_profile": "alcf-summarizer",
+        "profiles": {
+            "openai-triage": {
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "auth": {"type": "env", "env_var": "OPENAI_API_KEY"},
+            },
+            "alcf-summarizer": {
+                "provider": "openai_compatible",
+                "model": "meta-llama/Llama-3.3-70B-Instruct",
+                "base_url": "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
+                "auth": {"type": "alcf_globus", "service": "inference"},
+            },
+        },
+    }
+
+    emitted_osascript_calls: list[tuple[str, ...]] = []
+    fail_osascript = {"raise_os_error": False}
+
+    def fake_osascript(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        cmd = tuple(argv)
+        emitted_osascript_calls.append(cmd)
+        if fail_osascript["raise_os_error"]:
+            msg = "WindowServer unavailable in headless SSH session"
+            raise OSError(msg)
+        return subprocess.CompletedProcess(args=list(cmd), returncode=0, stdout="", stderr="")
+
+    all_down_transport = multi_source_transport(
+        arxiv=lambda req: httpx.Response(503, text="arXiv maintenance", request=req),
+        openalex=lambda req: (_ for _ in ()).throw(
+            httpx.ConnectTimeout("OpenAlex timed out", request=req)
+        ),
+        europe_pmc=lambda req: httpx.Response(500, text="Europe PMC error", request=req),
+        feeds={
+            "https://feeds.example.org/physics.rss": lambda _req: httpx.Response(
+                200, text="<rss><broken-unclosed-xml>"
+            )
+        },
+    )
+
+    # 1. Brand-new workspace where all Sources fail: leaves SQLite uncreated, writes diagnostic
+    #    standalone index.html, and invokes `osascript` with safe `--` argv separation.
+    ws_fresh = tmp_path / "fresh_total_outage"
+    write_workspace_configs(
+        ws_fresh,
+        settings={"rss_feeds": [{"name": "Physics Feed", "url": "https://feeds.example.org/physics.rss"}]},
+        topics=topics,
+        models_config=split_models_config,
+    )
+    fresh_hooks = MacOsHooks(
+        launch_agents_dir=tmp_path / "FreshLaunchAgents",
+        domain_target="gui/501",
+        notification_runner=fake_osascript,
+    )
+    fresh_runner = HarnessRunner(
+        workspace_dir=ws_fresh,
+        env={"OPENAI_API_KEY": "sk-triage-valid"},
+        http_transport=all_down_transport,
+        model_resolver=StubModelHarness().resolve,
+        alcf_token_resolver=lambda _svc: "globus-token",
+        clock=lambda: datetime(2026, 12, 9, 7, 0, tzinfo=UTC),
+        os_hooks=fresh_hooks,
+    )
+
+    with pytest.raises(RuntimeError, match="All configured Sources failed"):
+        main(("run",), runner=fresh_runner)
+
+    assert not (ws_fresh / "data" / "digests.sqlite3").exists()
+    fresh_index_html = (ws_fresh / "output" / "index.html").read_text(encoding="utf-8")
+    assert 'class="failure-banner"' in fresh_index_html
+    assert "2026-12-09 07:00 UTC" in fresh_index_html
+    assert "arXiv" in fresh_index_html
+    assert "OpenAlex" in fresh_index_html
+    assert "Europe PMC" in fresh_index_html
+    assert "Physics Feed" in fresh_index_html
+
+    assert len(emitted_osascript_calls) == 1
+    osascript_cmd = emitted_osascript_calls[0]
+    assert osascript_cmd[0] == "osascript"
+    assert osascript_cmd[1] == "-e"
+    assert "display notification" in osascript_cmd[2]
+    assert osascript_cmd[3] == "--"
+    assert "Daily Reading List" in osascript_cmd[4]
+    assert "Sources failed" in osascript_cmd[5]
+
+    # 2. Existing workspace: consecutive total failures (all-Sources outage followed by split-stage
+    #    Summarizer HTTP 401 on ALCF vLLM) preserve Day 1 Digest, replace rather than stack banners,
+    #    attribute the 401 to the ALCF Summarizer stage (`alcf-tokens login inference`), and survive
+    #    headless osascript OSError without masking the ModelHTTPError.
+    ws_existing = tmp_path / "existing_consecutive_failures"
+    write_workspace_configs(
+        ws_existing,
+        topics=topics,
+        models_config=split_models_config,
+    )
+
+    day1_feed = build_arxiv_atom_feed(
+        [
+            arxiv_entry(
+                arxiv_id_with_version="2612.94001v1",
+                title="Day-One Fermionic Tensor Network Contraction",
+                authors=["Richard Feynman"],
+                published="2026-12-08T09:00:00Z",
+                summary="Accelerates 2D fermionic tensor network contraction on GPUs.",
+            )
+        ]
+    )
+    day2_feed = build_arxiv_atom_feed(
+        [
+            arxiv_entry(
+                arxiv_id_with_version="2612.94002v1",
+                title="Day-Two Projected Entangled Pair States",
+                authors=["Kenneth Wilson"],
+                published="2026-12-09T08:00:00Z",
+                summary="Stabilizes finite-temperature tensor network renormalization.",
+            )
+        ]
+    )
+
+    @dataclass
+    class _Mode:
+        sources_down: bool = False
+        summarizer_401: bool = False
+        now: datetime = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+
+    mode = _Mode()
+
+    def dynamic_arxiv(req: httpx.Request) -> httpx.Response:
+        if mode.sources_down:
+            return httpx.Response(503, text="arXiv 503", request=req)
+        xml = day1_feed if mode.now.day == 8 else day2_feed
+        return httpx.Response(200, text=xml)
+
+    def dynamic_openalex(req: httpx.Request) -> httpx.Response:
+        if mode.sources_down:
+            return httpx.Response(503, text="OpenAlex 503", request=req)
+        return httpx.Response(200, json={"results": []})
+
+    def dynamic_epmc(req: httpx.Request) -> httpx.Response:
+        if mode.sources_down:
+            return httpx.Response(503, text="Europe PMC 503", request=req)
+        return httpx.Response(200, json={"resultList": {"result": []}})
+
+    base_stub = StubModelHarness()
+
+    def split_stage_resolver(profile: ModelProfile, api_key: str) -> Model:
+        base_model = base_stub.resolve(profile, api_key)
+        if profile.provider != "openai_compatible":
+            return base_model
+
+        def summarizer_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if mode.summarizer_401:
+                raise ModelHTTPError(
+                    status_code=401,
+                    model_name=profile.model,
+                    body={"detail": "Globus bearer token revoked by resource server"},
+                )
+            assert isinstance(base_model, FunctionModel)
+            assert base_model.function is not None
+            result = base_model.function(messages, info)
+            assert isinstance(result, ModelResponse)
+            return result
+
+        return FunctionModel(summarizer_respond)
+
+    existing_hooks = MacOsHooks(
+        launch_agents_dir=tmp_path / "ExistingLaunchAgents",
+        domain_target="gui/501",
+        notification_runner=fake_osascript,
+    )
+    existing_runner = HarnessRunner(
+        workspace_dir=ws_existing,
+        env={"OPENAI_API_KEY": "sk-triage-valid"},
+        http_transport=multi_source_transport(
+            arxiv=dynamic_arxiv,
+            openalex=dynamic_openalex,
+            europe_pmc=dynamic_epmc,
+        ),
+        model_resolver=split_stage_resolver,
+        alcf_token_resolver=lambda _svc: "stale-cached-48h-token",
+        clock=lambda: mode.now,
+        os_hooks=existing_hooks,
+    )
+
+    assert main(("run",), runner=existing_runner) == 0
+    day1_archive_bytes = (ws_existing / "output" / "2026-12-08.html").read_bytes()
+    sqlite_bytes = (ws_existing / "data" / "digests.sqlite3").read_bytes()
+
+    # Failure A (07:00 UTC): All Sources return 503
+    mode.now = datetime(2026, 12, 9, 7, 0, tzinfo=UTC)
+    mode.sources_down = True
+    with pytest.raises(RuntimeError, match="All configured Sources failed"):
+        main(("run",), runner=existing_runner)
+
+    assert (ws_existing / "output" / "2026-12-08.html").read_bytes() == day1_archive_bytes
+    assert (ws_existing / "data" / "digests.sqlite3").read_bytes() == sqlite_bytes
+    first_fail_html = (ws_existing / "output" / "index.html").read_text(encoding="utf-8")
+    assert first_fail_html.count('class="failure-banner"') == 1
+    assert "2026-12-09 07:00 UTC" in first_fail_html
+    assert "Day-One Fermionic Tensor Network Contraction" in first_fail_html
+
+    # Failure B (09:00 UTC): Sources recover & OpenAI Triage succeeds, but ALCF Summarizer returns 401
+    # while headless osascript raises OSError.
+    mode.now = datetime(2026, 12, 9, 9, 0, tzinfo=UTC)
+    mode.sources_down = False
+    mode.summarizer_401 = True
+    fail_osascript["raise_os_error"] = True
+
+    with pytest.raises(ModelHTTPError) as http_exc:
+        main(("run",), runner=existing_runner)
+    assert http_exc.value.status_code == 401
+
+    assert (ws_existing / "output" / "2026-12-08.html").read_bytes() == day1_archive_bytes
+    assert (ws_existing / "data" / "digests.sqlite3").read_bytes() == sqlite_bytes
+    second_fail_html = (ws_existing / "output" / "index.html").read_text(encoding="utf-8")
+    assert second_fail_html.count('class="failure-banner"') == 1
+    assert "2026-12-09 09:00 UTC" in second_fail_html
+    assert "2026-12-09 07:00 UTC" not in second_fail_html
+    assert "alcf-tokens login inference" in second_fail_html
+    assert "Day-One Fermionic Tensor Network Contraction" in second_fail_html
+    assert "alcf-tokens login inference" in emitted_osascript_calls[-1][5]
+
+    # 3. Default subprocess execution path inside LaunchctlOsHooks resolves `osascript` from env PATH
+    #    with stdin=/dev/null, and degrades silently when `osascript` is absent (e.g. Linux cron).
+    fake_bin = tmp_path / "fake_osascript_bin"
+    fake_bin.mkdir()
+    captured_argv_path = tmp_path / "osascript_argv.json"
+    fake_osascript_bin = fake_bin / "osascript"
+    fake_osascript_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "assert os.read(0, 1) == b''\n"
+        f"open({str(captured_argv_path)!r}, 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    fake_osascript_bin.chmod(fake_osascript_bin.stat().st_mode | stat.S_IXUSR)
+
+    ws_subproc = tmp_path / "default_osascript_subproc"
+    write_workspace_configs(ws_subproc, topics=topics)
+    subproc_runner = HarnessRunner(
+        workspace_dir=ws_subproc,
+        env={"PATH": str(fake_bin)},  # Missing OPENAI_API_KEY triggers EnvAuthenticationError
+        http_transport=all_down_transport,
+        model_resolver=StubModelHarness().resolve,
+        clock=lambda: datetime(2026, 12, 9, 10, 0, tzinfo=UTC),
+        os_hooks=MacOsHooks(
+            launch_agents_dir=tmp_path / "SubprocLaunchAgents",
+            env={"PATH": str(fake_bin)},
+            domain_target="gui/501",
+        ),
+    )
+    with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
+        main(("run",), runner=subproc_runner)
+
+    recorded_subproc_args = json.loads(captured_argv_path.read_text(encoding="utf-8"))
+    assert recorded_subproc_args[0] == "-e"
+    assert "display notification" in recorded_subproc_args[1]
+    assert recorded_subproc_args[2] == "--"
+    assert "OPENAI_API_KEY" in recorded_subproc_args[4]
+    assert "OPENAI_API_KEY" in (ws_subproc / "output" / "index.html").read_text(encoding="utf-8")
+
+
+def test_same_day_reruns_with_zero_new_papers_update_and_clear_partial_run_warnings_and_watermark(
+    tmp_path: Path,
+) -> None:
+    topics: list[dict[str, Any]] = [
+        {
+            "name": "Catalytic Surfaces",
+            "intent": "Single-atom catalytic surfaces and oxide support diffusion.",
+            "keywords": ["single-atom catalysis"],
+        }
+    ]
+    write_workspace_configs(tmp_path, topics=topics)
+
+    morning_arxiv = build_arxiv_atom_feed(
+        [
+            arxiv_entry(
+                arxiv_id_with_version="2612.96001v1",
+                title="Morning Single-Atom Catalysis on Oxide Supports",
+                authors=["Irving Langmuir"],
+                published="2026-12-09T07:00:00Z",
+                summary="Characterizes single-atom catalysis active sites on ceria.",
+            )
+        ]
+    )
+    degrade_openalex = {"down": False}
+
+    def handle_openalex(req: httpx.Request) -> httpx.Response:
+        if degrade_openalex["down"]:
+            return httpx.Response(503, text="OpenAlex 503", request=req)
+        return httpx.Response(200, json={"results": []})
+
+    transport = multi_source_transport(
+        arxiv=lambda _req: httpx.Response(200, text=morning_arxiv),
+        openalex=handle_openalex,
+    )
+    stub_model = StubModelHarness()
+    output_dir = tmp_path / "output"
+
+    # 1. Healthy morning run publishes 1 Paper with no partial-run banner
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=transport,
+            stub_model=stub_model,
+            now=datetime(2026, 12, 9, 8, 0, tzinfo=UTC),
+        )
+        == 0
+    )
+    assert 'class="partial-run-banner"' not in (output_dir / "index.html").read_text(
+        encoding="utf-8"
+    )
+
+    # 2. Noon same-day re-run hits an OpenAlex 503 outage with zero new Papers; warning banner appears
+    degrade_openalex["down"] = True
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=transport,
+            stub_model=stub_model,
+            now=datetime(2026, 12, 9, 12, 0, tzinfo=UTC),
+        )
+        == 0
+    )
+    noon_html = (output_dir / "index.html").read_text(encoding="utf-8")
+    assert 'class="partial-run-banner"' in noon_html
+    assert "OpenAlex" in noon_html
+    assert "Morning Single-Atom Catalysis on Oxide Supports" in noon_html
+
+    # 3. Afternoon same-day recovery run with zero new Papers clears the partial-run warning banner
+    degrade_openalex["down"] = False
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=transport,
+            stub_model=stub_model,
+            now=datetime(2026, 12, 9, 15, 0, tzinfo=UTC),
+        )
+        == 0
+    )
+    afternoon_html = (output_dir / "index.html").read_text(encoding="utf-8")
+    assert 'class="partial-run-banner"' not in afternoon_html
+    assert "Morning Single-Atom Catalysis on Oxide Supports" in afternoon_html
+
+    # 4. Next-day partial-Source outage where healthy Sources return zero qualifying Papers renders
+    #    both the partial-run warning notice and an accurate partial-degradation empty state (not
+    #    claiming the run "succeeded cleanly").
+    degrade_openalex["down"] = True
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=transport,
+            stub_model=stub_model,
+            now=datetime(2026, 12, 10, 8, 0, tzinfo=UTC),
+        )
+        == 0
+    )
+    empty_partial_html = (output_dir / "index.html").read_text(encoding="utf-8")
+    assert empty_partial_html == (output_dir / "2026-12-10.html").read_text(encoding="utf-8")
+    assert 'class="partial-run-banner"' in empty_partial_html
+    assert "OpenAlex" in empty_partial_html
+    assert 'class="empty-digest"' in empty_partial_html
+    assert "succeeded cleanly" not in empty_partial_html.lower()

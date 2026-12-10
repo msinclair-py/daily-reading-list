@@ -44,6 +44,10 @@ class ArxivSource:
     def __init__(self, client: httpx.Client) -> None:
         self._client = client
 
+    @property
+    def name(self) -> str:
+        return "arXiv"
+
     def discover_papers(
         self,
         *,

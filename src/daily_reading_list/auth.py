@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Annotated, Literal
 
 import httpx
@@ -56,6 +57,29 @@ class AlcfAuthenticationError(RuntimeError):
         self.session_expired = session_expired
         self.remediation_command = f"alcf-tokens login {service}"
         super().__init__(message)
+
+
+class EnvAuthenticationError(RuntimeError):
+    """Raised when a required environment-variable API credential is missing or blank."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        env_var: str,
+        profile_label: str,
+    ) -> None:
+        self.env_var = env_var
+        self.profile_label = profile_label
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class CredentialGuidance:
+    """Actionable HTML remediation copy and desktop alert copy for rejected credentials."""
+
+    remediation: str
+    notification_message: str
 
 
 def _is_expired_globus_session(
@@ -232,8 +256,23 @@ class EnvAuthConfig(BaseModel):
                 f"Missing required environment variable '{self.env_var}' "
                 f"for model profile ({profile_label})."
             )
-            raise RuntimeError(msg)
+            raise EnvAuthenticationError(
+                msg,
+                env_var=self.env_var,
+                profile_label=profile_label,
+            )
         return value
+
+    def rejected_credential_guidance(self) -> CredentialGuidance:
+        return CredentialGuidance(
+            remediation=(
+                f"Verify environment variable `{self.env_var}` and `models.json`, "
+                "then re-run `uv run daily-reading-list run`."
+            ),
+            notification_message=(
+                f"Model endpoint rejected `{self.env_var}`. Verify credentials and re-run."
+            ),
+        )
 
 
 class AlcfGlobusAuthConfig(BaseModel):
@@ -265,6 +304,18 @@ class AlcfGlobusAuthConfig(BaseModel):
                 source_label="ALCF token resolver",
             )
         return resolve_alcf_globus_token(self.service, env=env)
+
+    def rejected_credential_guidance(self) -> CredentialGuidance:
+        command = f"alcf-tokens login {self.service}"
+        return CredentialGuidance(
+            remediation=(
+                f"Run `{command}` to refresh ALCF Globus credentials, "
+                "then re-run `uv run daily-reading-list run`."
+            ),
+            notification_message=(
+                f"Model endpoint rejected credentials. Run `{command}` and re-run."
+            ),
+        )
 
 
 AuthConfig = Annotated[

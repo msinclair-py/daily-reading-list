@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date
+from datetime import UTC, date, datetime
 import html
 import json
 from pathlib import Path
@@ -24,6 +24,25 @@ class RenderedDigestSite:
         if self.index_path is None:
             return []
         return [self.index_path, *self.dated_paths]
+
+
+@dataclass(frozen=True)
+class DiagnosticFailureBanner:
+    """Prominent diagnostic error banner rendered on index.html after a total or auth failure."""
+
+    failed_at: datetime
+    heading: str
+    summary: str
+    remediation: str
+
+
+def _format_utc_timestamp(moment: datetime) -> str:
+    utc_moment = (
+        moment.replace(tzinfo=UTC)
+        if moment.tzinfo is None
+        else moment.astimezone(UTC)
+    )
+    return utc_moment.strftime("%Y-%m-%d %H:%M UTC")
 
 
 def _format_paper_count(count: int) -> str:
@@ -255,21 +274,386 @@ def _render_topic_filter_bar(papers: Sequence[DigestPaper]) -> str:
 """
 
 
+def _render_partial_run_banner(warnings: Sequence[str]) -> str:
+    if not warnings:
+        return ""
+    items_html = "\n".join(
+        f"        <li>{html.escape(warning, quote=True)}</li>" for warning in warnings
+    )
+    return (
+        '    <div class="partial-run-banner" role="status">\n'
+        "      <strong>Partial-Run Notice</strong> &mdash; "
+        "Published from healthy Sources and Papers while transient Source or summarization errors occurred:\n"
+        '      <ul class="partial-run-list">\n'
+        f"{items_html}\n"
+        "      </ul>\n"
+        "    </div>\n"
+    )
+
+
+def _render_failure_banner(banner: DiagnosticFailureBanner | None) -> str:
+    if banner is None:
+        return ""
+    heading = html.escape(banner.heading, quote=True)
+    timestamp = html.escape(_format_utc_timestamp(banner.failed_at), quote=True)
+    summary = html.escape(banner.summary, quote=True)
+    remediation = html.escape(banner.remediation, quote=True)
+    return (
+        '    <div class="failure-banner" role="alert">\n'
+        '      <div class="failure-banner-header">\n'
+        f"        <strong>{heading}</strong>\n"
+        f'        <span class="failure-banner-timestamp">{timestamp}</span>\n'
+        "      </div>\n"
+        f'      <p class="failure-banner-summary">{summary}</p>\n'
+        f'      <p class="failure-banner-remediation"><strong>Action Required:</strong> {remediation}</p>\n'
+        "    </div>\n"
+    )
+
+
+_DIGEST_STYLESHEET_CSS = """    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #1d4ed8;
+      --accent-soft: #dbeafe;
+      --badge-bg: #fef3c7;
+      --badge-text: #92400e;
+      --score-bg: #dcfce7;
+      --score-text: #166534;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .container {
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 2.5rem 1.25rem 4rem;
+    }
+    header.digest-header {
+      margin-bottom: 2rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1.25rem;
+    }
+    header.digest-header h1 {
+      margin: 0 0 0.35rem;
+      font-size: 1.85rem;
+    }
+    .digest-subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+    .digest-list {
+      display: flex;
+      flex-direction: column;
+      gap: 1.15rem;
+    }
+    details.brief-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      overflow: hidden;
+    }
+    details.brief-card[hidden] {
+      display: none;
+    }
+    summary.brief-summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 1.35rem 1.5rem;
+    }
+    summary.brief-summary::-webkit-details-marker {
+      display: none;
+    }
+    .brief-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.65rem;
+      font-size: 0.82rem;
+    }
+    .topic-pill {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+      padding: 0.18rem 0.6rem;
+      border-radius: 999px;
+    }
+    .basis-badge {
+      background: var(--badge-bg);
+      color: var(--badge-text);
+      font-weight: 600;
+      padding: 0.18rem 0.6rem;
+      border-radius: 999px;
+    }
+    .score-badge {
+      background: var(--score-bg);
+      color: var(--score-text);
+      font-weight: 600;
+      padding: 0.18rem 0.6rem;
+      border-radius: 999px;
+    }
+    .source-meta {
+      color: var(--muted);
+      margin-left: auto;
+    }
+    .paper-title {
+      margin: 0 0 0.3rem;
+      font-size: 1.22rem;
+      line-height: 1.35;
+    }
+    .paper-authors-short {
+      margin: 0 0 0.75rem;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    .brief-takeaway {
+      margin: 0 0 0.65rem;
+      font-size: 0.98rem;
+    }
+    .expand-hint {
+      display: inline-block;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--accent);
+    }
+    details[open] .expand-hint {
+      display: none;
+    }
+    .extended-summary {
+      border-top: 1px solid var(--border);
+      padding: 1.25rem 1.5rem 1.5rem;
+      background: #fcfdff;
+    }
+    .extended-authors {
+      margin-bottom: 1rem;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+    .extended-section {
+      margin-bottom: 0.95rem;
+    }
+    .extended-section h3 {
+      margin: 0 0 0.2rem;
+      font-size: 0.92rem;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--muted);
+    }
+    .extended-section p {
+      margin: 0;
+      font-size: 0.95rem;
+    }
+    .paper-actions {
+      margin-top: 1.2rem;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+    }
+    .visit-paper-button,
+    .open-access-button,
+    .local-pdf-button {
+      display: inline-block;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.9rem;
+      padding: 0.5rem 1rem;
+      border-radius: 8px;
+    }
+    .visit-paper-button {
+      background: var(--accent);
+      color: #ffffff;
+    }
+    .open-access-button {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .local-pdf-button {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .dry-run-banner,
+    .partial-run-banner {
+      background: var(--badge-bg);
+      color: var(--badge-text);
+      border: 1px solid #fcd34d;
+      border-radius: 10px;
+      padding: 0.85rem 1.15rem;
+      margin-bottom: 1.5rem;
+      font-size: 0.92rem;
+    }
+    .partial-run-list {
+      margin: 0.45rem 0 0;
+      padding-left: 1.25rem;
+    }
+    .failure-banner {
+      background: #fef2f2;
+      color: #7f1d1d;
+      border: 2px solid #ef4444;
+      border-radius: 12px;
+      padding: 1.05rem 1.25rem;
+      margin-bottom: 1.5rem;
+      font-size: 0.94rem;
+    }
+    .failure-banner-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.5rem;
+      margin-bottom: 0.35rem;
+      font-size: 1rem;
+    }
+    .failure-banner-timestamp {
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: #991b1b;
+    }
+    .failure-banner-summary,
+    .failure-banner-remediation {
+      margin: 0.3rem 0 0;
+    }
+    nav.archive-nav {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.65rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.7rem 1rem;
+      margin-bottom: 1.5rem;
+      font-size: 0.86rem;
+    }
+    .archive-label {
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      font-size: 0.76rem;
+      color: var(--muted);
+    }
+    .archive-links {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem;
+    }
+    .archive-link {
+      display: inline-block;
+      color: var(--muted);
+      text-decoration: none;
+      font-weight: 600;
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+    }
+    .archive-link.is-active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .topic-filter-bar {
+      margin-bottom: 1.35rem;
+    }
+    .topic-filter-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+    }
+    .topic-filter-button {
+      appearance: none;
+      cursor: pointer;
+      font: inherit;
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 0.32rem 0.8rem;
+    }
+    .topic-filter-button.is-active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .topic-filter-status {
+      margin: 0.55rem 0 0;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+    .empty-digest {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 2.25rem 2rem;
+      text-align: center;
+      color: var(--muted);
+    }
+    .empty-digest h2 {
+      margin: 0 0 0.5rem;
+      font-size: 1.25rem;
+      color: var(--text);
+    }
+    .empty-digest p {
+      margin: 0;
+      font-size: 0.96rem;
+    }"""
+
+
+def _render_page_shell(
+    *,
+    page_title: str,
+    subtitle: str,
+    banners_html: str,
+    body_html: str,
+    script_html: str = "",
+) -> str:
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{page_title}</title>
+  <style>
+{_DIGEST_STYLESHEET_CSS}
+  </style>
+</head>
+<body>
+  <main class="container">
+{banners_html}    <header class="digest-header">
+      <h1>Daily Reading List Digest</h1>
+      <p class="digest-subtitle">{subtitle}</p>
+    </header>
+{body_html}
+  </main>
+{script_html}</body>
+</html>
+"""
+
+
 def render_digest_html(
     digest: Digest,
     *,
     archive_dates: Sequence[date] = (),
     dry_run: bool = False,
     local_pdf_href_for: Callable[[str], str | None] | None = None,
+    failure_banner: DiagnosticFailureBanner | None = None,
 ) -> str:
     """Render a self-contained static HTML Digest safe for direct file:// browsing."""
     date_label = html.escape(digest.digest_date.isoformat(), quote=True)
-    utc_generated = (
-        digest.generated_at.replace(tzinfo=UTC)
-        if digest.generated_at.tzinfo is None
-        else digest.generated_at.astimezone(UTC)
-    )
-    generated_label = html.escape(utc_generated.strftime("%Y-%m-%d %H:%M UTC"), quote=True)
+    generated_label = html.escape(_format_utc_timestamp(digest.generated_at), quote=True)
     count_label = _format_paper_count(len(digest.papers))
     if dry_run:
         title_prefix = "Dry-Run Preview &mdash; "
@@ -288,6 +672,8 @@ def render_digest_html(
             archive_dates=archive_dates or (digest.digest_date,),
         )
     topic_filter_html = _render_topic_filter_bar(digest.papers)
+    failure_banner_html = _render_failure_banner(failure_banner)
+    partial_run_banner_html = _render_partial_run_banner(digest.warnings)
     script_html = _TOPIC_FILTER_SCRIPT_HTML if digest.papers else ""
 
     if digest.papers:
@@ -303,301 +689,30 @@ def render_digest_html(
             for entry in digest.papers
         )
     else:
+        empty_message = (
+            f"Scheduled curation run completed with partial degradation at {generated_label} "
+            f"for the {date_label} Digest edition; healthy Sources returned no qualifying Papers "
+            "passing Triage thresholds today."
+            if digest.warnings
+            else f"Scheduled curation run succeeded cleanly at {generated_label} "
+            f"for the {date_label} Digest edition with no qualifying Papers passing Triage "
+            "thresholds today."
+        )
         cards_html = f"""      <div class="empty-digest">
         <h2>No Qualifying Papers Today</h2>
-        <p>Scheduled curation run succeeded cleanly at {generated_label} for the {date_label} Digest edition with no qualifying Papers passing Triage thresholds today.</p>
+        <p>{empty_message}</p>
       </div>"""
 
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{title_prefix}Daily Reading List Digest &mdash; {date_label}</title>
-  <style>
-    :root {{
-      --bg: #f8fafc;
-      --surface: #ffffff;
-      --border: #e2e8f0;
-      --text: #0f172a;
-      --muted: #475569;
-      --accent: #1d4ed8;
-      --accent-soft: #dbeafe;
-      --badge-bg: #fef3c7;
-      --badge-text: #92400e;
-      --score-bg: #dcfce7;
-      --score-text: #166534;
-    }}
-    * {{ box-sizing: border-box; }}
-    body {{
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.6;
-    }}
-    .container {{
-      max-width: 880px;
-      margin: 0 auto;
-      padding: 2.5rem 1.25rem 4rem;
-    }}
-    header.digest-header {{
-      margin-bottom: 2rem;
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 1.25rem;
-    }}
-    header.digest-header h1 {{
-      margin: 0 0 0.35rem;
-      font-size: 1.85rem;
-    }}
-    .digest-subtitle {{
-      margin: 0;
-      color: var(--muted);
-      font-size: 0.95rem;
-    }}
-    .digest-list {{
-      display: flex;
-      flex-direction: column;
-      gap: 1.15rem;
-    }}
-    details.brief-card {{
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-      overflow: hidden;
-    }}
-    details.brief-card[hidden] {{
-      display: none;
-    }}
-    summary.brief-summary {{
-      list-style: none;
-      cursor: pointer;
-      padding: 1.35rem 1.5rem;
-    }}
-    summary.brief-summary::-webkit-details-marker {{
-      display: none;
-    }}
-    .brief-meta {{
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 0.5rem;
-      margin-bottom: 0.65rem;
-      font-size: 0.82rem;
-    }}
-    .topic-pill {{
-      background: var(--accent-soft);
-      color: var(--accent);
-      font-weight: 600;
-      padding: 0.18rem 0.6rem;
-      border-radius: 999px;
-    }}
-    .basis-badge {{
-      background: var(--badge-bg);
-      color: var(--badge-text);
-      font-weight: 600;
-      padding: 0.18rem 0.6rem;
-      border-radius: 999px;
-    }}
-    .score-badge {{
-      background: var(--score-bg);
-      color: var(--score-text);
-      font-weight: 600;
-      padding: 0.18rem 0.6rem;
-      border-radius: 999px;
-    }}
-    .source-meta {{
-      color: var(--muted);
-      margin-left: auto;
-    }}
-    .paper-title {{
-      margin: 0 0 0.3rem;
-      font-size: 1.22rem;
-      line-height: 1.35;
-    }}
-    .paper-authors-short {{
-      margin: 0 0 0.75rem;
-      color: var(--muted);
-      font-size: 0.9rem;
-    }}
-    .brief-takeaway {{
-      margin: 0 0 0.65rem;
-      font-size: 0.98rem;
-    }}
-    .expand-hint {{
-      display: inline-block;
-      font-size: 0.82rem;
-      font-weight: 600;
-      color: var(--accent);
-    }}
-    details[open] .expand-hint {{
-      display: none;
-    }}
-    .extended-summary {{
-      border-top: 1px solid var(--border);
-      padding: 1.25rem 1.5rem 1.5rem;
-      background: #fcfdff;
-    }}
-    .extended-authors {{
-      margin-bottom: 1rem;
-      font-size: 0.9rem;
-      color: var(--muted);
-    }}
-    .extended-section {{
-      margin-bottom: 0.95rem;
-    }}
-    .extended-section h3 {{
-      margin: 0 0 0.2rem;
-      font-size: 0.92rem;
-      text-transform: uppercase;
-      letter-spacing: 0.03em;
-      color: var(--muted);
-    }}
-    .extended-section p {{
-      margin: 0;
-      font-size: 0.95rem;
-    }}
-    .paper-actions {{
-      margin-top: 1.2rem;
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.75rem;
-    }}
-    .visit-paper-button,
-    .open-access-button,
-    .local-pdf-button {{
-      display: inline-block;
-      text-decoration: none;
-      font-weight: 600;
-      font-size: 0.9rem;
-      padding: 0.5rem 1rem;
-      border-radius: 8px;
-    }}
-    .visit-paper-button {{
-      background: var(--accent);
-      color: #ffffff;
-    }}
-    .open-access-button {{
-      background: var(--accent-soft);
-      color: var(--accent);
-    }}
-    .local-pdf-button {{
-      background: var(--surface);
-      color: var(--text);
-      border: 1px solid var(--border);
-    }}
-    .dry-run-banner {{
-      background: var(--badge-bg);
-      color: var(--badge-text);
-      border: 1px solid #fcd34d;
-      border-radius: 10px;
-      padding: 0.85rem 1.15rem;
-      margin-bottom: 1.5rem;
-      font-size: 0.92rem;
-    }}
-    nav.archive-nav {{
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 0.65rem;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 0.7rem 1rem;
-      margin-bottom: 1.5rem;
-      font-size: 0.86rem;
-    }}
-    .archive-label {{
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      font-size: 0.76rem;
-      color: var(--muted);
-    }}
-    .archive-links {{
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 0.4rem;
-    }}
-    .archive-link {{
-      display: inline-block;
-      color: var(--muted);
-      text-decoration: none;
-      font-weight: 600;
-      padding: 0.2rem 0.6rem;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-    }}
-    .archive-link.is-active {{
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #ffffff;
-    }}
-    .topic-filter-bar {{
-      margin-bottom: 1.35rem;
-    }}
-    .topic-filter-controls {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.45rem;
-    }}
-    .topic-filter-button {{
-      appearance: none;
-      cursor: pointer;
-      font: inherit;
-      font-size: 0.84rem;
-      font-weight: 600;
-      color: var(--muted);
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 999px;
-      padding: 0.32rem 0.8rem;
-    }}
-    .topic-filter-button.is-active {{
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #ffffff;
-    }}
-    .topic-filter-status {{
-      margin: 0.55rem 0 0;
-      font-size: 0.84rem;
-      color: var(--muted);
-    }}
-    .empty-digest {{
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 2.25rem 2rem;
-      text-align: center;
-      color: var(--muted);
-    }}
-    .empty-digest h2 {{
-      margin: 0 0 0.5rem;
-      font-size: 1.25rem;
-      color: var(--text);
-    }}
-    .empty-digest p {{
-      margin: 0;
-      font-size: 0.96rem;
-    }}
-  </style>
-</head>
-<body>
-  <main class="container">
-{dry_run_banner_html}    <header class="digest-header">
-      <h1>Daily Reading List Digest</h1>
-      <p class="digest-subtitle">{date_label} &middot; {count_label}</p>
-    </header>
-{archive_nav_html}{topic_filter_html}    <div class="digest-list">
+    body_html = f"""{archive_nav_html}{topic_filter_html}    <div class="digest-list">
 {cards_html}
-    </div>
-  </main>
-{script_html}</body>
-</html>
-"""
+    </div>"""
+    return _render_page_shell(
+        page_title=f"{title_prefix}Daily Reading List Digest &mdash; {date_label}",
+        subtitle=f"{date_label} &middot; {count_label}",
+        banners_html=f"{failure_banner_html}{dry_run_banner_html}{partial_run_banner_html}",
+        body_html=body_html,
+        script_html=script_html,
+    )
 
 
 def _build_local_pdf_lookup(
@@ -637,6 +752,51 @@ def write_digest_site(
         if idx == 0:
             index_html_path.write_text(html_content, encoding="utf-8")
     return RenderedDigestSite(index_path=index_html_path, dated_paths=tuple(dated_paths))
+
+
+def _render_standalone_failure_html(banner: DiagnosticFailureBanner) -> str:
+    body_html = """    <div class="empty-digest">
+      <h2>Initial Curation Run Requires Attention</h2>
+      <p>No previous Digest exists in SQLite yet. Follow the remediation instructions above and re-run curation.</p>
+    </div>"""
+    return _render_page_shell(
+        page_title="Daily Reading List Digest &mdash; Run Failed",
+        subtitle="No Digest Published Yet",
+        banners_html=_render_failure_banner(banner),
+        body_html=body_html,
+    )
+
+
+def write_failure_entry_page(
+    *,
+    output_dir: Path,
+    digests: Sequence[Digest],
+    failure_banner: DiagnosticFailureBanner,
+    pdf_cache: PdfCache | None = None,
+) -> Path:
+    """Inject a diagnostic failure banner onto index.html while leaving archived Digest pages intact."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    index_html_path = output_dir / "index.html"
+    if not digests:
+        index_html_path.write_text(
+            _render_standalone_failure_html(failure_banner),
+            encoding="utf-8",
+        )
+        return index_html_path
+
+    ordered_digests = sorted(digests, key=lambda item: item.digest_date, reverse=True)
+    archive_dates = [item.digest_date for item in ordered_digests]
+    local_pdf_lookup = _build_local_pdf_lookup(pdf_cache, output_dir=output_dir)
+    index_html_path.write_text(
+        render_digest_html(
+            ordered_digests[0],
+            archive_dates=archive_dates,
+            local_pdf_href_for=local_pdf_lookup,
+            failure_banner=failure_banner,
+        ),
+        encoding="utf-8",
+    )
+    return index_html_path
 
 
 def write_dry_run_preview_html(

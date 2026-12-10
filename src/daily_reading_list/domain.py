@@ -250,3 +250,4 @@ class Digest(BaseModel):
     digest_date: date
     generated_at: datetime
     papers: list[DigestPaper]
+    warnings: list[str] = Field(default_factory=list)
