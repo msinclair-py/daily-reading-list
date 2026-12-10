@@ -25,6 +25,7 @@ from daily_reading_list.renderer import (
     write_digest_site,
     write_dry_run_preview_html,
 )
+from daily_reading_list.scheduler import LaunchdScheduler, OsHooks
 from daily_reading_list.sources import build_sources
 
 
@@ -33,7 +34,7 @@ def _utc_now() -> datetime:
 
 
 class HarnessRunner:
-    """Coordinates deterministic Source discovery, bounded LLM stages, SQLite, and HTML rendering."""
+    """Top-level execution seam for Digest curation, HTML rendering, and launchd scheduling."""
 
     def __init__(
         self,
@@ -44,6 +45,7 @@ class HarnessRunner:
         model_resolver: ModelResolver | None = None,
         alcf_token_resolver: AlcfTokenResolver | None = None,
         clock: Callable[[], datetime] | None = None,
+        os_hooks: OsHooks | None = None,
     ) -> None:
         self._workspace_dir = (workspace_dir or Path.cwd()).resolve()
         self._env: Mapping[str, str] = os.environ if env is None else env
@@ -51,6 +53,11 @@ class HarnessRunner:
         self._model_resolver: ModelResolver = model_resolver or build_default_model
         self._alcf_token_resolver = alcf_token_resolver
         self._clock: Callable[[], datetime] = clock or _utc_now
+        self.scheduler = LaunchdScheduler(
+            workspace_dir=self._workspace_dir,
+            env=self._env,
+            os_hooks=os_hooks,
+        )
 
     @property
     def _output_dir(self) -> Path:
