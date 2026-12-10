@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date
 import html
@@ -132,9 +132,10 @@ def _render_paper_card(
     takeaway = html.escape(entry.brief.takeaway, quote=True)
     canonical_url = html.escape(paper.canonical_url, quote=True)
     oa_action_html = ""
-    if paper.open_access_url and paper.open_access_url != paper.canonical_url:
-        oa_url = html.escape(paper.open_access_url, quote=True)
-        oa_label = "Open Access PDF" if _is_pdf_url(paper.open_access_url) else "Open Access"
+    distinct_oa_url = paper.distinct_open_access_url
+    if distinct_oa_url:
+        oa_url = html.escape(distinct_oa_url, quote=True)
+        oa_label = "Open Access PDF" if _is_pdf_url(distinct_oa_url) else "Open Access"
         oa_action_html = (
             f'\n            <a class="open-access-button" href="{oa_url}" '
             f'target="_blank" rel="noopener noreferrer">{oa_label}</a>'
@@ -259,8 +260,7 @@ def render_digest_html(
     *,
     archive_dates: Sequence[date] = (),
     dry_run: bool = False,
-    pdf_cache: PdfCache | None = None,
-    output_dir: Path | None = None,
+    local_pdf_href_for: Callable[[str], str | None] | None = None,
 ) -> str:
     """Render a self-contained static HTML Digest safe for direct file:// browsing."""
     date_label = html.escape(digest.digest_date.isoformat(), quote=True)
@@ -295,8 +295,8 @@ def render_digest_html(
             _render_paper_card(
                 entry,
                 local_pdf_href=(
-                    pdf_cache.relative_href_from(entry.paper.paper_id, from_dir=output_dir)
-                    if pdf_cache is not None and output_dir is not None
+                    local_pdf_href_for(entry.paper.paper_id)
+                    if local_pdf_href_for is not None
                     else None
                 ),
             )
@@ -464,36 +464,28 @@ def render_digest_html(
       flex-wrap: wrap;
       gap: 0.75rem;
     }}
-    .visit-paper-button {{
-      display: inline-block;
-      background: var(--accent);
-      color: #ffffff;
-      text-decoration: none;
-      font-weight: 600;
-      font-size: 0.9rem;
-      padding: 0.5rem 1rem;
-      border-radius: 8px;
-    }}
-    .open-access-button {{
-      display: inline-block;
-      background: var(--accent-soft);
-      color: var(--accent);
-      text-decoration: none;
-      font-weight: 600;
-      font-size: 0.9rem;
-      padding: 0.5rem 1rem;
-      border-radius: 8px;
-    }}
+    .visit-paper-button,
+    .open-access-button,
     .local-pdf-button {{
       display: inline-block;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.9rem;
+      padding: 0.5rem 1rem;
+      border-radius: 8px;
+    }}
+    .visit-paper-button {{
+      background: var(--accent);
+      color: #ffffff;
+    }}
+    .open-access-button {{
+      background: var(--accent-soft);
+      color: var(--accent);
+    }}
+    .local-pdf-button {{
       background: var(--surface);
       color: var(--text);
       border: 1px solid var(--border);
-      text-decoration: none;
-      font-weight: 600;
-      font-size: 0.9rem;
-      padding: 0.5rem 1rem;
-      border-radius: 8px;
     }}
     .dry-run-banner {{
       background: var(--badge-bg);
@@ -608,6 +600,16 @@ def render_digest_html(
 """
 
 
+def _build_local_pdf_lookup(
+    pdf_cache: PdfCache | None,
+    *,
+    output_dir: Path,
+) -> Callable[[str], str | None] | None:
+    if pdf_cache is None:
+        return None
+    return lambda paper_id: pdf_cache.relative_href_from(paper_id, from_dir=output_dir)
+
+
 def write_digest_site(
     *,
     output_dir: Path,
@@ -621,13 +623,13 @@ def write_digest_site(
     ordered_digests = sorted(digests, key=lambda item: item.digest_date, reverse=True)
     archive_dates = [item.digest_date for item in ordered_digests]
     index_html_path = output_dir / "index.html"
+    local_pdf_lookup = _build_local_pdf_lookup(pdf_cache, output_dir=output_dir)
     dated_paths: list[Path] = []
     for idx, item in enumerate(ordered_digests):
         html_content = render_digest_html(
             item,
             archive_dates=archive_dates,
-            pdf_cache=pdf_cache,
-            output_dir=output_dir,
+            local_pdf_href_for=local_pdf_lookup,
         )
         dated_path = output_dir / f"{item.digest_date.isoformat()}.html"
         dated_path.write_text(html_content, encoding="utf-8")
@@ -650,8 +652,7 @@ def write_dry_run_preview_html(
         render_digest_html(
             digest,
             dry_run=True,
-            pdf_cache=pdf_cache,
-            output_dir=output_dir,
+            local_pdf_href_for=_build_local_pdf_lookup(pdf_cache, output_dir=output_dir),
         ),
         encoding="utf-8",
     )

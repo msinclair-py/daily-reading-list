@@ -8,7 +8,13 @@ from datetime import UTC, datetime
 
 import httpx
 
-from daily_reading_list.domain import DateWindow, Paper, Topic
+from daily_reading_list.domain import (
+    DateWindow,
+    Paper,
+    Topic,
+    arxiv_html_url,
+    arxiv_pdf_url,
+)
 from daily_reading_list.sources._common import (
     collapse_whitespace,
     compute_fetch_page_size,
@@ -169,8 +175,8 @@ class ArxivSource:
                     candidate_topics=[topic.name],
                     doi=doi,
                     arxiv_id=base_id,
-                    open_access_url=f"https://arxiv.org/pdf/{base_id}",
-                    structured_url=f"https://arxiv.org/html/{base_id}",
+                    open_access_url=arxiv_pdf_url(base_id),
+                    structured_url=arxiv_html_url(base_id),
                 )
             )
 

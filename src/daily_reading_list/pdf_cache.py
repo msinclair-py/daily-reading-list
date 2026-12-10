@@ -28,15 +28,8 @@ class PdfCache:
     def __init__(self, cache_dir: Path) -> None:
         self._cache_dir = cache_dir
 
-    @property
-    def cache_dir(self) -> Path:
-        return self._cache_dir
-
     def path_for(self, paper_id: str) -> Path:
         return self._cache_dir / _pdf_filename_for_paper_id(paper_id)
-
-    def exists(self, paper_id: str) -> bool:
-        return self.path_for(paper_id).is_file()
 
     def relative_href_from(self, paper_id: str, *, from_dir: Path) -> str | None:
         target = self.path_for(paper_id)

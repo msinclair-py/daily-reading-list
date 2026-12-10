@@ -31,9 +31,36 @@ from tests.support import (
     build_arxiv_atom_feed,
     extract_brief_card_html,
     extract_initial_user_prompt,
+    multi_source_transport,
     run_harness_cli,
     write_workspace_configs,
 )
+
+
+def _uniform_triage_response(
+    prompt_data: Mapping[str, Any],
+    *,
+    output_tool_name: str,
+    low_score_ids: frozenset[str] = frozenset(),
+) -> ModelResponse:
+    return ModelResponse(
+        parts=[
+            ToolCallPart(
+                tool_name=output_tool_name,
+                args={
+                    "assessments": [
+                        {
+                            "paper_id": item["paper_id"],
+                            "relevance_score": 3 if item["paper_id"] in low_score_ids else 9,
+                            "matched_topics": list(item["candidate_topics"]),
+                            "rationale": "Evaluated against Topic intent.",
+                        }
+                        for item in prompt_data["candidate_papers"]
+                    ]
+                },
+            )
+        ]
+    )
 
 
 def test_tier1_resolves_arxiv_semantic_html_and_europe_pmc_jats_xml_with_full_text_badges_and_caveats(
@@ -62,9 +89,16 @@ def test_tier1_resolves_arxiv_semantic_html_and_europe_pmc_jats_xml_with_full_te
 
     arxiv_html = """<!DOCTYPE html>
 <html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="ar5iv.css">
+  <title>Equivariant Scaffold Transport in Torsion Space</title>
+</head>
 <body>
   <article class="ltx_document">
     <h1 class="ltx_title ltx_title_document">Equivariant Scaffold Transport in Torsion Space</h1>
+    <div class="ltx_authors">Ada Lovelace<br>Dorothy Hodgkin<img src="orcid.png" alt="orcid"></div>
     <div class="ltx_abstract">
       <h6 class="ltx_title ltx_title_abstract">Abstract</h6>
       <p class="ltx_p">Abstract-only overview of torsion-space equivariant scaffold transport.</p>
@@ -85,6 +119,10 @@ def test_tier1_resolves_arxiv_semantic_html_and_europe_pmc_jats_xml_with_full_te
       <div class="ltx_para"><p class="ltx_p">Achieves scTM 0.89 on 400-residue heterodimers and Benchmarking Caveat: untested on membrane pores.</p></div>
     </section>
     <section id="S4" class="ltx_section">
+      <h2 class="ltx_title ltx_title_section"><span class="ltx_tag ltx_tag_section">4 </span>Summary</h2>
+      <div class="ltx_para"><p class="ltx_p">Concluding summary: torsion transport unifies multi-chain protein scaffolds.</p></div>
+    </section>
+    <section id="S5" class="ltx_section">
       <h2 class="ltx_title ltx_title_section">Acknowledgments</h2>
       <div class="ltx_para"><p class="ltx_p">Supported by DOE Award DE-SC0099999-ACK-NOISE.</p></div>
     </section>
@@ -171,17 +209,8 @@ def test_tier1_resolves_arxiv_semantic_html_and_europe_pmc_jats_xml_with_full_te
 
     pdf_downloads_attempted: list[str] = []
 
-    def handle_http(request: httpx.Request) -> httpx.Response:
+    def handle_tier1_extra(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
-        if request.url.host == "export.arxiv.org":
-            return httpx.Response(200, text=arxiv_feed)
-        if request.url.host == "api.openalex.org":
-            return httpx.Response(200, json={"results": []})
-        if (
-            request.url.host == "www.ebi.ac.uk"
-            and request.url.path == "/europepmc/webservices/rest/search"
-        ):
-            return httpx.Response(200, json=epmc_search_payload)
         if url == "https://arxiv.org/html/2612.88001":
             return httpx.Response(200, text=arxiv_html, headers={"content-type": "text/html"})
         if url == "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC11888001/fullTextXML":
@@ -202,24 +231,7 @@ def test_tier1_resolves_arxiv_semantic_html_and_europe_pmc_jats_xml_with_full_te
             prompt_data = json.loads(extract_initial_user_prompt(messages))
             output_tool = info.output_tools[0]
             if "candidate_papers" in prompt_data:
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart(
-                            tool_name=output_tool.name,
-                            args={
-                                "assessments": [
-                                    {
-                                        "paper_id": item["paper_id"],
-                                        "relevance_score": 9,
-                                        "matched_topics": list(item["candidate_topics"]),
-                                        "rationale": "High relevance to structural biology.",
-                                    }
-                                    for item in prompt_data["candidate_papers"]
-                                ]
-                            },
-                        )
-                    ]
-                )
+                return _uniform_triage_response(prompt_data, output_tool_name=output_tool.name)
 
             paper = prompt_data["paper"]
             observed_summarizer_prompts[paper["paper_id"]] = prompt_data
@@ -250,7 +262,11 @@ def test_tier1_resolves_arxiv_semantic_html_and_europe_pmc_jats_xml_with_full_te
     assert (
         run_harness_cli(
             tmp_path,
-            transport=httpx.MockTransport(handle_http),
+            transport=multi_source_transport(
+                arxiv=lambda _req: httpx.Response(200, text=arxiv_feed),
+                europe_pmc=lambda _req: httpx.Response(200, json=epmc_search_payload),
+                extra=handle_tier1_extra,
+            ),
             model_resolver=model_resolver,
         )
         == 0
@@ -258,6 +274,10 @@ def test_tier1_resolves_arxiv_semantic_html_and_europe_pmc_jats_xml_with_full_te
 
     assert pdf_downloads_attempted == []
     assert not list((tmp_path / "data").rglob("*.pdf"))
+    assert len(observed_summarizer_prompts["2612.88001"]["full_text_sections"]) == 4
+    assert "Concluding summary: torsion transport unifies multi-chain protein scaffolds." in json.dumps(
+        observed_summarizer_prompts["2612.88001"]["full_text_sections"]
+    )
 
     # Trailing Acknowledgments and References were stripped from both Tier-1 payloads
     for pid in ("2612.88001", "doi:10.7554/elife.88001"):
@@ -370,7 +390,50 @@ def test_tier2_extracts_real_pymupdf_sections_without_backmatter_and_tier3_degra
             "keywords": ["topological superconductor", "lattice transport"],
         }
     ]
-    write_workspace_configs(tmp_path, topics=topics)
+    write_workspace_configs(
+        tmp_path,
+        settings={"rss_feeds": ["https://journals.example.org/prl.atom"]},
+        topics=topics,
+    )
+
+    # Unheaded letter-style PDF (no body section headings) with trailing References
+    unheaded_letter_doc: Any = pymupdf
+    letter_pdf_doc = unheaded_letter_doc.open()
+    letter_page = letter_pdf_doc.new_page(width=612, height=792)
+    letter_page.insert_text(
+        (56.0, 56.0),
+        "Quantized Thermal Hall Conductance in Unheaded Letter",
+        fontsize=15.0,
+    )
+    letter_page.insert_text(
+        (56.0, 90.0),
+        "We observe half-integer quantized thermal Hall plateau kappa_xy = 0.5 at 25 mK in clean crystals.",
+        fontsize=11.0,
+    )
+    letter_page.insert_text((56.0, 130.0), "References", fontsize=13.5)
+    letter_page.insert_text(
+        (56.0, 152.0),
+        "[1] Trailing Letter Reference Noise Zeta, Phys. Rev. Lett. 134, 010001 (2025).",
+        fontsize=10.0,
+    )
+    unheaded_letter_pdf_bytes = bytes(letter_pdf_doc.tobytes())
+    letter_pdf_doc.close()
+
+    prl_atom_feed = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>PRL Letters</title>
+  <updated>2026-12-09T12:00:00Z</updated>
+  <entry>
+    <id>https://journals.example.org/prl/abstract/10.1103/PhysRevLett.137.88106</id>
+    <title>Quantized Thermal Hall Conductance in Unheaded Letter</title>
+    <link rel="alternate" href="https://journals.example.org/prl/abstract/10.1103/PhysRevLett.137.88106"/>
+    <link rel="related" type="application/pdf" href="https://journals.example.org/prl/pdf/88106.pdf"/>
+    <published>2026-12-09T10:30:00Z</published>
+    <author><name>Subir Sachdev</name></author>
+    <summary>Letter abstract on topological superconductor lattice transport.</summary>
+  </entry>
+</feed>
+"""
 
     arxiv_pdf_bytes = _build_scientific_pdf_bytes(
         title="Majorana Vortex Lattice Transport in Iron Chalcogenides",
@@ -546,18 +609,8 @@ def test_tier2_extracts_real_pymupdf_sections_without_backmatter_and_tier3_degra
 
     full_text_requests: list[str] = []
 
-    def handle_http(request: httpx.Request) -> httpx.Response:
+    def handle_tier2_extra(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
-        if request.url.host == "export.arxiv.org":
-            return httpx.Response(200, text=arxiv_feed)
-        if request.url.host == "api.openalex.org" and request.url.path == "/works":
-            return httpx.Response(200, json=openalex_payload)
-        if (
-            request.url.host == "www.ebi.ac.uk"
-            and request.url.path == "/europepmc/webservices/rest/search"
-        ):
-            return httpx.Response(200, json={"resultList": {"result": []}})
-
         full_text_requests.append(url)
         if "88199" in url:
             raise AssertionError("Unselected low-Triage Paper must never undergo full-text fetch")
@@ -566,6 +619,7 @@ def test_tier2_extracts_real_pymupdf_sections_without_backmatter_and_tier3_degra
             "https://www.sciencedirect.com/science/article/pii/S88103",
             "https://www.science.org/doi/10.1126/science.88104",
             "https://pubs.acs.org/doi/10.1021/jacs.6c88105",
+            "https://journals.example.org/prl/abstract/10.1103/PhysRevLett.137.88106",
         }:
             raise AssertionError(f"Closed commercial landing URL must not be scraped: {url}")
 
@@ -581,6 +635,12 @@ def test_tier2_extracts_real_pymupdf_sections_without_backmatter_and_tier3_degra
             return httpx.Response(
                 200,
                 content=unpaywall_pdf_bytes,
+                headers={"content-type": "application/pdf"},
+            )
+        if url == "https://journals.example.org/prl/pdf/88106.pdf":
+            return httpx.Response(
+                200,
+                content=unheaded_letter_pdf_bytes,
                 headers={"content-type": "application/pdf"},
             )
         if url == "https://publisher.example.com/oa-redirect/88103.pdf":
@@ -611,25 +671,10 @@ def test_tier2_extracts_real_pymupdf_sections_without_backmatter_and_tier3_degra
             prompt_data = json.loads(extract_initial_user_prompt(messages))
             output_tool = info.output_tools[0]
             if "candidate_papers" in prompt_data:
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart(
-                            tool_name=output_tool.name,
-                            args={
-                                "assessments": [
-                                    {
-                                        "paper_id": item["paper_id"],
-                                        "relevance_score": (
-                                            3 if item["paper_id"] == "2612.88199" else 9
-                                        ),
-                                        "matched_topics": list(item["candidate_topics"]),
-                                        "rationale": "Evaluated against quantum materials intent.",
-                                    }
-                                    for item in prompt_data["candidate_papers"]
-                                ]
-                            },
-                        )
-                    ]
+                return _uniform_triage_response(
+                    prompt_data,
+                    output_tool_name=output_tool.name,
+                    low_score_ids=frozenset({"2612.88199"}),
                 )
 
             paper = prompt_data["paper"]
@@ -662,15 +707,24 @@ def test_tier2_extracts_real_pymupdf_sections_without_backmatter_and_tier3_degra
     assert (
         run_harness_cli(
             tmp_path,
-            transport=httpx.MockTransport(handle_http),
+            transport=multi_source_transport(
+                arxiv=lambda _req: httpx.Response(200, text=arxiv_feed),
+                openalex=lambda _req: httpx.Response(200, json=openalex_payload),
+                feeds={
+                    "https://journals.example.org/prl.atom": lambda _req: httpx.Response(
+                        200, text=prl_atom_feed
+                    )
+                },
+                extra=handle_tier2_extra,
+            ),
             model_resolver=model_resolver,
         )
         == 0
     )
 
-    # Exactly 2 valid open-access PDFs were cached on disk; paywalled HTML was never cached
+    # Exactly 3 valid open-access PDFs were cached on disk (including the unheaded letter); paywalled HTML was never cached
     cached_pdfs = sorted((tmp_path / "data").rglob("*.pdf"))
-    assert len(cached_pdfs) == 2
+    assert len(cached_pdfs) == 3
     for pdf_file in cached_pdfs:
         assert pdf_file.read_bytes().startswith(b"%PDF-")
 
@@ -682,6 +736,7 @@ def test_tier2_extracts_real_pymupdf_sections_without_backmatter_and_tier3_degra
     for full_text_id, expected_phrase in (
         ("2612.88101", "14-millikelvin SQUID interferometer"),
         ("doi:10.1038/s41563-026-88102-0", "Wigner-transport off-diagonal heat-flux"),
+        ("doi:10.1103/physrevlett.137.88106", "kappa_xy = 0.5 at 25 mK"),
     ):
         prompt_payload = observed_summarizer_prompts[full_text_id]
         assert prompt_payload["synthesis_basis"] == "Full Text"
@@ -690,6 +745,7 @@ def test_tier2_extracts_real_pymupdf_sections_without_backmatter_and_tier3_degra
         assert "PDF-ACK-NOISE" not in dumped_sections
         assert "Citation Noise Omega" not in dumped_sections
         assert "Reference Noise Sigma" not in dumped_sections
+        assert "Reference Noise Zeta" not in dumped_sections
 
     for abstract_only_id in (
         "doi:10.1016/j.cell.2026.88103",
@@ -715,6 +771,13 @@ def test_tier2_extracts_real_pymupdf_sections_without_backmatter_and_tier3_degra
     assert '<span class="basis-badge">Full Text</span>' in majorana_card
     assert "42-microsecond coherence window" in majorana_card
     assert "full text was not inspected" not in majorana_card.lower()
+
+    letter_card = extract_brief_card_html(
+        rendered_html, "Quantized Thermal Hall Conductance in Unheaded Letter"
+    )
+    assert '<span class="basis-badge">Full Text</span>' in letter_card
+    assert 'href="https://journals.example.org/prl/pdf/88106.pdf"' in letter_card
+    assert "Local PDF" in letter_card
 
     for gated_title in (
         "Paywalled Lattice Transport Across Bio-Hybrid Membranes",
@@ -757,7 +820,8 @@ def test_long_full_text_attaches_and_executes_section_tools_while_short_abstract
             (
                 '<section class="ltx_section"><h2>2. Architecture and Loss Formulation</h2>'
                 "<p>Uses a factorized Spherical Fourier-Galerkin kernel with 64 radial modes and energy-conserving skew-symmetric projection. "
-                + (" Multi-grid residual coupling stabilizes high-Reynolds rollouts." * 22)
+                + (" Multi-grid residual coupling stabilizes high-Reynolds rollouts." * 200)
+                + " Tail-marker-beyond-12k-boundary."
                 + "</p></section>"
             ),
             (
@@ -823,17 +887,8 @@ def test_long_full_text_attaches_and_executes_section_tools_while_short_abstract
         ]
     )
 
-    def handle_http(request: httpx.Request) -> httpx.Response:
+    def handle_tools_extra(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
-        if request.url.host == "export.arxiv.org":
-            return httpx.Response(200, text=arxiv_feed)
-        if request.url.host == "api.openalex.org" and request.url.path == "/works":
-            return httpx.Response(200, json={"results": []})
-        if (
-            request.url.host == "www.ebi.ac.uk"
-            and request.url.path == "/europepmc/webservices/rest/search"
-        ):
-            return httpx.Response(200, json={"resultList": {"result": []}})
         if url == "https://arxiv.org/html/2612.88201":
             return httpx.Response(200, text=long_arxiv_html, headers={"content-type": "text/html"})
         if url == "https://arxiv.org/html/2612.88202":
@@ -855,24 +910,7 @@ def test_long_full_text_attaches_and_executes_section_tools_while_short_abstract
             prompt_data = json.loads(extract_initial_user_prompt(messages))
             output_tool = info.output_tools[0]
             if "candidate_papers" in prompt_data:
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart(
-                            tool_name=output_tool.name,
-                            args={
-                                "assessments": [
-                                    {
-                                        "paper_id": item["paper_id"],
-                                        "relevance_score": 9,
-                                        "matched_topics": list(item["candidate_topics"]),
-                                        "rationale": "Matches Neural Operator PDE Solvers.",
-                                    }
-                                    for item in prompt_data["candidate_papers"]
-                                ]
-                            },
-                        )
-                    ]
-                )
+                return _uniform_triage_response(prompt_data, output_tool_name=output_tool.name)
 
             paper = prompt_data["paper"]
             pid = str(paper["paper_id"])
@@ -934,6 +972,7 @@ def test_long_full_text_attaches_and_executes_section_tools_while_short_abstract
                 arch_text = next(
                     item["content"] for item in read_outputs if "Architecture" in item["heading"]
                 )
+                assert "Tail-marker-beyond-12k-boundary." in arch_text
                 lim_text = next(
                     item["content"] for item in read_outputs if "Limitations" in item["heading"]
                 )
@@ -992,7 +1031,10 @@ def test_long_full_text_attaches_and_executes_section_tools_while_short_abstract
     assert (
         run_harness_cli(
             ws_tools,
-            transport=httpx.MockTransport(handle_http),
+            transport=multi_source_transport(
+                arxiv=lambda _req: httpx.Response(200, text=arxiv_feed),
+                extra=handle_tools_extra,
+            ),
             model_resolver=tool_capable_resolver,
         )
         == 0
@@ -1079,18 +1121,8 @@ def test_long_full_text_attaches_and_executes_section_tools_while_short_abstract
         ]
     )
 
-    def handle_very_long_http(request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
-        if request.url.host == "export.arxiv.org":
-            return httpx.Response(200, text=single_long_feed)
-        if request.url.host == "api.openalex.org" and request.url.path == "/works":
-            return httpx.Response(200, json={"results": []})
-        if (
-            request.url.host == "www.ebi.ac.uk"
-            and request.url.path == "/europepmc/webservices/rest/search"
-        ):
-            return httpx.Response(200, json={"resultList": {"result": []}})
-        if url == "https://arxiv.org/html/2612.88299":
+    def handle_very_long_extra(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://arxiv.org/html/2612.88299":
             return httpx.Response(200, text=very_long_html, headers={"content-type": "text/html"})
         return httpx.Response(404)
 
@@ -1139,7 +1171,10 @@ def test_long_full_text_attaches_and_executes_section_tools_while_short_abstract
     assert (
         run_harness_cli(
             ws_no_tools,
-            transport=httpx.MockTransport(handle_very_long_http),
+            transport=multi_source_transport(
+                arxiv=lambda _req: httpx.Response(200, text=single_long_feed),
+                extra=handle_very_long_extra,
+            ),
             model_resolver=no_tool_resolver,
             env={},
         )
@@ -1308,24 +1343,8 @@ def test_rolling_seven_day_pdf_cache_prunes_on_day_eight_and_refreshes_archived_
         ]
     )
 
-    def handle_http(request: httpx.Request) -> httpx.Response:
+    def handle_rolling_extra(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
-        if request.url.host == "export.arxiv.org":
-            if state["day"] == 4:
-                return httpx.Response(200, text=day4_arxiv)
-            if state["day"] == 8:
-                return httpx.Response(200, text=day8_arxiv)
-            return httpx.Response(200, text=build_arxiv_atom_feed([]))
-        if request.url.host == "api.openalex.org" and request.url.path == "/works":
-            if state["day"] == 1:
-                return httpx.Response(200, json=day1_openalex)
-            return httpx.Response(200, json={"results": []})
-        if (
-            request.url.host == "www.ebi.ac.uk"
-            and request.url.path == "/europepmc/webservices/rest/search"
-        ):
-            return httpx.Response(200, json={"resultList": {"result": []}})
-
         if url == "https://zenodo.org/records/88301/files/day1.pdf":
             return httpx.Response(200, content=day1_pdf, headers={"content-type": "application/pdf"})
         if url == "https://arxiv.org/pdf/2612.88304":
@@ -1335,7 +1354,21 @@ def test_rolling_seven_day_pdf_cache_prunes_on_day_eight_and_refreshes_archived_
         return httpx.Response(404)
 
     stub_model = StubModelHarness()
-    transport = httpx.MockTransport(handle_http)
+    transport = multi_source_transport(
+        arxiv=lambda _req: httpx.Response(
+            200,
+            text=(
+                day4_arxiv
+                if state["day"] == 4
+                else (day8_arxiv if state["day"] == 8 else build_arxiv_atom_feed([]))
+            ),
+        ),
+        openalex=lambda _req: httpx.Response(
+            200,
+            json=day1_openalex if state["day"] == 1 else {"results": []},
+        ),
+        extra=handle_rolling_extra,
+    )
     output_dir = tmp_path / "output"
 
     # Day 1 (2026-12-01 07:00 UTC): caches Day 1 PDF and renders Visit Full Paper + Open Access PDF + Local PDF

@@ -64,6 +64,7 @@ def multi_source_transport(
     openalex: RequestHandler | None = None,
     europe_pmc: RequestHandler | None = None,
     feeds: Mapping[str, RequestHandler] | None = None,
+    extra: RequestHandler | None = None,
 ) -> httpx.MockTransport:
     feed_handlers = dict(feeds) if feeds is not None else {}
 
@@ -86,6 +87,8 @@ def multi_source_transport(
             if europe_pmc is not None:
                 return europe_pmc(request)
             return empty_scholarly_source_response(request)
+        if extra is not None:
+            return extra(request)
         return httpx.Response(404)
 
     return httpx.MockTransport(_dispatch)

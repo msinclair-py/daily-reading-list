@@ -125,6 +125,7 @@ def _build_feed_entry(
     authors: list[str],
     doi_candidates: Sequence[str],
     arxiv_candidates: Sequence[str | None],
+    open_access_url: str | None = None,
 ) -> _ParsedFeedEntry | None:
     title = clean_scholarly_text(raw_title)
     abstract = clean_scholarly_text(raw_abstract)
@@ -166,6 +167,7 @@ def _build_feed_entry(
             candidate_topics=[],
             doi=doi,
             arxiv_id=arxiv_id,
+            open_access_url=open_access_url,
         ),
     )
 
@@ -268,9 +270,14 @@ class RssSource:
     ) -> _ParsedFeedEntry | None:
         raw_id = _find_first_text(entry, [f"{{{_ATOM_NS}}}id", "id"])
         canonical_url = ""
+        pdf_url: str | None = None
         for link_el in list(entry.findall(f"{{{_ATOM_NS}}}link")) + list(entry.findall("link")):
             href = (link_el.attrib.get("href") or "").strip()
-            if not href or (link_el.attrib.get("type") or "").lower() == "application/pdf":
+            if not href:
+                continue
+            if (link_el.attrib.get("type") or "").lower() == "application/pdf":
+                if pdf_url is None:
+                    pdf_url = href
                 continue
             rel = (link_el.attrib.get("rel") or "alternate").lower()
             if rel == "alternate" and not canonical_url:
@@ -319,6 +326,7 @@ class RssSource:
                 canonical_url,
             ),
             arxiv_candidates=(raw_id, canonical_url),
+            open_access_url=pdf_url,
         )
 
     def _parse_rss_item(
@@ -339,6 +347,13 @@ class RssSource:
         authors = _extract_cleaned_authors(
             list(item.findall(f"{{{_DC_NS}}}creator")) + list(item.findall("author"))
         )
+        pdf_url: str | None = None
+        for enclosure_el in item.findall("enclosure"):
+            enclosure_url = (enclosure_el.attrib.get("url") or "").strip()
+            enclosure_type = (enclosure_el.attrib.get("type") or "").lower()
+            if enclosure_url and enclosure_type == "application/pdf":
+                pdf_url = enclosure_url
+                break
         return _build_feed_entry(
             idx=idx,
             source_label=source_label,
@@ -368,4 +383,5 @@ class RssSource:
                 canonical_url,
             ),
             arxiv_candidates=(guid, canonical_url),
+            open_access_url=pdf_url,
         )

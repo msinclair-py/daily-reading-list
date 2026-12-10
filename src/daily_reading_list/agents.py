@@ -6,8 +6,6 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from typing import Any
-
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.usage import UsageLimits
 
@@ -19,10 +17,17 @@ from daily_reading_list.domain import (
     Paper,
     PaperSynthesis,
     PaperTriageAssessment,
+    SynthesisBasis,
     Topic,
     TriageBatchOutput,
 )
-from daily_reading_list.full_text import ExtractedFullText
+from daily_reading_list.full_text import (
+    ExtractedFullText,
+    ReadSectionNotFound,
+    ReadSectionSuccess,
+    SearchPaperResult,
+    SectionTocEntry,
+)
 from daily_reading_list.selection import SelectedPaper, select_digest_papers
 from daily_reading_list.sources import normalize_arxiv_base_id
 
@@ -242,17 +247,20 @@ def _run_tool_equipped_summarizer(
     )
 
     @agent.tool
-    def list_sections(ctx: RunContext[ExtractedFullText]) -> list[dict[str, Any]]:
+    def list_sections(ctx: RunContext[ExtractedFullText]) -> list[SectionTocEntry]:
         """List all parsed sections of the Paper with section_id, heading, and character count."""
         return ctx.deps.table_of_contents()
 
     @agent.tool
-    def read_section(ctx: RunContext[ExtractedFullText], section: str) -> dict[str, Any]:
+    def read_section(
+        ctx: RunContext[ExtractedFullText],
+        section: str,
+    ) -> ReadSectionSuccess | ReadSectionNotFound:
         """Read the full cleaned text of a specific section by section_id or heading."""
         return ctx.deps.read_section(section)
 
     @agent.tool
-    def search_paper(ctx: RunContext[ExtractedFullText], query: str) -> dict[str, Any]:
+    def search_paper(ctx: RunContext[ExtractedFullText], query: str) -> SearchPaperResult:
         """Search across all parsed sections of the Paper for a keyword or phrase."""
         return ctx.deps.search(query)
 
@@ -280,21 +288,27 @@ def summarize_paper(
     paper: Paper,
     matched_topics: Sequence[Topic],
     full_text: ExtractedFullText | None = None,
-) -> PaperSynthesis:
+) -> tuple[SynthesisBasis, PaperSynthesis]:
     """Run an isolated single-Paper pydantic-ai Summarizer invocation."""
     if full_text is None:
-        return summarize_paper_abstract(
-            stage_model=stage_model,
-            paper=paper,
-            matched_topics=matched_topics,
+        return (
+            ABSTRACT_ONLY_BASIS,
+            summarize_paper_abstract(
+                stage_model=stage_model,
+                paper=paper,
+                matched_topics=matched_topics,
+            ),
         )
 
     if full_text.exceeds_inline_threshold and stage_model.profile.supports_tools:
-        return _run_tool_equipped_summarizer(
-            stage_model=stage_model,
-            paper=paper,
-            matched_topics=matched_topics,
-            full_text=full_text,
+        return (
+            FULL_TEXT_BASIS,
+            _run_tool_equipped_summarizer(
+                stage_model=stage_model,
+                paper=paper,
+                matched_topics=matched_topics,
+                full_text=full_text,
+            ),
         )
 
     trimmed_sections, truncated = full_text.trimmed_inline_sections()
@@ -315,7 +329,7 @@ def summarize_paper(
         indent=2,
     )
     result = agent.run_sync(prompt)
-    return result.output
+    return FULL_TEXT_BASIS, result.output
 
 
 def summarize_paper_abstract(

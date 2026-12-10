@@ -18,14 +18,12 @@ from daily_reading_list.config import (
     load_topics_config,
 )
 from daily_reading_list.digest_store import SqliteDigestStore
-from daily_reading_list.domain import (
-    ABSTRACT_ONLY_BASIS,
-    FULL_TEXT_BASIS,
-    Digest,
-    DigestPaper,
-    Paper,
+from daily_reading_list.domain import Digest, DigestPaper, Paper
+from daily_reading_list.full_text import (
+    ExtractedFullText,
+    PdfSaveContext,
+    resolve_paper_full_text,
 )
-from daily_reading_list.full_text import ExtractedFullText, resolve_paper_full_text
 from daily_reading_list.identity import deduplicate_discovered_papers
 from daily_reading_list.pdf_cache import PdfCache
 from daily_reading_list.renderer import (
@@ -81,6 +79,13 @@ class HarnessRunner:
             read_only=read_only,
         )
 
+    def _open_http_client(self) -> httpx.Client:
+        return httpx.Client(
+            transport=self._http_transport,
+            headers={"User-Agent": "daily-reading-list/0.1.0"},
+            timeout=30.0,
+        )
+
     def _render_persisted_site(self, store: SqliteDigestStore) -> RenderedDigestSite:
         return write_digest_site(
             output_dir=self._output_dir,
@@ -111,11 +116,7 @@ class HarnessRunner:
         )
 
         discovered_papers: list[Paper] = []
-        with httpx.Client(
-            transport=self._http_transport,
-            headers={"User-Agent": "daily-reading-list/0.1.0"},
-            timeout=30.0,
-        ) as http_client:
+        with self._open_http_client() as http_client:
             for source in build_sources(
                 client=http_client,
                 mailto=settings.mailto,
@@ -159,32 +160,26 @@ class HarnessRunner:
 
         new_papers: list[DigestPaper] = []
         if selected_papers:
-            pdf_cache = self._pdf_cache
-            with httpx.Client(
-                transport=self._http_transport,
-                headers={"User-Agent": "daily-reading-list/0.1.0"},
-                timeout=30.0,
-            ) as full_text_client:
+            pdf_save = None if dry_run else PdfSaveContext(cache=self._pdf_cache, now=now)
+            with self._open_http_client() as full_text_client:
                 for selected in selected_papers:
                     extracted: ExtractedFullText | None = resolve_paper_full_text(
                         client=full_text_client,
                         paper=selected.paper,
-                        pdf_cache=pdf_cache,
-                        now=now,
-                        persist_pdf=not dry_run,
+                        pdf_save=pdf_save,
                     )
-                    basis = FULL_TEXT_BASIS if extracted is not None else ABSTRACT_ONLY_BASIS
+                    basis, synthesis = summarize_paper(
+                        stage_model=summarizer_stage,
+                        paper=selected.paper,
+                        matched_topics=selected.matched_topics,
+                        full_text=extracted,
+                    )
                     new_papers.append(
                         DigestPaper.from_synthesis(
                             paper=selected.paper,
                             assessment=selected.assessment,
                             synthesis_basis=basis,
-                            synthesis=summarize_paper(
-                                stage_model=summarizer_stage,
-                                paper=selected.paper,
-                                matched_topics=selected.matched_topics,
-                                full_text=extracted,
-                            ),
+                            synthesis=synthesis,
                         )
                     )
 
