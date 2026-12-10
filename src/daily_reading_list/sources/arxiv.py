@@ -169,6 +169,8 @@ class ArxivSource:
                     candidate_topics=[topic.name],
                     doi=doi,
                     arxiv_id=base_id,
+                    open_access_url=f"https://arxiv.org/pdf/{base_id}",
+                    structured_url=f"https://arxiv.org/html/{base_id}",
                 )
             )
 

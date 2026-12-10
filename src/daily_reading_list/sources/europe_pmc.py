@@ -91,6 +91,51 @@ def _extract_canonical_url(
     return None
 
 
+def _is_open_epmc_url_entry(item: Mapping[str, Any], *, is_open_access_record: bool) -> bool:
+    code = str(item.get("availabilityCode") or "").strip().upper()
+    label = str(item.get("availability") or "").strip().lower()
+    if code in {"OA", "F"} or label in {"open access", "free"}:
+        return True
+    if code == "S" or "subscription" in label:
+        return False
+    return is_open_access_record
+
+
+def _extract_epmc_full_text_urls(result: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    pmcid = str(result.get("pmcid") or "").strip().upper()
+    in_epmc = str(result.get("inEPMC") or "").strip().upper() == "Y"
+    is_oa = str(result.get("isOpenAccess") or "").strip().upper() == "Y"
+    src_code = str(result.get("source") or "").strip().upper()
+    raw_id = str(result.get("id") or "").strip()
+
+    structured_url: str | None = None
+    if pmcid and (in_epmc or is_oa):
+        structured_url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
+    elif src_code == "PPR" and in_epmc and raw_id:
+        structured_url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{raw_id}/fullTextXML"
+
+    open_access_pdf_url: str | None = None
+    url_list_wrapper = result.get("fullTextUrlList")
+    if isinstance(url_list_wrapper, Mapping):
+        entries = url_list_wrapper.get("fullTextUrl")
+        if isinstance(entries, Sequence):
+            for item in entries:
+                if not isinstance(item, Mapping):
+                    continue
+                if not _is_open_epmc_url_entry(item, is_open_access_record=is_oa):
+                    continue
+                url = str(item.get("url") or "").strip()
+                if not url:
+                    continue
+                style = str(item.get("documentStyle") or "").strip().lower()
+                if style == "pdf" and open_access_pdf_url is None:
+                    open_access_pdf_url = url
+                elif style in {"xml", "jats"} and structured_url is None:
+                    structured_url = url
+
+    return structured_url, open_access_pdf_url
+
+
 class EuropePmcSource:
     """Queries Europe PMC across PubMed, PMC, bioRxiv, and medRxiv."""
 
@@ -233,6 +278,8 @@ class EuropePmcSource:
             or ("PubMed" if src_code == "med" else "")
         )
 
+        structured_url, open_access_url = _extract_epmc_full_text_urls(result)
+
         return Paper(
             paper_id=paper_id,
             title=title,
@@ -244,4 +291,6 @@ class EuropePmcSource:
             candidate_topics=[topic.name],
             doi=doi,
             arxiv_id=arxiv_id,
+            open_access_url=open_access_url,
+            structured_url=structured_url,
         )

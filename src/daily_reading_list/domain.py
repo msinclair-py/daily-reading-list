@@ -9,7 +9,8 @@ from typing import Any, Final, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ABSTRACT_ONLY_BASIS: Final[Literal["Abstract Only"]] = "Abstract Only"
-SynthesisBasis = Literal["Abstract Only"]
+FULL_TEXT_BASIS: Final[Literal["Full Text"]] = "Full Text"
+SynthesisBasis = Literal["Full Text", "Abstract Only"]
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,7 @@ class Paper(BaseModel):
     doi: str | None = None
     arxiv_id: str | None = None
     open_access_url: str | None = None
+    structured_url: str | None = None
 
     def with_additional_topic(self, topic_name: str) -> Paper:
         if topic_name in self.candidate_topics:
@@ -101,6 +103,7 @@ class Paper(BaseModel):
                 "doi": preferred_doi,
                 "arxiv_id": self.arxiv_id or incoming.arxiv_id,
                 "open_access_url": self.open_access_url or incoming.open_access_url,
+                "structured_url": self.structured_url or incoming.structured_url,
                 "authors": self.authors if self.authors else incoming.authors,
             }
         )
@@ -108,14 +111,14 @@ class Paper(BaseModel):
     def to_triage_prompt_dict(self) -> dict[str, Any]:
         return self.model_dump(
             mode="json",
-            exclude={"canonical_url", "open_access_url"},
+            exclude={"canonical_url", "open_access_url", "structured_url"},
             exclude_none=True,
         )
 
     def to_summary_prompt_dict(self) -> dict[str, Any]:
         return self.model_dump(
             mode="json",
-            exclude={"candidate_topics"},
+            exclude={"candidate_topics", "structured_url"},
             exclude_none=True,
         )
 
@@ -213,13 +216,14 @@ class DigestPaper(BaseModel):
         paper: Paper,
         assessment: PaperTriageAssessment,
         synthesis: PaperSynthesis,
+        synthesis_basis: SynthesisBasis = ABSTRACT_ONLY_BASIS,
     ) -> DigestPaper:
         return cls(
             paper=paper,
             matched_topics=list(assessment.matched_topics),
             relevance_score=assessment.relevance_score,
             triage_rationale=assessment.rationale,
-            synthesis_basis=ABSTRACT_ONLY_BASIS,
+            synthesis_basis=synthesis_basis,
             brief=synthesis.brief,
             extended_summary=synthesis.extended_summary,
         )

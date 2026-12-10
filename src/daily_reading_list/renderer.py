@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 from daily_reading_list.domain import Digest, DigestPaper
+from daily_reading_list.pdf_cache import PdfCache
 
 
 @dataclass(frozen=True)
@@ -97,7 +98,22 @@ def format_full_authors(authors: list[str]) -> str:
     return ", ".join(authors)
 
 
-def _render_paper_card(entry: DigestPaper) -> str:
+def _is_pdf_url(url: str) -> bool:
+    lowered = url.lower().split("#", maxsplit=1)[0]
+    path_part = lowered.split("?", maxsplit=1)[0]
+    return (
+        path_part.endswith(".pdf")
+        or "/pdf/" in path_part
+        or "blobtype=pdf" in lowered
+        or "pdf=render" in lowered
+    )
+
+
+def _render_paper_card(
+    entry: DigestPaper,
+    *,
+    local_pdf_href: str | None = None,
+) -> str:
     paper = entry.paper
     ext = entry.extended_summary
     title = html.escape(paper.title, quote=True)
@@ -118,9 +134,17 @@ def _render_paper_card(entry: DigestPaper) -> str:
     oa_action_html = ""
     if paper.open_access_url and paper.open_access_url != paper.canonical_url:
         oa_url = html.escape(paper.open_access_url, quote=True)
+        oa_label = "Open Access PDF" if _is_pdf_url(paper.open_access_url) else "Open Access"
         oa_action_html = (
             f'\n            <a class="open-access-button" href="{oa_url}" '
-            'target="_blank" rel="noopener noreferrer">Open Access</a>'
+            f'target="_blank" rel="noopener noreferrer">{oa_label}</a>'
+        )
+    local_pdf_action_html = ""
+    if local_pdf_href is not None:
+        escaped_local_href = html.escape(local_pdf_href, quote=True)
+        local_pdf_action_html = (
+            f'\n            <a class="local-pdf-button" href="{escaped_local_href}" '
+            'target="_blank" rel="noopener noreferrer">Local PDF</a>'
         )
 
     problem = html.escape(ext.problem_and_motivation, quote=True)
@@ -167,7 +191,7 @@ def _render_paper_card(entry: DigestPaper) -> str:
             <p>{relevance}</p>
           </section>
           <div class="paper-actions">
-            <a class="visit-paper-button" href="{canonical_url}" target="_blank" rel="noopener noreferrer">Visit Full Paper</a>{oa_action_html}
+            <a class="visit-paper-button" href="{canonical_url}" target="_blank" rel="noopener noreferrer">Visit Full Paper</a>{oa_action_html}{local_pdf_action_html}
           </div>
         </div>
       </details>"""
@@ -235,6 +259,8 @@ def render_digest_html(
     *,
     archive_dates: Sequence[date] = (),
     dry_run: bool = False,
+    pdf_cache: PdfCache | None = None,
+    output_dir: Path | None = None,
 ) -> str:
     """Render a self-contained static HTML Digest safe for direct file:// browsing."""
     date_label = html.escape(digest.digest_date.isoformat(), quote=True)
@@ -265,7 +291,17 @@ def render_digest_html(
     script_html = _TOPIC_FILTER_SCRIPT_HTML if digest.papers else ""
 
     if digest.papers:
-        cards_html = "\n".join(_render_paper_card(entry) for entry in digest.papers)
+        cards_html = "\n".join(
+            _render_paper_card(
+                entry,
+                local_pdf_href=(
+                    pdf_cache.relative_href_from(entry.paper.paper_id, from_dir=output_dir)
+                    if pdf_cache is not None and output_dir is not None
+                    else None
+                ),
+            )
+            for entry in digest.papers
+        )
     else:
         cards_html = f"""      <div class="empty-digest">
         <h2>No Qualifying Papers Today</h2>
@@ -425,6 +461,7 @@ def render_digest_html(
     .paper-actions {{
       margin-top: 1.2rem;
       display: flex;
+      flex-wrap: wrap;
       gap: 0.75rem;
     }}
     .visit-paper-button {{
@@ -441,6 +478,17 @@ def render_digest_html(
       display: inline-block;
       background: var(--accent-soft);
       color: var(--accent);
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.9rem;
+      padding: 0.5rem 1rem;
+      border-radius: 8px;
+    }}
+    .local-pdf-button {{
+      display: inline-block;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
       text-decoration: none;
       font-weight: 600;
       font-size: 0.9rem;
@@ -560,7 +608,12 @@ def render_digest_html(
 """
 
 
-def write_digest_site(*, output_dir: Path, digests: Sequence[Digest]) -> RenderedDigestSite:
+def write_digest_site(
+    *,
+    output_dir: Path,
+    digests: Sequence[Digest],
+    pdf_cache: PdfCache | None = None,
+) -> RenderedDigestSite:
     """Render all dated Digest HTML pages and update index.html to the latest dated Digest."""
     if not digests:
         return RenderedDigestSite(index_path=None, dated_paths=())
@@ -570,7 +623,12 @@ def write_digest_site(*, output_dir: Path, digests: Sequence[Digest]) -> Rendere
     index_html_path = output_dir / "index.html"
     dated_paths: list[Path] = []
     for idx, item in enumerate(ordered_digests):
-        html_content = render_digest_html(item, archive_dates=archive_dates)
+        html_content = render_digest_html(
+            item,
+            archive_dates=archive_dates,
+            pdf_cache=pdf_cache,
+            output_dir=output_dir,
+        )
         dated_path = output_dir / f"{item.digest_date.isoformat()}.html"
         dated_path.write_text(html_content, encoding="utf-8")
         dated_paths.append(dated_path)
@@ -579,12 +637,22 @@ def write_digest_site(*, output_dir: Path, digests: Sequence[Digest]) -> Rendere
     return RenderedDigestSite(index_path=index_html_path, dated_paths=tuple(dated_paths))
 
 
-def write_dry_run_preview_html(*, output_dir: Path, digest: Digest) -> Path:
+def write_dry_run_preview_html(
+    *,
+    output_dir: Path,
+    digest: Digest,
+    pdf_cache: PdfCache | None = None,
+) -> Path:
     """Write an isolated dry-run.html preview without modifying published Digest HTML files."""
     output_dir.mkdir(parents=True, exist_ok=True)
     preview_html_path = output_dir / "dry-run.html"
     preview_html_path.write_text(
-        render_digest_html(digest, dry_run=True),
+        render_digest_html(
+            digest,
+            dry_run=True,
+            pdf_cache=pdf_cache,
+            output_dir=output_dir,
+        ),
         encoding="utf-8",
     )
     return preview_html_path

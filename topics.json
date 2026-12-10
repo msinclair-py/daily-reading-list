@@ -6,6 +6,7 @@
     "triage_batch_size": 18,
     "initial_lookback_days": 2,
     "max_lookback_days": 7,
+    "pdf_retention_days": 7,
     "mailto": null,
     "rss_feeds": []
   },
