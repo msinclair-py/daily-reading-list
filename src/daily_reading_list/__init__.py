@@ -12,6 +12,7 @@ from daily_reading_list.scheduler import (
     LaunchctlOsHooks,
     OsHooks,
     ScheduleStatus,
+    ScheduleTime,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "LaunchctlOsHooks",
     "OsHooks",
     "ScheduleStatus",
+    "ScheduleTime",
 ]

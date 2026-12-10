@@ -7,9 +7,8 @@ from collections.abc import Sequence
 
 from daily_reading_list.harness import HarnessRunner
 from daily_reading_list.scheduler import (
-    DEFAULT_SCHEDULE_HOUR,
-    DEFAULT_SCHEDULE_MINUTE,
-    parse_schedule_time,
+    DEFAULT_SCHEDULE_TIME,
+    ScheduleTime,
 )
 
 
@@ -21,9 +20,9 @@ def _positive_days(raw: str) -> int:
     return value
 
 
-def _schedule_clock(raw: str) -> tuple[int, int]:
+def _parse_cli_schedule_time(raw: str) -> ScheduleTime:
     try:
-        return parse_schedule_time(raw)
+        return ScheduleTime.parse(raw)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
@@ -72,8 +71,8 @@ def _build_parser() -> argparse.ArgumentParser:
     install_parser.add_argument(
         "--time",
         dest="schedule_time",
-        type=_schedule_clock,
-        default=(DEFAULT_SCHEDULE_HOUR, DEFAULT_SCHEDULE_MINUTE),
+        type=_parse_cli_schedule_time,
+        default=DEFAULT_SCHEDULE_TIME,
         metavar="HH:MM",
         help="Daily local run time in 24-hour HH:MM format (default: 07:00).",
     )
@@ -105,8 +104,7 @@ def main(
         return 0
     if args.command == "schedule":
         if args.schedule_command == "install":
-            hour, minute = args.schedule_time
-            status = active_runner.install_schedule(hour=hour, minute=minute)
+            status = active_runner.install_schedule(schedule_time=args.schedule_time)
         elif args.schedule_command == "status":
             status = active_runner.schedule_status()
         elif args.schedule_command == "uninstall":

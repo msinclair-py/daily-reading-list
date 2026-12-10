@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import contextlib
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -11,12 +12,11 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import Any, Final, Protocol
 import xml.parsers.expat
 
 LAUNCHD_LABEL: Final[str] = "com.daily-reading-list.agent"
-DEFAULT_SCHEDULE_HOUR: Final[int] = 7
-DEFAULT_SCHEDULE_MINUTE: Final[int] = 0
 _TIME_OF_DAY_PATTERN: Final[re.Pattern[str]] = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 _STANDARD_MACOS_BIN_DIRS: Final[tuple[str, ...]] = (
     "/opt/homebrew/bin",
@@ -26,6 +26,42 @@ _STANDARD_MACOS_BIN_DIRS: Final[tuple[str, ...]] = (
     "/usr/sbin",
     "/sbin",
 )
+_BOOTOUT_POLL_ATTEMPTS: Final[int] = 20
+_BOOTOUT_POLL_SECONDS: Final[float] = 0.05
+
+
+@dataclass(frozen=True)
+class ScheduleTime:
+    """Validated 24-hour local daily run time (HH:MM) for launchd StartCalendarInterval."""
+
+    hour: int = 7
+    minute: int = 0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.hour, bool) or not (0 <= self.hour <= 23):
+            msg = "Schedule hour must be an integer between 0 and 23."
+            raise ValueError(msg)
+        if isinstance(self.minute, bool) or not (0 <= self.minute <= 59):
+            msg = "Schedule minute must be an integer between 0 and 59."
+            raise ValueError(msg)
+
+    @classmethod
+    def parse(cls, raw: str) -> ScheduleTime:
+        """Parse a 24-hour HH:MM (or H:MM) local schedule string."""
+        match = _TIME_OF_DAY_PATTERN.match(raw)
+        if match is None:
+            msg = f"Invalid schedule time '{raw}'; expected 24-hour HH:MM between 00:00 and 23:59."
+            raise ValueError(msg)
+        return cls(hour=int(match.group(1)), minute=int(match.group(2)))
+
+    def to_calendar_interval(self) -> dict[str, int]:
+        return {"Hour": self.hour, "Minute": self.minute}
+
+    def __str__(self) -> str:
+        return f"{self.hour:02d}:{self.minute:02d}"
+
+
+DEFAULT_SCHEDULE_TIME: Final[ScheduleTime] = ScheduleTime(7, 0)
 
 
 class OsHooks(Protocol):
@@ -44,10 +80,13 @@ class OsHooks(Protocol):
 LaunchctlRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
 
+def _resolve_home_dir(env: Mapping[str, str] | None = None) -> Path:
+    configured_home = env.get("HOME", "").strip() if env is not None else ""
+    return Path(configured_home).expanduser() if configured_home else Path.home()
+
+
 def _default_launch_agents_dir(env: Mapping[str, str] | None = None) -> Path:
-    configured_home = (env.get("HOME", "").strip() if env is not None else "")
-    home_dir = Path(configured_home).expanduser() if configured_home else Path.home()
-    return home_dir / "Library" / "LaunchAgents"
+    return _resolve_home_dir(env) / "Library" / "LaunchAgents"
 
 
 def _default_launchctl_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -96,6 +135,7 @@ class LaunchctlOsHooks:
         env: Mapping[str, str] | None = None,
         domain_target: str | None = None,
         launchctl_runner: LaunchctlRunner | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._launch_agents_dir = (
             launch_agents_dir
@@ -104,6 +144,7 @@ class LaunchctlOsHooks:
         )
         self._domain_target = domain_target or f"gui/{os.getuid()}"
         self._run_launchctl: LaunchctlRunner = launchctl_runner or _default_launchctl_runner
+        self._sleep = sleep_fn
 
     @property
     def launch_agents_dir(self) -> Path:
@@ -119,11 +160,22 @@ class LaunchctlOsHooks:
             raise RuntimeError(msg)
 
     def launchd_unload(self, *, label: str) -> None:
+        if not self.launchd_is_loaded(label=label):
+            return
         completed = self._run_launchctl(
             ("launchctl", "bootout", f"{self._domain_target}/{label}")
         )
-        if completed.returncode in (0, 36) or _is_not_loaded_launchctl_result(completed):
+        if completed.returncode == 0 or _is_not_loaded_launchctl_result(completed):
             return
+        if completed.returncode == 36:
+            for _ in range(_BOOTOUT_POLL_ATTEMPTS):
+                if not self.launchd_is_loaded(label=label):
+                    return
+                self._sleep(_BOOTOUT_POLL_SECONDS)
+            if not self.launchd_is_loaded(label=label):
+                return
+            msg = f"Timed out waiting for launchd agent '{label}' teardown to complete."
+            raise RuntimeError(msg)
         msg = f"Failed to unload launchd agent '{label}' ({_format_launchctl_failure(completed)})."
         raise RuntimeError(msg)
 
@@ -147,21 +199,18 @@ class ScheduleStatus:
     plist_path: Path
     installed: bool
     loaded: bool
-    hour: int | None = None
-    minute: int | None = None
+    schedule_time: ScheduleTime | None = None
 
     @property
     def scheduled_time(self) -> str | None:
-        if self.hour is None or self.minute is None:
-            return None
-        return f"{self.hour:02d}:{self.minute:02d}"
+        return str(self.schedule_time) if self.schedule_time is not None else None
 
     def format_summary(self) -> str:
         install_state = "installed" if self.installed else "not installed"
         load_state = "loaded" if self.loaded else "not loaded"
         time_display = (
-            f"{self.scheduled_time} local time"
-            if self.scheduled_time is not None
+            f"{self.schedule_time} local time"
+            if self.schedule_time is not None
             else "not configured"
         )
         return "\n".join(
@@ -175,21 +224,30 @@ class ScheduleStatus:
 
 
 def _resolve_uv_and_path(env: Mapping[str, str]) -> tuple[str, str]:
-    configured_path = env["PATH"] if "PATH" in env else os.environ.get("PATH", "")
-    found_uv = shutil.which("uv", path=configured_path or None)
-    uv_executable = os.path.abspath(found_uv) if found_uv is not None else "uv"
+    configured_path = env.get("PATH", "")
+    user_local_bin = str(_resolve_home_dir(env) / ".local" / "bin")
 
-    ordered_dirs: list[str] = []
-    if uv_executable != "uv":
-        ordered_dirs.append(str(Path(uv_executable).parent))
+    candidate_dirs: list[str] = []
     for segment in configured_path.split(":"):
         cleaned = segment.strip()
-        if cleaned and cleaned not in ordered_dirs:
-            ordered_dirs.append(cleaned)
-    for standard_dir in _STANDARD_MACOS_BIN_DIRS:
-        if standard_dir not in ordered_dirs:
-            ordered_dirs.append(standard_dir)
+        if cleaned and cleaned not in candidate_dirs:
+            candidate_dirs.append(cleaned)
+    for fallback_dir in (user_local_bin, *_STANDARD_MACOS_BIN_DIRS):
+        if fallback_dir not in candidate_dirs:
+            candidate_dirs.append(fallback_dir)
 
+    search_path = ":".join(candidate_dirs)
+    found_uv = shutil.which("uv", path=search_path) if search_path else None
+    if found_uv is None:
+        msg = (
+            "Unable to locate the `uv` executable required for launchd scheduling. "
+            "Ensure `uv` is installed and available on PATH."
+        )
+        raise RuntimeError(msg)
+
+    uv_executable = os.path.abspath(found_uv)
+    uv_parent = str(Path(uv_executable).parent)
+    ordered_dirs = [uv_parent, *(d for d in candidate_dirs if d != uv_parent)]
     return uv_executable, ":".join(ordered_dirs)
 
 
@@ -210,32 +268,11 @@ def _atomic_write_bytes(target_path: Path, payload: bytes) -> None:
         raise
 
 
-def _validate_schedule_clock(hour: int, minute: int) -> None:
-    if isinstance(hour, bool) or not (0 <= hour <= 23):
-        msg = "Schedule hour must be an integer between 0 and 23."
-        raise ValueError(msg)
-    if isinstance(minute, bool) or not (0 <= minute <= 59):
-        msg = "Schedule minute must be an integer between 0 and 59."
-        raise ValueError(msg)
-
-
-def parse_schedule_time(raw: str) -> tuple[int, int]:
-    """Parse a 24-hour HH:MM (or H:MM) local schedule string into (hour, minute)."""
-    match = _TIME_OF_DAY_PATTERN.match(raw)
-    if match is None:
-        msg = f"Invalid schedule time '{raw}'; expected 24-hour HH:MM between 00:00 and 23:59."
-        raise ValueError(msg)
-    hour = int(match.group(1))
-    minute = int(match.group(2))
-    _validate_schedule_clock(hour, minute)
-    return hour, minute
-
-
 def _plist_path_for(os_hooks: OsHooks) -> Path:
     return os_hooks.launch_agents_dir / f"{LAUNCHD_LABEL}.plist"
 
 
-def _extract_plist_clock(plist_path: Path) -> tuple[int, int]:
+def _extract_plist_schedule_time(plist_path: Path) -> ScheduleTime:
     try:
         raw_plist = plistlib.loads(plist_path.read_bytes())
     except (plistlib.InvalidFileException, xml.parsers.expat.ExpatError) as exc:
@@ -258,8 +295,7 @@ def _extract_plist_clock(plist_path: Path) -> tuple[int, int]:
     if not isinstance(raw_hour, int) or not isinstance(raw_minute, int):
         msg = f"StartCalendarInterval in '{plist_path}' must define integer Hour and Minute."
         raise ValueError(msg)
-    _validate_schedule_clock(raw_hour, raw_minute)
-    return raw_hour, raw_minute
+    return ScheduleTime(hour=raw_hour, minute=raw_minute)
 
 
 def install_launchd_schedule(
@@ -267,11 +303,9 @@ def install_launchd_schedule(
     workspace_dir: Path,
     env: Mapping[str, str],
     os_hooks: OsHooks,
-    hour: int = DEFAULT_SCHEDULE_HOUR,
-    minute: int = DEFAULT_SCHEDULE_MINUTE,
+    schedule_time: ScheduleTime = DEFAULT_SCHEDULE_TIME,
 ) -> ScheduleStatus:
     """Write a user-level launchd plist targeting the uv-managed runner and load it via os_hooks."""
-    _validate_schedule_clock(hour, minute)
     uv_executable, runtime_path = _resolve_uv_and_path(env)
     logs_dir = workspace_dir / "data" / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -290,10 +324,7 @@ def install_launchd_schedule(
             "run",
         ],
         "WorkingDirectory": str(workspace_dir),
-        "StartCalendarInterval": {
-            "Hour": hour,
-            "Minute": minute,
-        },
+        "StartCalendarInterval": schedule_time.to_calendar_interval(),
         "StandardOutPath": str(stdout_path),
         "StandardErrorPath": str(stderr_path),
         "EnvironmentVariables": {
@@ -305,6 +336,7 @@ def install_launchd_schedule(
     plist_bytes = plistlib.dumps(plist_payload, fmt=plistlib.FMT_XML, sort_keys=True)
     plist_path = _plist_path_for(os_hooks)
     previous_bytes = plist_path.read_bytes() if plist_path.is_file() else None
+    was_loaded = previous_bytes is not None and os_hooks.launchd_is_loaded(label=LAUNCHD_LABEL)
     _atomic_write_bytes(plist_path, plist_bytes)
     try:
         os_hooks.launchd_load(plist_path, label=LAUNCHD_LABEL)
@@ -313,6 +345,9 @@ def install_launchd_schedule(
             plist_path.unlink(missing_ok=True)
         else:
             _atomic_write_bytes(plist_path, previous_bytes)
+            if was_loaded and not os_hooks.launchd_is_loaded(label=LAUNCHD_LABEL):
+                with contextlib.suppress(Exception):
+                    os_hooks.launchd_load(plist_path, label=LAUNCHD_LABEL)
         raise
 
     return inspect_launchd_schedule(os_hooks=os_hooks)
@@ -322,18 +357,14 @@ def inspect_launchd_schedule(*, os_hooks: OsHooks) -> ScheduleStatus:
     """Report whether the launchd plist is installed, its configured time, and loaded state."""
     plist_path = _plist_path_for(os_hooks)
     installed = plist_path.is_file()
-    hour: int | None = None
-    minute: int | None = None
-    if installed:
-        hour, minute = _extract_plist_clock(plist_path)
+    configured_time = _extract_plist_schedule_time(plist_path) if installed else None
     loaded = os_hooks.launchd_is_loaded(label=LAUNCHD_LABEL)
     return ScheduleStatus(
         label=LAUNCHD_LABEL,
         plist_path=plist_path,
         installed=installed,
         loaded=loaded,
-        hour=hour,
-        minute=minute,
+        schedule_time=configured_time,
     )
 
 

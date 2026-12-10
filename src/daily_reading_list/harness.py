@@ -26,11 +26,11 @@ from daily_reading_list.renderer import (
     write_dry_run_preview_html,
 )
 from daily_reading_list.scheduler import (
-    DEFAULT_SCHEDULE_HOUR,
-    DEFAULT_SCHEDULE_MINUTE,
+    DEFAULT_SCHEDULE_TIME,
     LaunchctlOsHooks,
     OsHooks,
     ScheduleStatus,
+    ScheduleTime,
     inspect_launchd_schedule,
     install_launchd_schedule,
     uninstall_launchd_schedule,
@@ -197,16 +197,14 @@ class HarnessRunner:
     def install_schedule(
         self,
         *,
-        hour: int = DEFAULT_SCHEDULE_HOUR,
-        minute: int = DEFAULT_SCHEDULE_MINUTE,
+        schedule_time: ScheduleTime = DEFAULT_SCHEDULE_TIME,
     ) -> ScheduleStatus:
         """Generate and load the user-level macOS launchd scheduled job."""
         return install_launchd_schedule(
             workspace_dir=self._workspace_dir,
             env=self._env,
             os_hooks=self._os_hooks,
-            hour=hour,
-            minute=minute,
+            schedule_time=schedule_time,
         )
 
     def schedule_status(self) -> ScheduleStatus:

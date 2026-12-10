@@ -11,7 +11,12 @@ import sys
 
 import pytest
 
-from daily_reading_list import LAUNCHD_LABEL, HarnessRunner, LaunchctlOsHooks
+from daily_reading_list import (
+    LAUNCHD_LABEL,
+    HarnessRunner,
+    LaunchctlOsHooks,
+    ScheduleTime,
+)
 from daily_reading_list.cli import main
 from tests.support import (
     RecordingOsHooks,
@@ -21,23 +26,45 @@ from tests.support import (
 )
 
 
+def _create_fake_uv_env(
+    base_dir: Path,
+    *,
+    in_user_local_bin: bool = False,
+) -> tuple[Path, dict[str, str]]:
+    home_dir = base_dir / "home"
+    bin_dir = (home_dir / ".local" / "bin") if in_user_local_bin else (base_dir / "bin")
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    fake_uv = bin_dir / "uv"
+    fake_uv.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_uv.chmod(0o755)
+    configured_path = "/usr/bin:/bin" if in_user_local_bin else str(bin_dir)
+    return fake_uv, {"HOME": str(home_dir), "PATH": configured_path}
+
+
+def _expected_program_arguments(uv_path: Path, workspace_dir: Path) -> list[str]:
+    return [
+        str(uv_path),
+        "run",
+        "--directory",
+        str(workspace_dir.resolve()),
+        "daily-reading-list",
+        "run",
+    ]
+
+
 def test_schedule_install_writes_default_0700_launchd_plist_creates_log_dir_and_loads_via_os_hook(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir()
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_uv = fake_bin / "uv"
-    fake_uv.write_text("#!/bin/sh\n", encoding="utf-8")
-    fake_uv.chmod(0o755)
+    fake_uv, base_env = _create_fake_uv_env(tmp_path, in_user_local_bin=True)
 
     os_hooks = RecordingOsHooks(launch_agents_dir=tmp_path / "LaunchAgents")
     runner = HarnessRunner(
         workspace_dir=workspace_dir,
         env={
-            "PATH": str(fake_bin),
+            **base_env,
             "OPENAI_API_KEY": "sk-top-secret-must-not-appear-in-plist",
         },
         os_hooks=os_hooks,
@@ -63,14 +90,7 @@ def test_schedule_install_writes_default_0700_launchd_plist_creates_log_dir_and_
 
     assert plist_data["Label"] == loaded_label
     assert plist_data["WorkingDirectory"] == str(workspace_dir.resolve())
-    assert plist_data["ProgramArguments"] == [
-        str(fake_uv),
-        "run",
-        "--directory",
-        str(workspace_dir.resolve()),
-        "daily-reading-list",
-        "run",
-    ]
+    assert plist_data["ProgramArguments"] == _expected_program_arguments(fake_uv, workspace_dir)
     assert plist_data["StartCalendarInterval"] == {"Hour": 7, "Minute": 0}
 
     stdout_log = Path(plist_data["StandardOutPath"])
@@ -82,7 +102,7 @@ def test_schedule_install_writes_default_0700_launchd_plist_creates_log_dir_and_
     assert stderr_log.parent.is_dir()
 
     env_vars = plist_data["EnvironmentVariables"]
-    assert str(fake_bin) in env_vars["PATH"].split(":")
+    assert str(fake_uv.parent) in env_vars["PATH"].split(":")
     assert "OPENAI_API_KEY" not in env_vars
 
 
@@ -92,12 +112,15 @@ def test_custom_schedule_time_validation_rollback_and_status_reporting(
 ) -> None:
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir()
+    _, env = _create_fake_uv_env(tmp_path)
 
     @dataclass
     class ControllableOsHooks(RecordingOsHooks):
         fail_next_load: bool = False
 
         def launchd_load(self, plist_path: Path, *, label: str) -> None:
+            # Mirror LaunchctlOsHooks unloading any existing instance prior to bootstrap
+            self.launchd_unload(label=label)
             if self.fail_next_load:
                 self.fail_next_load = False
                 msg = "simulated launchctl bootstrap failure"
@@ -105,7 +128,7 @@ def test_custom_schedule_time_validation_rollback_and_status_reporting(
             super().launchd_load(plist_path, label=label)
 
     os_hooks = ControllableOsHooks(launch_agents_dir=tmp_path / "LaunchAgents")
-    runner = HarnessRunner(workspace_dir=workspace_dir, env={}, os_hooks=os_hooks)
+    runner = HarnessRunner(workspace_dir=workspace_dir, env=env, os_hooks=os_hooks)
 
     # Fresh status before installation
     assert main(("schedule", "status"), runner=runner) == 0
@@ -123,6 +146,7 @@ def test_custom_schedule_time_validation_rollback_and_status_reporting(
     with pytest.raises(RuntimeError, match="simulated launchctl bootstrap failure"):
         main(("schedule", "install", "--time", "18:45"), runner=runner)
     assert runner.schedule_status().installed is False
+    assert runner.schedule_status().loaded is False
 
     # Install custom 18:45 schedule
     assert main(("schedule", "install", "--time", "18:45"), runner=runner) == 0
@@ -139,19 +163,20 @@ def test_custom_schedule_time_validation_rollback_and_status_reporting(
     updated_status = runner.schedule_status()
     assert updated_status.installed is True
     assert updated_status.loaded is True
-    assert updated_status.hour == 6
-    assert updated_status.minute == 5
+    assert updated_status.schedule_time == ScheduleTime(hour=6, minute=5)
     assert updated_status.scheduled_time == "06:05"
     assert plistlib.loads(updated_status.plist_path.read_bytes())["StartCalendarInterval"] == {
         "Hour": 6,
         "Minute": 5,
     }
 
-    # Failed load when updating an existing schedule preserves the previous 06:05 plist
+    # Failed load when updating an active schedule restores both the 06:05 plist and loaded state
     os_hooks.fail_next_load = True
     with pytest.raises(RuntimeError, match="simulated launchctl bootstrap failure"):
         main(("schedule", "install", "--time", "22:15"), runner=runner)
-    assert runner.schedule_status().scheduled_time == "06:05"
+    rolled_back_status = runner.schedule_status()
+    assert rolled_back_status.scheduled_time == "06:05"
+    assert rolled_back_status.loaded is True
 
     # External unload while plist remains on disk reports installed + 06:05 + not loaded
     os_hooks.loaded_labels.clear()
@@ -160,7 +185,7 @@ def test_custom_schedule_time_validation_rollback_and_status_reporting(
     assert "Schedule status: installed (not loaded)" in unloaded_out
     assert "06:05" in unloaded_out
 
-    # Invalid CLI --time values and out-of-range Python values are rejected
+    # Invalid CLI --time values and out-of-range ScheduleTime values are rejected
     for bad_time in ("24:00", "25:00", "07:60", "7:5", "-01:00", "07:+5", "7am", ""):
         with pytest.raises(SystemExit) as exc_info:
             main(("schedule", "install", "--time", bad_time), runner=runner)
@@ -169,7 +194,7 @@ def test_custom_schedule_time_validation_rollback_and_status_reporting(
 
     for bad_hour, bad_minute in ((24, 0), (-1, 0), (7, 60), (7, -1), (True, 0), (7, False)):
         with pytest.raises(ValueError):
-            runner.install_schedule(hour=bad_hour, minute=bad_minute)
+            ScheduleTime(hour=bad_hour, minute=bad_minute)
 
 
 def test_schedule_uninstall_unloads_removes_plist_and_succeeds_idempotently(
@@ -178,8 +203,9 @@ def test_schedule_uninstall_unloads_removes_plist_and_succeeds_idempotently(
 ) -> None:
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir()
+    _, env = _create_fake_uv_env(tmp_path)
     os_hooks = RecordingOsHooks(launch_agents_dir=tmp_path / "LaunchAgents")
-    runner = HarnessRunner(workspace_dir=workspace_dir, env={}, os_hooks=os_hooks)
+    runner = HarnessRunner(workspace_dir=workspace_dir, env=env, os_hooks=os_hooks)
 
     assert main(("schedule", "install", "--time", "07:30"), runner=runner) == 0
     capsys.readouterr()
@@ -220,11 +246,13 @@ def test_launchctl_os_hooks_drives_gui_domain_bootstrap_print_and_bootout_via_ha
 ) -> None:
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir()
+    _, env = _create_fake_uv_env(tmp_path)
     launch_agents_dir = tmp_path / "LaunchAgents"
     expected_plist = launch_agents_dir / f"{LAUNCHD_LABEL}.plist"
 
     emitted_commands: list[tuple[str, ...]] = []
     bootstrapped_services: set[str] = set()
+    tearing_down_reads_remaining: dict[str, int] = {}
 
     def fake_launchctl(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
         cmd = tuple(argv)
@@ -233,7 +261,10 @@ def test_launchctl_os_hooks_drives_gui_domain_bootstrap_print_and_bootout_via_ha
         if subcmd == "bootstrap":
             domain, plist_arg = cmd[2], cmd[3]
             service_target = f"{domain}/{LAUNCHD_LABEL}"
-            if service_target in bootstrapped_services:
+            if (
+                service_target in bootstrapped_services
+                or tearing_down_reads_remaining.get(service_target, 0) > 0
+            ):
                 return subprocess.CompletedProcess(
                     args=list(cmd),
                     returncode=37,
@@ -247,16 +278,33 @@ def test_launchctl_os_hooks_drives_gui_domain_bootstrap_print_and_bootout_via_ha
         if subcmd == "bootout":
             service_target = cmd[2]
             if service_target not in bootstrapped_services:
+                # Simulate macOS Ventura+ exiting 5 (Input/output error) on unloaded labels
                 return subprocess.CompletedProcess(
                     args=list(cmd),
-                    returncode=113,
+                    returncode=5,
                     stdout="",
-                    stderr="Boot-out failed: 113: Could not find specified service",
+                    stderr="Boot-out failed: 5: Input/output error",
                 )
             bootstrapped_services.remove(service_target)
-            return subprocess.CompletedProcess(args=list(cmd), returncode=0, stdout="", stderr="")
+            # Simulate asynchronous EINPROGRESS (36) teardown completing after two `print` polls
+            tearing_down_reads_remaining[service_target] = 2
+            return subprocess.CompletedProcess(
+                args=list(cmd),
+                returncode=36,
+                stdout="",
+                stderr="Boot-out failed: 36: Operation now in progress",
+            )
         if subcmd == "print":
             service_target = cmd[2]
+            remaining = tearing_down_reads_remaining.get(service_target, 0)
+            if remaining > 0:
+                tearing_down_reads_remaining[service_target] = remaining - 1
+                return subprocess.CompletedProcess(
+                    args=list(cmd),
+                    returncode=0,
+                    stdout=f"{service_target} = {{\n\tstate = shutting down\n}}\n",
+                    stderr="",
+                )
             if service_target in bootstrapped_services:
                 return subprocess.CompletedProcess(
                     args=list(cmd),
@@ -277,15 +325,16 @@ def test_launchctl_os_hooks_drives_gui_domain_bootstrap_print_and_bootout_via_ha
         launch_agents_dir=launch_agents_dir,
         domain_target="gui/501",
         launchctl_runner=fake_launchctl,
+        sleep_fn=lambda _seconds: None,
     )
-    runner = HarnessRunner(workspace_dir=workspace_dir, env={}, os_hooks=os_hooks)
+    runner = HarnessRunner(workspace_dir=workspace_dir, env=env, os_hooks=os_hooks)
 
-    # Initial install bootstraps into gui/501
+    # Initial install skips bootout when unloaded (avoiding Ventura+ error 5) and bootstraps
     assert main(("schedule", "install"), runner=runner) == 0
     assert "Schedule status: installed (loaded)" in capsys.readouterr().out
     assert ("launchctl", "bootstrap", "gui/501", str(expected_plist)) in emitted_commands
 
-    # Re-installing with an updated custom time cleanly unloads first so bootstrap never hits error 37
+    # Re-installing waits for EINPROGRESS (36) teardown to complete before bootstrapping new time
     assert main(("schedule", "install", "--time", "09:15"), runner=runner) == 0
     reload_out = capsys.readouterr().out
     assert "Schedule status: installed (loaded)" in reload_out
@@ -297,7 +346,7 @@ def test_launchctl_os_hooks_drives_gui_domain_bootstrap_print_and_bootout_via_ha
     assert "Schedule status: installed (loaded)" in status_out
     assert ("launchctl", "print", f"gui/501/{LAUNCHD_LABEL}") in emitted_commands
 
-    # Uninstall boots out gui/501/<label> and deletes plist; repeating succeeds despite exit code 113
+    # Uninstall waits for EINPROGRESS teardown and deletes plist; repeating skips bootout cleanly
     assert main(("schedule", "uninstall"), runner=runner) == 0
     assert "Schedule status: not installed (not loaded)" in capsys.readouterr().out
     assert not expected_plist.exists()
@@ -332,15 +381,11 @@ def test_unattended_run_invocation_executes_cleanly_without_tty_for_launchd_and_
         },
     )
 
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_uv = fake_bin / "uv"
-    fake_uv.write_text("#!/bin/sh\n", encoding="utf-8")
-    fake_uv.chmod(0o755)
+    fake_uv, base_env = _create_fake_uv_env(tmp_path)
 
     # Simulated `alcf-tokens` CLI asserting unattended child subprocesses receive /dev/null EOF
     # rather than inheriting a potentially blocking stdin descriptor.
-    fake_alcf = fake_bin / "alcf-tokens"
+    fake_alcf = fake_uv.parent / "alcf-tokens"
     fake_alcf.write_text(
         f"#!{sys.executable}\n"
         "import os, select, sys\n"
@@ -354,7 +399,7 @@ def test_unattended_run_invocation_executes_cleanly_without_tty_for_launchd_and_
     fake_alcf.chmod(0o755)
 
     os_hooks = RecordingOsHooks(launch_agents_dir=tmp_path / "LaunchAgents")
-    headless_env = {"PATH": f"{fake_bin}:/usr/bin:/bin"}
+    headless_env = {**base_env, "PATH": f"{fake_uv.parent}:/usr/bin:/bin"}
     stub_model = StubModelHarness()
     runner = HarnessRunner(
         workspace_dir=workspace_dir,
@@ -374,14 +419,7 @@ def test_unattended_run_invocation_executes_cleanly_without_tty_for_launchd_and_
 
     # Identical runner invocation works in both macOS launchd ProgramArguments and standard cron
     program_args = plist_data["ProgramArguments"]
-    assert program_args == [
-        str(fake_uv),
-        "run",
-        "--directory",
-        str(workspace_dir.resolve()),
-        "daily-reading-list",
-        "run",
-    ]
+    assert program_args == _expected_program_arguments(fake_uv, workspace_dir)
     cli_subcommand_args = tuple(program_args[program_args.index("daily-reading-list") + 1 :])
     assert cli_subcommand_args == ("run",)
 
@@ -435,7 +473,3 @@ def test_unattended_run_invocation_executes_cleanly_without_tty_for_launchd_and_
     assert detached.returncode == 0
     assert "\x1b[" not in detached.stdout
     assert detached.stderr == ""
-
-
-
-
