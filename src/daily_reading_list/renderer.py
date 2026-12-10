@@ -37,6 +37,13 @@ def _render_paper_card(entry: DigestPaper) -> str:
     score = f"{entry.relevance_score}/10"
     takeaway = html.escape(entry.brief.takeaway, quote=True)
     canonical_url = html.escape(paper.canonical_url, quote=True)
+    oa_action_html = ""
+    if paper.open_access_url and paper.open_access_url != paper.canonical_url:
+        oa_url = html.escape(paper.open_access_url, quote=True)
+        oa_action_html = (
+            f'\n            <a class="open-access-button" href="{oa_url}" '
+            'target="_blank" rel="noopener noreferrer">Open Access</a>'
+        )
 
     problem = html.escape(ext.problem_and_motivation, quote=True)
     methodology = html.escape(ext.methodology_and_approach, quote=True)
@@ -82,7 +89,7 @@ def _render_paper_card(entry: DigestPaper) -> str:
             <p>{relevance}</p>
           </section>
           <div class="paper-actions">
-            <a class="visit-paper-button" href="{canonical_url}" target="_blank" rel="noopener noreferrer">Visit Full Paper</a>
+            <a class="visit-paper-button" href="{canonical_url}" target="_blank" rel="noopener noreferrer">Visit Full Paper</a>{oa_action_html}
           </div>
         </div>
       </details>"""
@@ -259,6 +266,16 @@ def render_digest_html(digest: Digest) -> str:
       display: inline-block;
       background: var(--accent);
       color: #ffffff;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.9rem;
+      padding: 0.5rem 1rem;
+      border-radius: 8px;
+    }}
+    .open-access-button {{
+      display: inline-block;
+      background: var(--accent-soft);
+      color: var(--accent);
       text-decoration: none;
       font-weight: 600;
       font-size: 0.9rem;

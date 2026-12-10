@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
 
 from daily_reading_list.agents import summarize_paper_abstract, triage_papers
-from daily_reading_list.arxiv import ArxivSource
 from daily_reading_list.config import (
     AlcfTokenResolver,
     ModelResolver,
@@ -19,8 +18,10 @@ from daily_reading_list.config import (
     load_topics_config,
 )
 from daily_reading_list.digest_store import SqliteDigestStore
-from daily_reading_list.domain import DateWindow, DigestPaper
+from daily_reading_list.domain import DigestPaper, Paper
+from daily_reading_list.identity import deduplicate_discovered_papers
 from daily_reading_list.renderer import write_digest_html
+from daily_reading_list.sources import build_sources
 
 
 def _utc_now() -> datetime:
@@ -63,18 +64,44 @@ class HarnessRunner:
         settings = topics_config.settings
         store = SqliteDigestStore(self._workspace_dir / "data" / "digests.sqlite3")
         now = self._clock()
-        lookback_days = days if days is not None else settings.initial_lookback_days
-        window = DateWindow(start=now - timedelta(days=lookback_days), end=now)
+        window = settings.compute_lookback_window(
+            now=now,
+            days_override=days,
+            last_digest_timestamp=store.get_latest_digest_timestamp(),
+        )
 
-        with httpx.Client(transport=self._http_transport, timeout=30.0) as http_client:
-            discovered_papers = ArxivSource(http_client).discover_papers(
-                topics=topics_config.topics,
-                window=window,
-                candidate_limit=settings.per_source_candidate_limit,
-            )
+        discovered_papers: list[Paper] = []
+        with httpx.Client(
+            transport=self._http_transport,
+            headers={"User-Agent": "daily-reading-list/0.1.0"},
+            timeout=30.0,
+        ) as http_client:
+            for source in build_sources(
+                client=http_client,
+                mailto=settings.mailto,
+                rss_feeds=settings.rss_feeds,
+            ):
+                discovered_papers.extend(
+                    source.discover_papers(
+                        topics=topics_config.topics,
+                        window=window,
+                        candidate_limit=settings.per_source_candidate_limit,
+                    )
+                )
 
-        seen_ids = store.get_seen_paper_ids()
-        unseen_candidates = [p for p in discovered_papers if p.paper_id not in seen_ids]
+        deduplicated_candidates = deduplicate_discovered_papers(discovered_papers)
+        seen_identity = store.get_seen_identity()
+        already_seen_candidates = [
+            candidate
+            for candidate in deduplicated_candidates
+            if candidate.identity.overlaps(seen_identity)
+        ]
+        unseen_by_id = {
+            candidate.paper.paper_id: candidate
+            for candidate in deduplicated_candidates
+            if not candidate.identity.overlaps(seen_identity)
+        }
+        unseen_candidates = [candidate.paper for candidate in unseen_by_id.values()]
 
         digest_date = now.date()
         remaining_slots = max(
@@ -103,10 +130,13 @@ class HarnessRunner:
             for selected in selected_papers
         ]
 
+        scored_candidates = [
+            unseen_by_id[paper_id] for paper_id in scored_ids if paper_id in unseen_by_id
+        ]
         persisted_digest = store.persist_digest_run(
             digest_date=digest_date,
             generated_at=now,
-            seen_paper_ids=scored_ids,
+            seen_candidates=[*already_seen_candidates, *scored_candidates],
             new_papers=new_papers,
         )
         return write_digest_html(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -10,35 +9,21 @@ from datetime import UTC, datetime
 import httpx
 
 from daily_reading_list.domain import DateWindow, Paper, Topic
+from daily_reading_list.sources._common import (
+    collapse_whitespace,
+    compute_fetch_page_size,
+    discover_across_topics,
+    format_or_keyword_query,
+    normalize_arxiv_base_id,
+    normalize_doi,
+)
 
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
-ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
-_VERSION_SUFFIX_RE = re.compile(r"v\d+$", flags=re.IGNORECASE)
+ATOM_NS = {
+    "atom": "http://www.w3.org/2005/Atom",
+    "arxiv": "http://arxiv.org/schemas/atom",
+}
 _MAX_PAGINATION_PAGES = 5
-
-
-def normalize_arxiv_base_id(raw_id: str) -> str:
-    """Normalize an arXiv URL or identifier into its versionless base arXiv ID."""
-    cleaned = raw_id.strip().split("?", maxsplit=1)[0].split("#", maxsplit=1)[0]
-    if "/abs/" in cleaned:
-        cleaned = cleaned.split("/abs/", maxsplit=1)[1]
-    elif "/pdf/" in cleaned:
-        cleaned = cleaned.split("/pdf/", maxsplit=1)[1]
-    elif cleaned.lower().startswith("arxiv:"):
-        cleaned = cleaned.split(":", maxsplit=1)[1]
-    cleaned = cleaned.removesuffix(".pdf").strip("/").lower()
-    return _VERSION_SUFFIX_RE.sub("", cleaned)
-
-
-def _collapse_whitespace(text: str) -> str:
-    return " ".join(text.split())
-
-
-def _format_keyword_clause(keyword: str) -> str:
-    stripped = keyword.strip()
-    if " " in stripped:
-        return f'all:"{stripped}"'
-    return f"all:{stripped}"
 
 
 def _format_arxiv_timestamp(moment: datetime) -> str:
@@ -46,7 +31,7 @@ def _format_arxiv_timestamp(moment: datetime) -> str:
 
 
 def build_arxiv_search_query(topic: Topic, window: DateWindow) -> str:
-    or_keywords = " OR ".join(_format_keyword_clause(kw) for kw in topic.keywords)
+    or_keywords = format_or_keyword_query(topic.keywords, field_prefix="all:")
     start_str = _format_arxiv_timestamp(window.start)
     end_str = _format_arxiv_timestamp(window.end)
     return f"({or_keywords}) AND submittedDate:[{start_str} TO {end_str}]"
@@ -65,19 +50,14 @@ class ArxivSource:
         window: DateWindow,
         candidate_limit: int,
     ) -> list[Paper]:
-        discovered_by_id: dict[str, Paper] = {}
-        for topic in topics:
-            for paper in self.fetch_topic_candidates(
+        return discover_across_topics(
+            topics,
+            lambda topic: self.fetch_topic_candidates(
                 topic=topic,
                 window=window,
                 candidate_limit=candidate_limit,
-            ):
-                existing = discovered_by_id.get(paper.paper_id)
-                if existing is None:
-                    discovered_by_id[paper.paper_id] = paper
-                else:
-                    discovered_by_id[paper.paper_id] = existing.with_additional_topic(topic.name)
-        return list(discovered_by_id.values())
+            ),
+        )
 
     def fetch_topic_candidates(
         self,
@@ -87,10 +67,9 @@ class ArxivSource:
         candidate_limit: int,
     ) -> list[Paper]:
         search_query = build_arxiv_search_query(topic, window)
-        page_size = (
-            max(candidate_limit * 2, candidate_limit + 10)
-            if topic.has_exclusions
-            else candidate_limit
+        page_size = compute_fetch_page_size(
+            candidate_limit,
+            has_exclusions=topic.has_exclusions,
         )
 
         collected: list[Paper] = []
@@ -140,8 +119,6 @@ class ArxivSource:
     ) -> tuple[list[str], list[Paper]]:
         root = ET.fromstring(xml_text)
         entries = root.findall("atom:entry", ATOM_NS)
-        start_utc = window.start.astimezone(UTC)
-        end_utc = window.end.astimezone(UTC)
         entry_base_ids: list[str] = []
         papers: list[Paper] = []
 
@@ -152,10 +129,10 @@ class ArxivSource:
             base_id = normalize_arxiv_base_id(raw_id)
             entry_base_ids.append(base_id)
 
-            title = _collapse_whitespace(
+            title = collapse_whitespace(
                 entry.findtext("atom:title", default="", namespaces=ATOM_NS)
             )
-            abstract = _collapse_whitespace(
+            abstract = collapse_whitespace(
                 entry.findtext("atom:summary", default="", namespaces=ATOM_NS)
             )
             if not title or not abstract:
@@ -167,17 +144,18 @@ class ArxivSource:
             published_dt = datetime.fromisoformat(
                 published_raw.replace("Z", "+00:00")
             ).astimezone(UTC)
-            if published_dt < start_utc or published_dt > end_utc:
+            if not window.contains_datetime(published_dt):
                 continue
 
             if topic.excludes_text(f"{title}\n{abstract}"):
                 continue
 
             authors = [
-                _collapse_whitespace(name_el.text)
+                collapse_whitespace(name_el.text)
                 for name_el in entry.findall("atom:author/atom:name", ATOM_NS)
                 if name_el.text and name_el.text.strip()
             ]
+            doi = normalize_doi(entry.findtext("arxiv:doi", default="", namespaces=ATOM_NS))
 
             papers.append(
                 Paper(
@@ -189,7 +167,12 @@ class ArxivSource:
                     abstract=abstract,
                     canonical_url=f"https://arxiv.org/abs/{base_id}",
                     candidate_topics=[topic.name],
+                    doi=doi,
+                    arxiv_id=base_id,
                 )
             )
 
         return entry_base_ids, papers
+
+
+__all__ = ["ARXIV_API_URL", "ArxivSource", "build_arxiv_search_query", "normalize_arxiv_base_id"]

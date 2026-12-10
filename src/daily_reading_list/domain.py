@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -18,6 +18,17 @@ class DateWindow:
 
     start: datetime
     end: datetime
+
+    def utc_date_bounds(self) -> tuple[date, date]:
+        return (self.start.astimezone(UTC).date(), self.end.astimezone(UTC).date())
+
+    def contains_date(self, candidate_date: date) -> bool:
+        start_date, end_date = self.utc_date_bounds()
+        return start_date <= candidate_date <= end_date
+
+    def contains_datetime(self, moment: datetime) -> bool:
+        utc_moment = moment.astimezone(UTC)
+        return self.start.astimezone(UTC) <= utc_moment <= self.end.astimezone(UTC)
 
 
 def paper_rank_key(
@@ -44,9 +55,13 @@ class Topic(BaseModel):
     def has_exclusions(self) -> bool:
         return any(kw.strip() for kw in self.exclude_keywords)
 
+    def matches_text(self, text: str) -> bool:
+        lowered = text.lower()
+        return any(kw.strip().lower() in lowered for kw in self.keywords if kw.strip())
+
     def excludes_text(self, text: str) -> bool:
         lowered = text.lower()
-        return any(kw.lower() in lowered for kw in self.exclude_keywords if kw.strip())
+        return any(kw.strip().lower() in lowered for kw in self.exclude_keywords if kw.strip())
 
     def to_prompt_dict(self) -> dict[str, str]:
         return {"name": self.name, "intent": self.intent}
@@ -65,17 +80,43 @@ class Paper(BaseModel):
     abstract: str
     canonical_url: str
     candidate_topics: list[str]
+    doi: str | None = None
+    arxiv_id: str | None = None
+    open_access_url: str | None = None
 
     def with_additional_topic(self, topic_name: str) -> Paper:
         if topic_name in self.candidate_topics:
             return self
         return self.model_copy(update={"candidate_topics": [*self.candidate_topics, topic_name]})
 
+    def merge_duplicate(self, incoming: Paper, *, preferred_doi: str | None) -> Paper:
+        merged_topics = list(self.candidate_topics)
+        for topic_name in incoming.candidate_topics:
+            if topic_name not in merged_topics:
+                merged_topics.append(topic_name)
+        return self.model_copy(
+            update={
+                "candidate_topics": merged_topics,
+                "doi": preferred_doi,
+                "arxiv_id": self.arxiv_id or incoming.arxiv_id,
+                "open_access_url": self.open_access_url or incoming.open_access_url,
+                "authors": self.authors if self.authors else incoming.authors,
+            }
+        )
+
     def to_triage_prompt_dict(self) -> dict[str, Any]:
-        return self.model_dump(mode="json", exclude={"canonical_url"})
+        return self.model_dump(
+            mode="json",
+            exclude={"canonical_url", "open_access_url"},
+            exclude_none=True,
+        )
 
     def to_summary_prompt_dict(self) -> dict[str, Any]:
-        return self.model_dump(mode="json", exclude={"candidate_topics"})
+        return self.model_dump(
+            mode="json",
+            exclude={"candidate_topics"},
+            exclude_none=True,
+        )
 
 
 class PaperTriageAssessment(BaseModel):

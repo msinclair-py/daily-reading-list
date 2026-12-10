@@ -1,141 +1,28 @@
 from __future__ import annotations
 
-import json
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
 from pydantic import ValidationError
-from pydantic_ai.messages import (
-    ModelMessage,
-    ModelResponse,
-    ToolCallPart,
-)
-from pydantic_ai.models import Model
-from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel
 
-from daily_reading_list import HarnessRunner
-from daily_reading_list.cli import main
 from daily_reading_list.config import (
-    ModelProfile,
     build_default_model,
     load_models_config,
     load_topics_config,
 )
 from tests.support import (
     FIXED_NOW,
+    StubModelHarness as _StubModelHarness,
     arxiv_entry as _arxiv_entry,
     build_arxiv_atom_feed as _build_arxiv_atom_feed,
-    extract_initial_user_prompt as _extract_initial_user_prompt,
+    empty_scholarly_source_response as _empty_scholarly_source_response,
     recording_arxiv_transport as _recording_transport,
+    run_harness_cli as _run_cli,
     write_workspace_configs as _write_workspace_configs,
 )
-
-
-@dataclass
-class _StubModelHarness:
-    scores_by_id: Mapping[str, int] = field(default_factory=dict)
-    default_score: int = 8
-    first_try_invalid_topic: Mapping[str, str] = field(default_factory=dict)
-    first_try_omit_ids: set[str] = field(default_factory=set)
-    triage_id_decorator: Callable[[str], str] = lambda pid: pid
-    summary_builder: Callable[[dict[str, Any]], dict[str, Any]] | None = None
-    resolved_profiles: list[tuple[str, str, str | None, str]] = field(default_factory=list)
-    triage_batches: list[list[str]] = field(default_factory=list)
-    triage_prompts: list[str] = field(default_factory=list)
-    triage_retries: int = 0
-    summarizer_calls: list[tuple[int, str]] = field(default_factory=list)
-
-    def resolve(self, profile: ModelProfile, api_key: str) -> Model:
-        self.resolved_profiles.append(
-            (profile.provider, profile.model, profile.base_url, api_key)
-        )
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            raw_prompt = _extract_initial_user_prompt(messages)
-            prompt_data = json.loads(raw_prompt)
-            output_tool = info.output_tools[0]
-
-            if "candidate_papers" in prompt_data:
-                is_retry = len(messages) > 1
-                candidates = prompt_data["candidate_papers"]
-                if is_retry:
-                    self.triage_retries += 1
-                else:
-                    self.triage_prompts.append(raw_prompt)
-                    self.triage_batches.append([item["paper_id"] for item in candidates])
-
-                assessments = [
-                    {
-                        "paper_id": self.triage_id_decorator(item["paper_id"]),
-                        "relevance_score": self.scores_by_id.get(
-                            item["paper_id"], self.default_score
-                        ),
-                        "matched_topic": (
-                            self.first_try_invalid_topic[item["paper_id"]]
-                            if not is_retry and item["paper_id"] in self.first_try_invalid_topic
-                            else item["candidate_topics"][0]
-                        ),
-                        "rationale": f"Evaluated {item['paper_id']} against Topic intent.",
-                    }
-                    for item in candidates
-                    if is_retry or item["paper_id"] not in self.first_try_omit_ids
-                ]
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart(
-                            tool_name=output_tool.name,
-                            args={"assessments": assessments},
-                        )
-                    ]
-                )
-
-            paper = prompt_data["paper"]
-            self.summarizer_calls.append((len(messages), paper["paper_id"]))
-            payload = (
-                self.summary_builder(paper)
-                if self.summary_builder is not None
-                else {
-                    "brief": {"takeaway": f"Takeaway hook for {paper['title']}."},
-                    "extended_summary": {
-                        "problem_and_motivation": f"Problem framing for {paper['title']}.",
-                        "methodology_and_approach": "Controlled mathematical formulation.",
-                        "key_findings": "Demonstrates measurable accuracy and speed gains.",
-                        "limitations_and_caveats": "Synthesized from Abstract Only without full text.",
-                        "topic_relevance": f"Advances {prompt_data['matched_topic']['name']}.",
-                    },
-                }
-            )
-            return ModelResponse(
-                parts=[ToolCallPart(tool_name=output_tool.name, args=payload)]
-            )
-
-        return FunctionModel(respond)
-
-
-def _run_cli(
-    workspace_dir: Path,
-    *,
-    argv: Sequence[str] = ("run",),
-    transport: httpx.BaseTransport,
-    stub_model: _StubModelHarness | None = None,
-    env: Mapping[str, str] | None = None,
-    now: datetime = FIXED_NOW,
-) -> int:
-    effective_env = {"OPENAI_API_KEY": "sk-key"} if env is None else env
-    runner = HarnessRunner(
-        workspace_dir=workspace_dir,
-        env=effective_env,
-        http_transport=transport,
-        model_resolver=stub_model.resolve if stub_model is not None else None,
-        clock=lambda: now,
-    )
-    return main(argv, runner=runner)
 
 
 def test_cli_run_renders_self_contained_arxiv_abstract_digest_from_root_configs(
@@ -440,6 +327,8 @@ def test_arxiv_source_excludes_keywords_locally_and_enforces_per_topic_candidate
     ]
 
     def handle_http(request: httpx.Request) -> httpx.Response:
+        if request.url.host != "export.arxiv.org":
+            return _empty_scholarly_source_response(request)
         start_idx = int(request.url.params.get("start", "0"))
         max_results = int(request.url.params["max_results"])
         if "scientific workflow" in request.url.params["search_query"]:
@@ -641,6 +530,7 @@ def test_subsequent_run_skips_seen_arxiv_papers_across_version_updates_before_tr
     assert (
         _run_cli(
             tmp_path,
+            argv=("run", "--days", "2"),
             transport=_recording_transport(run2_feed),
             stub_model=stub_model,
             now=datetime(2026, 12, 10, 10, 0, tzinfo=UTC),
@@ -658,6 +548,7 @@ def test_subsequent_run_skips_seen_arxiv_papers_across_version_updates_before_tr
     assert (
         _run_cli(
             tmp_path,
+            argv=("run", "--days", "2"),
             transport=_recording_transport(run2_feed),
             stub_model=stub_model,
             now=datetime(2026, 12, 10, 11, 0, tzinfo=UTC),
