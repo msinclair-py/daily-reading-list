@@ -201,10 +201,6 @@ class ScheduleStatus:
     loaded: bool
     schedule_time: ScheduleTime | None = None
 
-    @property
-    def scheduled_time(self) -> str | None:
-        return str(self.schedule_time) if self.schedule_time is not None else None
-
     def format_summary(self) -> str:
         install_state = "installed" if self.installed else "not installed"
         load_state = "loaded" if self.loaded else "not loaded"

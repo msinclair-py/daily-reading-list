@@ -62,9 +62,12 @@ class HarnessRunner:
         self._model_resolver: ModelResolver = model_resolver or build_default_model
         self._alcf_token_resolver = alcf_token_resolver
         self._clock: Callable[[], datetime] = clock or _utc_now
-        self._os_hooks: OsHooks = (
-            os_hooks if os_hooks is not None else LaunchctlOsHooks(env=self._env)
-        )
+        self._os_hooks = os_hooks
+
+    def _active_os_hooks(self) -> OsHooks:
+        if self._os_hooks is None:
+            self._os_hooks = LaunchctlOsHooks(env=self._env)
+        return self._os_hooks
 
     @property
     def _output_dir(self) -> Path:
@@ -203,14 +206,14 @@ class HarnessRunner:
         return install_launchd_schedule(
             workspace_dir=self._workspace_dir,
             env=self._env,
-            os_hooks=self._os_hooks,
+            os_hooks=self._active_os_hooks(),
             schedule_time=schedule_time,
         )
 
     def schedule_status(self) -> ScheduleStatus:
         """Inspect current launchd installation, daily run time, and loaded state."""
-        return inspect_launchd_schedule(os_hooks=self._os_hooks)
+        return inspect_launchd_schedule(os_hooks=self._active_os_hooks())
 
     def uninstall_schedule(self) -> ScheduleStatus:
         """Unload and remove the user-level macOS launchd scheduled job idempotently."""
-        return uninstall_launchd_schedule(os_hooks=self._os_hooks)
+        return uninstall_launchd_schedule(os_hooks=self._active_os_hooks())

@@ -11,13 +11,13 @@ import sys
 
 import pytest
 
-from daily_reading_list import (
+from daily_reading_list import HarnessRunner
+from daily_reading_list.cli import main
+from daily_reading_list.scheduler import (
     LAUNCHD_LABEL,
-    HarnessRunner,
     LaunchctlOsHooks,
     ScheduleTime,
 )
-from daily_reading_list.cli import main
 from tests.support import (
     RecordingOsHooks,
     StubModelHarness,
@@ -139,7 +139,7 @@ def test_custom_schedule_time_validation_rollback_and_status_reporting(
     initial_status = runner.schedule_status()
     assert initial_status.installed is False
     assert initial_status.loaded is False
-    assert initial_status.scheduled_time is None
+    assert initial_status.schedule_time is None
 
     # Failed load on fresh install must not leave an unbootstrapped plist behind
     os_hooks.fail_next_load = True
@@ -164,7 +164,7 @@ def test_custom_schedule_time_validation_rollback_and_status_reporting(
     assert updated_status.installed is True
     assert updated_status.loaded is True
     assert updated_status.schedule_time == ScheduleTime(hour=6, minute=5)
-    assert updated_status.scheduled_time == "06:05"
+    assert str(updated_status.schedule_time) == "06:05"
     assert plistlib.loads(updated_status.plist_path.read_bytes())["StartCalendarInterval"] == {
         "Hour": 6,
         "Minute": 5,
@@ -175,7 +175,7 @@ def test_custom_schedule_time_validation_rollback_and_status_reporting(
     with pytest.raises(RuntimeError, match="simulated launchctl bootstrap failure"):
         main(("schedule", "install", "--time", "22:15"), runner=runner)
     rolled_back_status = runner.schedule_status()
-    assert rolled_back_status.scheduled_time == "06:05"
+    assert rolled_back_status.schedule_time == ScheduleTime(hour=6, minute=5)
     assert rolled_back_status.loaded is True
 
     # External unload while plist remains on disk reports installed + 06:05 + not loaded
@@ -224,7 +224,7 @@ def test_schedule_uninstall_unloads_removes_plist_and_succeeds_idempotently(
     post_status = runner.schedule_status()
     assert post_status.installed is False
     assert post_status.loaded is False
-    assert post_status.scheduled_time is None
+    assert post_status.schedule_time is None
 
     # Second uninstall when already removed succeeds idempotently
     assert main(("schedule", "uninstall"), runner=runner) == 0
