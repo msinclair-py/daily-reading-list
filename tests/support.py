@@ -37,6 +37,13 @@ def extract_initial_user_prompt(messages: list[ModelMessage]) -> str:
     return ""
 
 
+def extract_brief_card_html(rendered_html: str, title: str) -> str:
+    before_title, after_title = rendered_html.split(title, maxsplit=1)
+    card_prefix = before_title.rsplit('<details class="brief-card"', maxsplit=1)[1]
+    card_suffix = after_title.split("</details>", maxsplit=1)[0]
+    return f'<details class="brief-card"{card_prefix}{title}{card_suffix}</details>'
+
+
 def empty_scholarly_source_response(request: httpx.Request) -> httpx.Response:
     if request.url.host == "api.openalex.org":
         return httpx.Response(200, json={"results": []})

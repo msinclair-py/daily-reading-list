@@ -2,11 +2,83 @@
 
 from __future__ import annotations
 
-from datetime import UTC
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, date
 import html
+import json
 from pathlib import Path
 
 from daily_reading_list.domain import Digest, DigestPaper
+
+
+@dataclass(frozen=True)
+class RenderedDigestSite:
+    """File paths written when rendering a set of persisted Digests to static HTML."""
+
+    index_path: Path | None
+    dated_paths: tuple[Path, ...]
+
+    def all_paths(self) -> list[Path]:
+        if self.index_path is None:
+            return []
+        return [self.index_path, *self.dated_paths]
+
+
+def _format_paper_count(count: int) -> str:
+    return f"{count} Paper" if count == 1 else f"{count} Papers"
+
+_TOPIC_FILTER_SCRIPT_HTML = """  <script>
+    (function () {
+      var buttons = Array.prototype.slice.call(document.querySelectorAll("[data-topic-filter]"));
+      var cards = Array.prototype.slice.call(document.querySelectorAll(".brief-card[data-topics]"));
+      var statusEl = document.querySelector("[data-topic-filter-status]");
+      var defaultStatus = statusEl ? statusEl.textContent : "";
+      if (!buttons.length) {
+        return;
+      }
+      var activeTopic = "";
+      function applyTopicFilter(selectedTopic) {
+        activeTopic = selectedTopic;
+        var visibleCount = 0;
+        cards.forEach(function (item) {
+          var matchedTopics = [];
+          try {
+            matchedTopics = JSON.parse(item.getAttribute("data-topics") || "[]");
+          } catch (_err) {
+            matchedTopics = [];
+          }
+          var isMatch = !selectedTopic || matchedTopics.indexOf(selectedTopic) !== -1;
+          item.hidden = !isMatch;
+          if (isMatch) {
+            visibleCount += 1;
+          }
+        });
+        buttons.forEach(function (button) {
+          var buttonTopic = button.getAttribute("data-topic-filter") || "";
+          var isSelected = buttonTopic === selectedTopic;
+          button.classList.toggle("is-active", isSelected);
+          button.setAttribute("aria-pressed", isSelected ? "true" : "false");
+        });
+        if (statusEl) {
+          if (selectedTopic) {
+            var noun = visibleCount === 1 ? "Paper" : "Papers";
+            statusEl.textContent = "Showing " + visibleCount + " " + noun + " matching " + selectedTopic;
+          } else {
+            statusEl.textContent = defaultStatus;
+          }
+        }
+      }
+      buttons.forEach(function (button) {
+        button.addEventListener("click", function () {
+          var clickedTopic = button.getAttribute("data-topic-filter") || "";
+          var nextTopic = clickedTopic && clickedTopic === activeTopic ? "" : clickedTopic;
+          applyTopicFilter(nextTopic);
+        });
+      });
+    })();
+  </script>
+"""
 
 
 def format_abbreviated_authors(authors: list[str]) -> str:
@@ -35,6 +107,7 @@ def _render_paper_card(entry: DigestPaper) -> str:
     source = html.escape(paper.source, quote=True)
     badge = html.escape(entry.synthesis_basis, quote=True)
     escaped_topics = [html.escape(topic_name, quote=True) for topic_name in entry.matched_topics]
+    topics_json_attr = html.escape(json.dumps(entry.matched_topics), quote=True)
     topic_pills_html = "\n            ".join(
         f'<span class="topic-pill">{topic_label}</span>' for topic_label in escaped_topics
     )
@@ -56,7 +129,7 @@ def _render_paper_card(entry: DigestPaper) -> str:
     limitations = html.escape(ext.limitations_and_caveats, quote=True)
     relevance = html.escape(ext.topic_relevance, quote=True)
 
-    return f"""      <details class="brief-card">
+    return f"""      <details class="brief-card" data-topics="{topics_json_attr}">
         <summary class="brief-summary">
           <div class="brief-meta">
             {topic_pills_html}
@@ -100,7 +173,69 @@ def _render_paper_card(entry: DigestPaper) -> str:
       </details>"""
 
 
-def render_digest_html(digest: Digest, *, dry_run: bool = False) -> str:
+def _render_archive_nav(
+    *,
+    current_date: date,
+    archive_dates: Sequence[date],
+) -> str:
+    ordered_dates = sorted(set(archive_dates), reverse=True)
+    link_lines = ['        <a class="archive-link archive-latest-link" href="index.html">Latest</a>']
+    for item_date in ordered_dates:
+        iso_date = html.escape(item_date.isoformat(), quote=True)
+        is_current = current_date == item_date
+        active_class = " is-active" if is_current else ""
+        aria_attr = ' aria-current="page"' if is_current else ""
+        link_lines.append(
+            f'        <a class="archive-link{active_class}" href="{iso_date}.html" '
+            f'data-digest-date="{iso_date}"{aria_attr}>{iso_date}</a>'
+        )
+    links_html = "\n".join(link_lines)
+    return f"""    <nav class="archive-nav" aria-label="Digest Archive">
+      <span class="archive-label">Archive</span>
+      <div class="archive-links">
+{links_html}
+      </div>
+    </nav>
+"""
+
+
+def _render_topic_filter_bar(papers: Sequence[DigestPaper]) -> str:
+    if not papers:
+        return ""
+    topic_counts: dict[str, int] = {}
+    for entry in papers:
+        for topic_name in dict.fromkeys(entry.matched_topics):
+            topic_counts[topic_name] = topic_counts.get(topic_name, 0) + 1
+
+    total_count = len(papers)
+    total_label = _format_paper_count(total_count)
+    button_lines = [
+        '        <button type="button" class="topic-filter-button is-active" '
+        f'data-topic-filter="" aria-pressed="true">All Topics ({total_count})</button>'
+    ]
+    for topic_name, count in topic_counts.items():
+        escaped_topic = html.escape(topic_name, quote=True)
+        button_lines.append(
+            '        <button type="button" class="topic-filter-button" '
+            f'data-topic-filter="{escaped_topic}" aria-pressed="false">'
+            f"{escaped_topic} ({count})</button>"
+        )
+    buttons_html = "\n".join(button_lines)
+    return f"""    <section class="topic-filter-bar" aria-label="Topic Filters">
+      <div class="topic-filter-controls" role="toolbar" aria-label="Filter Briefs by Topic">
+{buttons_html}
+      </div>
+      <p class="topic-filter-status" data-topic-filter-status aria-live="polite">Showing all {total_label}</p>
+    </section>
+"""
+
+
+def render_digest_html(
+    digest: Digest,
+    *,
+    archive_dates: Sequence[date] = (),
+    dry_run: bool = False,
+) -> str:
     """Render a self-contained static HTML Digest safe for direct file:// browsing."""
     date_label = html.escape(digest.digest_date.isoformat(), quote=True)
     utc_generated = (
@@ -109,17 +244,25 @@ def render_digest_html(digest: Digest, *, dry_run: bool = False) -> str:
         else digest.generated_at.astimezone(UTC)
     )
     generated_label = html.escape(utc_generated.strftime("%Y-%m-%d %H:%M UTC"), quote=True)
-    paper_count = len(digest.papers)
-    count_label = f"{paper_count} Paper" if paper_count == 1 else f"{paper_count} Papers"
-    title_prefix = "Dry-Run Preview &mdash; " if dry_run else ""
-    dry_run_banner_html = (
-        '    <div class="dry-run-banner" role="status">'
-        "<strong>Dry-Run Preview</strong> &mdash; Candidate Papers were not marked seen in SQLite "
-        "and historical Digest records remain unchanged."
-        "</div>\n"
-        if dry_run
-        else ""
-    )
+    count_label = _format_paper_count(len(digest.papers))
+    if dry_run:
+        title_prefix = "Dry-Run Preview &mdash; "
+        dry_run_banner_html = (
+            '    <div class="dry-run-banner" role="status">'
+            "<strong>Dry-Run Preview</strong> &mdash; Candidate Papers were not marked seen in SQLite "
+            "and historical Digest records remain unchanged."
+            "</div>\n"
+        )
+        archive_nav_html = ""
+    else:
+        title_prefix = ""
+        dry_run_banner_html = ""
+        archive_nav_html = _render_archive_nav(
+            current_date=digest.digest_date,
+            archive_dates=archive_dates or (digest.digest_date,),
+        )
+    topic_filter_html = _render_topic_filter_bar(digest.papers)
+    script_html = _TOPIC_FILTER_SCRIPT_HTML if digest.papers else ""
 
     if digest.papers:
         cards_html = "\n".join(_render_paper_card(entry) for entry in digest.papers)
@@ -187,6 +330,9 @@ def render_digest_html(digest: Digest, *, dry_run: bool = False) -> str:
       border-radius: 12px;
       box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
       overflow: hidden;
+    }}
+    details.brief-card[hidden] {{
+      display: none;
     }}
     summary.brief-summary {{
       list-style: none;
@@ -310,6 +456,76 @@ def render_digest_html(digest: Digest, *, dry_run: bool = False) -> str:
       margin-bottom: 1.5rem;
       font-size: 0.92rem;
     }}
+    nav.archive-nav {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.65rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.7rem 1rem;
+      margin-bottom: 1.5rem;
+      font-size: 0.86rem;
+    }}
+    .archive-label {{
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      font-size: 0.76rem;
+      color: var(--muted);
+    }}
+    .archive-links {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem;
+    }}
+    .archive-link {{
+      display: inline-block;
+      color: var(--muted);
+      text-decoration: none;
+      font-weight: 600;
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+    }}
+    .archive-link.is-active {{
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }}
+    .topic-filter-bar {{
+      margin-bottom: 1.35rem;
+    }}
+    .topic-filter-controls {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+    }}
+    .topic-filter-button {{
+      appearance: none;
+      cursor: pointer;
+      font: inherit;
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 0.32rem 0.8rem;
+    }}
+    .topic-filter-button.is-active {{
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }}
+    .topic-filter-status {{
+      margin: 0.55rem 0 0;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }}
     .empty-digest {{
       background: var(--surface);
       border: 1px solid var(--border);
@@ -335,29 +551,40 @@ def render_digest_html(digest: Digest, *, dry_run: bool = False) -> str:
       <h1>Daily Reading List Digest</h1>
       <p class="digest-subtitle">{date_label} &middot; {count_label}</p>
     </header>
-    <div class="digest-list">
+{archive_nav_html}{topic_filter_html}    <div class="digest-list">
 {cards_html}
     </div>
   </main>
-</body>
+{script_html}</body>
 </html>
 """
 
 
-def write_digest_html(*, output_dir: Path, digest: Digest) -> Path:
-    """Write the self-contained dated Digest HTML and update the top-level index.html entry page."""
+def write_digest_site(*, output_dir: Path, digests: Sequence[Digest]) -> RenderedDigestSite:
+    """Render all dated Digest HTML pages and update index.html to the latest dated Digest."""
+    if not digests:
+        return RenderedDigestSite(index_path=None, dated_paths=())
     output_dir.mkdir(parents=True, exist_ok=True)
-    html_content = render_digest_html(digest)
-    dated_html_path = output_dir / f"{digest.digest_date.isoformat()}.html"
+    ordered_digests = sorted(digests, key=lambda item: item.digest_date, reverse=True)
+    archive_dates = [item.digest_date for item in ordered_digests]
     index_html_path = output_dir / "index.html"
-    dated_html_path.write_text(html_content, encoding="utf-8")
-    index_html_path.write_text(html_content, encoding="utf-8")
-    return index_html_path
+    dated_paths: list[Path] = []
+    for idx, item in enumerate(ordered_digests):
+        html_content = render_digest_html(item, archive_dates=archive_dates)
+        dated_path = output_dir / f"{item.digest_date.isoformat()}.html"
+        dated_path.write_text(html_content, encoding="utf-8")
+        dated_paths.append(dated_path)
+        if idx == 0:
+            index_html_path.write_text(html_content, encoding="utf-8")
+    return RenderedDigestSite(index_path=index_html_path, dated_paths=tuple(dated_paths))
 
 
 def write_dry_run_preview_html(*, output_dir: Path, digest: Digest) -> Path:
     """Write an isolated dry-run.html preview without modifying published Digest HTML files."""
     output_dir.mkdir(parents=True, exist_ok=True)
     preview_html_path = output_dir / "dry-run.html"
-    preview_html_path.write_text(render_digest_html(digest, dry_run=True), encoding="utf-8")
+    preview_html_path.write_text(
+        render_digest_html(digest, dry_run=True),
+        encoding="utf-8",
+    )
     return preview_html_path

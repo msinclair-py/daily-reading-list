@@ -13,17 +13,11 @@ from tests.support import (
     StubModelHarness,
     arxiv_entry,
     build_arxiv_atom_feed,
+    extract_brief_card_html,
     multi_source_transport,
     run_harness_cli,
     write_workspace_configs,
 )
-
-
-def _extract_brief_card_html(rendered_html: str, title: str) -> str:
-    before_title, after_title = rendered_html.split(title, maxsplit=1)
-    card_prefix = before_title.rsplit('<details class="brief-card">', maxsplit=1)[1]
-    card_suffix = after_title.split("</details>", maxsplit=1)[0]
-    return f'<details class="brief-card">{card_prefix}{title}{card_suffix}</details>'
 
 
 def test_multi_topic_candidate_is_merged_summarized_once_and_rendered_with_all_matched_topic_badges(
@@ -198,9 +192,9 @@ def test_multi_topic_candidate_is_merged_summarized_once_and_rendered_with_all_m
     assert by_id["2612.50002"].matched_topics == ["Generative Molecular Design"]
 
     rendered_html = (tmp_path / "output" / "index.html").read_text(encoding="utf-8")
-    assert rendered_html.count('<details class="brief-card">') == 2
+    assert rendered_html.count('<details class="brief-card"') == 2
 
-    cross_card = _extract_brief_card_html(rendered_html, cross_cutting_title)
+    cross_card = extract_brief_card_html(rendered_html, cross_cutting_title)
     assert '<span class="topic-pill">Agentic Scientific Workflows</span>' in cross_card
     assert '<span class="topic-pill">Generative Molecular Design</span>' in cross_card
     assert "Quantum Error Correction" not in cross_card
@@ -209,7 +203,7 @@ def test_multi_topic_candidate_is_merged_summarized_once_and_rendered_with_all_m
         in cross_card
     )
 
-    narrowed_card = _extract_brief_card_html(rendered_html, narrowed_title)
+    narrowed_card = extract_brief_card_html(rendered_html, narrowed_title)
     assert '<span class="topic-pill">Generative Molecular Design</span>' in narrowed_card
     assert "Agentic Scientific Workflows" not in narrowed_card
 
@@ -637,7 +631,7 @@ def test_zero_qualifying_papers_records_and_renders_dated_empty_state_digest(
 
     day1_html = day1_dated_path.read_text(encoding="utf-8")
     assert day1_html == index_path.read_text(encoding="utf-8")
-    assert '<details class="brief-card">' not in day1_html
+    assert '<details class="brief-card"' not in day1_html
     assert 'class="empty-digest"' in day1_html
     assert "2026-12-09" in day1_html
     assert "0 Papers" in day1_html
@@ -670,7 +664,11 @@ def test_zero_qualifying_papers_records_and_renders_dated_empty_state_digest(
 
     day2_dated_path = tmp_path / "output" / "2026-12-10.html"
     assert day2_dated_path.is_file()
-    assert day1_dated_path.read_text(encoding="utf-8") == day1_html
+    refreshed_day1_html = day1_dated_path.read_text(encoding="utf-8")
+    assert "2026-12-09 14:00 UTC" in refreshed_day1_html
+    assert "2026-12-10 07:00 UTC" not in refreshed_day1_html
+    assert 'href="2026-12-10.html"' in refreshed_day1_html
+    assert 'data-digest-date="2026-12-09" aria-current="page"' in refreshed_day1_html
     day2_html = index_path.read_text(encoding="utf-8")
     assert day2_html == day2_dated_path.read_text(encoding="utf-8")
     assert "2026-12-10" in day2_html

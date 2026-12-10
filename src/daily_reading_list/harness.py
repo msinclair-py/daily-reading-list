@@ -20,7 +20,11 @@ from daily_reading_list.config import (
 from daily_reading_list.digest_store import SqliteDigestStore
 from daily_reading_list.domain import Digest, DigestPaper, Paper
 from daily_reading_list.identity import deduplicate_discovered_papers
-from daily_reading_list.renderer import write_digest_html, write_dry_run_preview_html
+from daily_reading_list.renderer import (
+    RenderedDigestSite,
+    write_digest_site,
+    write_dry_run_preview_html,
+)
 from daily_reading_list.sources import build_sources
 
 
@@ -48,6 +52,22 @@ class HarnessRunner:
         self._alcf_token_resolver = alcf_token_resolver
         self._clock: Callable[[], datetime] = clock or _utc_now
 
+    @property
+    def _output_dir(self) -> Path:
+        return self._workspace_dir / "output"
+
+    def _open_store(self, *, read_only: bool = False) -> SqliteDigestStore:
+        return SqliteDigestStore(
+            self._workspace_dir / "data" / "digests.sqlite3",
+            read_only=read_only,
+        )
+
+    def _render_persisted_site(self, store: SqliteDigestStore) -> RenderedDigestSite:
+        return write_digest_site(
+            output_dir=self._output_dir,
+            digests=store.list_digests(),
+        )
+
     def run(self, *, days: int | None = None, dry_run: bool = False) -> Path:
         if days is not None and days < 1:
             msg = "Lookback window in days must be at least 1."
@@ -62,10 +82,7 @@ class HarnessRunner:
         )
 
         settings = topics_config.settings
-        store = SqliteDigestStore(
-            self._workspace_dir / "data" / "digests.sqlite3",
-            read_only=dry_run,
-        )
+        store = self._open_store(read_only=dry_run)
         now = self._clock()
         window = settings.compute_lookback_window(
             now=now,
@@ -140,20 +157,25 @@ class HarnessRunner:
                 papers=sorted(new_papers, key=DigestPaper.rank_key),
             )
             return write_dry_run_preview_html(
-                output_dir=self._workspace_dir / "output",
+                output_dir=self._output_dir,
                 digest=preview_digest,
             )
 
         scored_candidates = [
             unseen_by_id[paper_id] for paper_id in scored_ids if paper_id in unseen_by_id
         ]
-        persisted_digest = store.persist_digest_run(
+        store.persist_digest_run(
             digest_date=digest_date,
             generated_at=now,
             seen_candidates=[*already_seen_candidates, *scored_candidates],
             new_papers=new_papers,
         )
-        return write_digest_html(
-            output_dir=self._workspace_dir / "output",
-            digest=persisted_digest,
-        )
+        rendered_site = self._render_persisted_site(store)
+        if rendered_site.index_path is None:
+            msg = "Persisted Digest run left SQLite store without an entry page to render."
+            raise RuntimeError(msg)
+        return rendered_site.index_path
+
+    def render(self) -> list[Path]:
+        """Rebuild the latest entry page and all archived Digest HTML pages from SQLite."""
+        return self._render_persisted_site(self._open_store(read_only=True)).all_paths()

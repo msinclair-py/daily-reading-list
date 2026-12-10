@@ -39,6 +39,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Execute discovery, Triage, summarization, and preview HTML output without modifying SQLite.",
     )
+
+    subparsers.add_parser(
+        "render",
+        help="Rebuild the latest entry page and all archived Digest HTML pages from SQLite.",
+    )
     return parser
 
 
@@ -50,9 +55,12 @@ def main(
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    active_runner = runner or HarnessRunner()
     if args.command == "run":
-        active_runner = runner or HarnessRunner()
         active_runner.run(days=args.days, dry_run=args.dry_run)
+        return 0
+    if args.command == "render":
+        active_runner.render()
         return 0
 
     return 1
