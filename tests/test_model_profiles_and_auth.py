@@ -209,6 +209,11 @@ def test_starter_models_json_and_active_profile_switching_across_all_providers(
         and "inference-api.alcf.anl.gov" in p.base_url
     ]
     assert len(alcf_profiles) >= 1
+    assert starter.active_profile == "alcf-tara"
+    tara_profile = starter.profiles["alcf-tara"]
+    assert tara_profile.model == "openai/gpt-oss-120b"
+    assert tara_profile.base_url == "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1"
+    assert tara_profile.auth is not None and tara_profile.auth.type == "alcf_globus"
 
     # Real pydantic-ai Model construction across all starter profiles without deprecated model IDs
     for profile in starter.profiles.values():

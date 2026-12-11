@@ -208,7 +208,7 @@ class HarnessRunner:
         with self._open_http_client() as http_client:
             for source in build_sources(
                 client=http_client,
-                mailto=settings.mailto,
+                mailto=settings.resolve_mailto(self._env),
                 rss_feeds=settings.rss_feeds,
             ):
                 try:

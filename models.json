@@ -1,5 +1,5 @@
 {
-  "active_profile": "openai-default",
+  "active_profile": "alcf-tara",
   "triage_profile": null,
   "summarizer_profile": null,
   "profiles": {
@@ -33,9 +33,20 @@
         "env_var": "GEMINI_API_KEY"
       }
     },
+    "alcf-tara": {
+      "provider": "openai_compatible",
+      "model": "openai/gpt-oss-120b",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
     "alcf-sophia-vllm": {
       "provider": "openai_compatible",
-      "model": "meta-llama/Llama-3.3-70B-Instruct",
+      "model": "meta-llama/Meta-Llama-3.1-70B-Instruct",
       "base_url": "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
       "structured_output_mode": "prompted",
       "supports_tools": true,
