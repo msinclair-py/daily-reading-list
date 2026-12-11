@@ -1,0 +1,16 @@
+[Unit]
+Description=Daily Reading List Digest curation run
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/srv/daily-reading-list
+Environment="HOME=/home/ubuntu" "PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin" "PYDANTIC_AI_NO_BANNER=1" "UV_NO_PROGRESS=1"
+EnvironmentFile=-/etc/daily-reading-list/daily-reading-list.env
+ExecStart=/home/ubuntu/.local/bin/uv run --no-dev --frozen --directory /srv/daily-reading-list daily-reading-list run
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=daily-reading-list
