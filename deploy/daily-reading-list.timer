@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Daily Reading List Digest curation daily at 07:00 local time
+
+[Timer]
+OnCalendar=*-*-* 07:00:00
+Persistent=true
+RandomizedDelaySec=2m
+Unit=daily-reading-list.service
+
+[Install]
+WantedBy=timers.target

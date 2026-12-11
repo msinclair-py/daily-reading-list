@@ -1,0 +1,20 @@
+{$READING_LIST_DOMAIN:reading.example.com} {
+	root * /srv/daily-reading-list/output
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+		X-Robots-Tag "noindex, nofollow, noarchive"
+	}
+
+	@dotfiles path */.* .*
+	respond @dotfiles 404
+
+	# Optional HTTP Basic Auth (generate hash with `caddy hash-password`):
+	# basic_auth {
+	# 	reader $2a$14$REPLACE_WITH_CADDY_BCRYPT_HASH
+	# }
+
+	file_server
+}

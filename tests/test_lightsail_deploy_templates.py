@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+import configparser
+from pathlib import Path
+
+from daily_reading_list.config import OPENALEX_MAILTO_ENV_VAR
+from daily_reading_list.diagnostics import ALERT_WEBHOOK_URL_ENV_VAR
+
+
+def test_lightsail_deploy_templates_align_with_runtime_env_vars_and_static_output_boundary() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    deploy_dir = repo_root / "deploy"
+
+    service_path = deploy_dir / "daily-reading-list.service"
+    timer_path = deploy_dir / "daily-reading-list.timer"
+    caddyfile_path = deploy_dir / "Caddyfile"
+    env_example_path = deploy_dir / "daily-reading-list.env.example"
+    readme_path = deploy_dir / "README.md"
+
+    for expected_file in (
+        service_path,
+        timer_path,
+        caddyfile_path,
+        env_example_path,
+        readme_path,
+    ):
+        assert expected_file.is_file(), f"Missing deploy artifact: {expected_file}"
+
+    service_cfg = configparser.ConfigParser(interpolation=None)
+    service_cfg.read_string(service_path.read_text(encoding="utf-8"))
+    assert service_cfg.get("Service", "Type") == "oneshot"
+    assert service_cfg.get("Service", "WorkingDirectory") == "/srv/daily-reading-list"
+    exec_start = service_cfg.get("Service", "ExecStart")
+    assert "uv run" in exec_start
+    assert "--no-dev" in exec_start
+    assert "--frozen" in exec_start
+    assert "daily-reading-list run" in exec_start
+    service_env = service_cfg.get("Service", "Environment")
+    assert "PYDANTIC_AI_NO_BANNER=1" in service_env
+    assert "UV_NO_PROGRESS=1" in service_env
+    assert service_cfg.get("Service", "EnvironmentFile") == "-/etc/daily-reading-list/daily-reading-list.env"
+
+    timer_cfg = configparser.ConfigParser(interpolation=None)
+    timer_cfg.read_string(timer_path.read_text(encoding="utf-8"))
+    assert timer_cfg.get("Timer", "OnCalendar") == "*-*-* 07:00:00"
+    assert timer_cfg.get("Timer", "Persistent") == "true"
+    assert timer_cfg.get("Timer", "Unit") == "daily-reading-list.service"
+    assert timer_cfg.get("Install", "WantedBy") == "timers.target"
+
+    caddy_text = caddyfile_path.read_text(encoding="utf-8")
+    assert "root * /srv/daily-reading-list/output" in caddy_text
+    assert "/srv/daily-reading-list/data" not in caddy_text
+    assert "digests.sqlite3" not in caddy_text
+    assert "file_server" in caddy_text
+    assert "basic_auth" in caddy_text
+    assert "X-Robots-Tag" in caddy_text
+
+    env_text = env_example_path.read_text(encoding="utf-8")
+    assert f"{OPENALEX_MAILTO_ENV_VAR}=" in env_text
+    assert f"{ALERT_WEBHOOK_URL_ENV_VAR}=" in env_text
+    assert "sk-" not in env_text
+
+    readme_text = readme_path.read_text(encoding="utf-8")
+    assert OPENALEX_MAILTO_ENV_VAR in readme_text
+    assert ALERT_WEBHOOK_URL_ENV_VAR in readme_text
+    assert "alcf-tokens login inference" in readme_text
+    assert "daily-reading-list.timer" in readme_text
