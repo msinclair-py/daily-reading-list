@@ -5,9 +5,16 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, Self
+from typing import Annotated, Any, Final, Self
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 from pydantic_ai.profiles import ModelProfile as PydanticAIModelProfile
 
 from daily_reading_list.auth import (
@@ -32,6 +39,7 @@ from daily_reading_list.providers import (
 )
 
 __all__ = [
+    "OPENALEX_MAILTO_ENV_VAR",
     "AlcfAuthenticationError",
     "AlcfGlobusAuthConfig",
     "AlcfTokenResolver",
@@ -53,6 +61,9 @@ __all__ = [
     "load_topics_config",
     "resolve_alcf_globus_token",
 ]
+
+
+OPENALEX_MAILTO_ENV_VAR: Final = "OPENALEX_MAILTO"
 
 
 class RssFeedConfig(BaseModel):
@@ -95,6 +106,12 @@ class CurationSettings(BaseModel):
             stripped = value.strip()
             return stripped or None
         return value
+
+    def resolve_mailto(self, env: Mapping[str, str]) -> str | None:
+        if self.mailto is not None:
+            return self.mailto
+        env_mailto = env.get(OPENALEX_MAILTO_ENV_VAR, "").strip()
+        return env_mailto or None
 
     def compute_lookback_window(
         self,

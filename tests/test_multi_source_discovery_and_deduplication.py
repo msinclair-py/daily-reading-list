@@ -440,10 +440,43 @@ def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_exclus
             ws_no_mailto,
             transport=transport,
             stub_model=StubModelHarness(),
+            env={"OPENAI_API_KEY": "sk-key", "OPENALEX_MAILTO": "   "},
         )
         == 0
     )
     assert "mailto" not in openalex_requests[0].url.params
+
+    ws_env_mailto = tmp_path / "env_mailto"
+    write_workspace_configs(ws_env_mailto, topics=topics)
+    openalex_requests.clear()
+    assert (
+        run_harness_cli(
+            ws_env_mailto,
+            transport=transport,
+            stub_model=StubModelHarness(),
+            env={"OPENAI_API_KEY": "sk-key", "OPENALEX_MAILTO": "  vps-curator@lab.org  "},
+        )
+        == 0
+    )
+    assert openalex_requests[0].url.params["mailto"] == "vps-curator@lab.org"
+
+    ws_explicit_precedence = tmp_path / "explicit_mailto_precedence"
+    write_workspace_configs(
+        ws_explicit_precedence,
+        settings={"mailto": "curator@university.edu"},
+        topics=topics,
+    )
+    openalex_requests.clear()
+    assert (
+        run_harness_cli(
+            ws_explicit_precedence,
+            transport=transport,
+            stub_model=StubModelHarness(),
+            env={"OPENAI_API_KEY": "sk-key", "OPENALEX_MAILTO": "vps-curator@lab.org"},
+        )
+        == 0
+    )
+    assert openalex_requests[0].url.params["mailto"] == "curator@university.edu"
 
 
 def test_subsequent_runs_catch_up_from_last_digest_timestamp_bounded_by_max_lookback_days(
