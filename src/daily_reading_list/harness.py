@@ -92,7 +92,7 @@ class HarnessRunner:
 
     @property
     def _pdf_cache(self) -> PdfCache:
-        return PdfCache(self._workspace_dir / "data" / "pdfs")
+        return PdfCache(self._output_dir / "pdfs")
 
     def _open_store(self, *, read_only: bool = False) -> SqliteDigestStore:
         return SqliteDigestStore(

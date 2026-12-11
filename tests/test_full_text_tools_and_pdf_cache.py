@@ -737,9 +737,10 @@ def test_tier2_extracts_real_pymupdf_sections_without_backmatter_and_tier3_degra
         == 0
     )
 
-    # Exactly 3 valid open-access PDFs were cached on disk (including the unheaded letter); paywalled HTML was never cached
-    cached_pdfs = sorted((tmp_path / "data").rglob("*.pdf"))
+    # Exactly 3 valid open-access PDFs were cached inside the static output directory (never in data/); paywalled HTML was never cached
+    cached_pdfs = sorted((tmp_path / "output").rglob("*.pdf"))
     assert len(cached_pdfs) == 3
+    assert list((tmp_path / "data").rglob("*.pdf")) == []
     for pdf_file in cached_pdfs:
         assert pdf_file.read_bytes().startswith(b"%PDF-")
 
@@ -1266,7 +1267,13 @@ def _assert_no_broken_local_links(output_dir: Path) -> None:
         for href in parser.hrefs:
             if href.startswith(("http://", "https://", "mailto:", "#")):
                 continue
+            assert not href.startswith(("/", "..")), (
+                f"Local link '{href}' in {html_file.name} escapes static web root"
+            )
             target = (html_file.parent / href).resolve()
+            assert target.is_relative_to(output_dir.resolve()), (
+                f"Local link '{href}' in {html_file.name} resolves outside output/"
+            )
             assert target.is_file(), f"Broken local link '{href}' in {html_file.name}"
 
 
@@ -1446,15 +1453,16 @@ def test_rolling_seven_day_pdf_cache_prunes_on_day_eight_and_refreshes_archived_
         == 0
     )
     assert day1_cached_path.is_file()
-    assert not (tmp_path / "data" / "pdfs" / "2612.88308.pdf").exists()
+    assert not (output_dir / "pdfs" / "2612.88308.pdf").exists()
 
     # Day 8 real daily run (2026-12-08 07:00 UTC): prunes Day 1 PDF, keeps Day 4 & Day 8 PDFs,
     # and refreshes 2026-12-01.html so it contains zero broken Local PDF links
     assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t_day8) == 0
     assert not day1_cached_path.exists()
     assert day4_cached_path.is_file()
-    day8_cached_path = tmp_path / "data" / "pdfs" / "2612.88308.pdf"
+    day8_cached_path = output_dir / "pdfs" / "2612.88308.pdf"
     assert day8_cached_path.is_file()
+    assert list((tmp_path / "data").rglob("*.pdf")) == []
 
     refreshed_day1_links = _parse_action_links(
         extract_brief_card_html(
