@@ -404,8 +404,7 @@ def resolve_paper_full_text(
         looks_like_xml = (
             "xml" in content_type
             or is_structured_xml_url(url)
-            or stripped.startswith("<?xml")
-            or stripped.startswith("<article")
+            or stripped.startswith(("<?xml", "<article"))
         ) and not stripped.lower().startswith("<!doctype html")
 
         sections = (

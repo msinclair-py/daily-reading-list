@@ -497,8 +497,8 @@ def test_alcf_globus_auth_resolves_python_interface_cli_fallback_rotation_and_ex
             raise token_behavior["error"]
         return str(token_behavior["value"])
 
-    fake_auth.get_access_token = fake_get_access_token  # type: ignore[attr-defined]
-    fake_pkg.auth = fake_auth  # type: ignore[attr-defined]
+    monkeypatch.setattr(fake_auth, "get_access_token", fake_get_access_token, raising=False)
+    monkeypatch.setattr(fake_pkg, "auth", fake_auth, raising=False)
     monkeypatch.setitem(sys.modules, "alcf_tokens", fake_pkg)
     monkeypatch.setitem(sys.modules, "alcf_tokens.auth", fake_auth)
 

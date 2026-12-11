@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Final, Protocol
 
 SubprocessRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]

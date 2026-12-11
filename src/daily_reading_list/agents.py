@@ -34,9 +34,9 @@ from daily_reading_list.sources import normalize_arxiv_base_id
 __all__ = [
     "ABSTRACT_ONLY_SUMMARIZER_INSTRUCTIONS",
     "FULL_TEXT_SUMMARIZER_INSTRUCTIONS",
-    "SelectedPaper",
     "TOOL_SUMMARIZER_INSTRUCTIONS",
     "TRIAGE_INSTRUCTIONS",
+    "SelectedPaper",
     "summarize_paper",
     "triage_papers",
 ]

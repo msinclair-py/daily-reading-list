@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel
 from pydantic_ai.models import Model
@@ -23,7 +23,6 @@ if TYPE_CHECKING:
 
 ProviderType = Literal["openai", "anthropic", "google-gla", "openai_compatible"]
 StructuredOutputStrategy = Literal["auto", "native", "tool", "prompted"]
-_OutputModelT = TypeVar("_OutputModelT", bound=BaseModel)
 
 
 def effective_structured_output_mode(
@@ -58,12 +57,12 @@ def build_pydantic_ai_profile(
     return overrides
 
 
-def build_output_spec(
-    schema_type: type[_OutputModelT],
+def build_output_spec[OutputModelT: BaseModel](
+    schema_type: type[OutputModelT],
     *,
     structured_output_mode: StructuredOutputStrategy,
     supports_tools: bool,
-) -> OutputSpec[_OutputModelT]:
+) -> OutputSpec[OutputModelT]:
     """Wrap an Agent output schema according to the resolved structured-output mode."""
     effective_mode = effective_structured_output_mode(
         structured_output_mode=structured_output_mode,
@@ -126,7 +125,10 @@ class ResolvedStageModel:
     profile: ModelProfile
     model: Model
 
-    def output_type(self, schema_type: type[_OutputModelT]) -> OutputSpec[_OutputModelT]:
+    def output_type[OutputModelT: BaseModel](
+        self,
+        schema_type: type[OutputModelT],
+    ) -> OutputSpec[OutputModelT]:
         return build_output_spec(
             schema_type,
             structured_output_mode=self.profile.structured_output_mode,

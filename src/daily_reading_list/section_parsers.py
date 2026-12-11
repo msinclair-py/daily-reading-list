@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from html.parser import HTMLParser
 import re
 import statistics
-from typing import Any, Literal, TypedDict
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from html.parser import HTMLParser
+from typing import Any, Literal, TypedDict
 
 import pymupdf
 
@@ -497,15 +497,12 @@ def _is_pdf_section_heading(
     if _NUMBERED_HEADING_RE.fullmatch(text):
         return True
 
-    if (
+    return (
         body_font_size > 0.0
         and line.font_size >= body_font_size + 1.2
         and len(text.split()) <= 12
         and (text[0].isupper() or text[0].isdigit())
-    ):
-        return True
-
-    return False
+    )
 
 
 def _join_pdf_lines_into_paragraphs(lines: list[_PdfLine]) -> str:
@@ -544,7 +541,7 @@ def parse_pdf_sections(pdf_bytes: bytes, *, paper_title: str = "") -> tuple[Pape
         return ()
     try:
         doc = _open_pdf_stream(pdf_bytes)
-    except Exception:
+    except (RuntimeError, ValueError, TypeError, OSError):
         return ()
     try:
         lines = _extract_pdf_lines(doc)

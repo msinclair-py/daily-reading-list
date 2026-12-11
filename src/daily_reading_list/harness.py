@@ -40,6 +40,7 @@ from daily_reading_list.full_text import (
     resolve_paper_full_text,
 )
 from daily_reading_list.identity import deduplicate_discovered_papers
+from daily_reading_list.os_hooks import MacOsHooks, OsHooks
 from daily_reading_list.pdf_cache import PdfCache
 from daily_reading_list.renderer import (
     RenderedDigestSite,
@@ -47,7 +48,6 @@ from daily_reading_list.renderer import (
     write_dry_run_preview_html,
     write_failure_entry_page,
 )
-from daily_reading_list.os_hooks import MacOsHooks, OsHooks
 from daily_reading_list.scheduler import LaunchdScheduler
 from daily_reading_list.sources import build_sources
 

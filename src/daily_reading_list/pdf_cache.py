@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 import hashlib
 import os
-from pathlib import Path
 import re
+from datetime import datetime, timedelta
+from pathlib import Path
 from urllib.parse import quote
 
 _SAFE_STEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
 import html
 import re
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 
 from daily_reading_list.domain import Paper, Topic
 

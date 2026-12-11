@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import html
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-import html
-import json
 from pathlib import Path
 
 from daily_reading_list.domain import Digest, DigestPaper
@@ -254,8 +254,10 @@ def _render_topic_filter_bar(papers: Sequence[DigestPaper]) -> str:
     total_count = len(papers)
     total_label = _format_paper_count(total_count)
     button_lines = [
-        '        <button type="button" class="topic-filter-button is-active" '
-        f'data-topic-filter="" aria-pressed="true">All Topics ({total_count})</button>'
+        (
+            '        <button type="button" class="topic-filter-button is-active" '
+            f'data-topic-filter="" aria-pressed="true">All Topics ({total_count})</button>'
+        )
     ]
     for topic_name, count in topic_counts.items():
         escaped_topic = html.escape(topic_name, quote=True)
