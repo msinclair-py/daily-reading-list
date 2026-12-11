@@ -8,8 +8,8 @@ from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-ABSTRACT_ONLY_BASIS: Final[Literal["Abstract Only"]] = "Abstract Only"
-FULL_TEXT_BASIS: Final[Literal["Full Text"]] = "Full Text"
+ABSTRACT_ONLY_BASIS: Final = "Abstract Only"
+FULL_TEXT_BASIS: Final = "Full Text"
 SynthesisBasis = Literal["Full Text", "Abstract Only"]
 
 

@@ -295,9 +295,7 @@ class RssSource:
                     pdf_url = href
                 continue
             rel = (link_el.attrib.get("rel") or "alternate").lower()
-            if rel == "alternate" and not canonical_url:
-                canonical_url = href
-            elif not canonical_url:
+            if rel == "alternate" and not canonical_url or not canonical_url:
                 canonical_url = href
         if not canonical_url and raw_id.startswith(("http://", "https://")):
             canonical_url = raw_id

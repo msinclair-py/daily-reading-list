@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import contextlib
-from dataclasses import dataclass
 import os
-from pathlib import Path
 import plistlib
 import re
 import shutil
 import tempfile
-from typing import Any, Final
 import xml.parsers.expat
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final
 
 from daily_reading_list.os_hooks import (
     LaunchctlOsHooks,
@@ -162,18 +162,18 @@ def _extract_plist_schedule_time(plist_path: Path) -> ScheduleTime:
 
     if not isinstance(raw_plist, dict):
         msg = f"Invalid launchd plist root in '{plist_path}'."
-        raise ValueError(msg)
+        raise TypeError(msg)
 
     interval = raw_plist.get("StartCalendarInterval")
     if not isinstance(interval, dict):
         msg = f"Missing StartCalendarInterval dictionary in '{plist_path}'."
-        raise ValueError(msg)
+        raise TypeError(msg)
 
     raw_hour = interval.get("Hour")
     raw_minute = interval.get("Minute")
     if not isinstance(raw_hour, int) or not isinstance(raw_minute, int):
         msg = f"StartCalendarInterval in '{plist_path}' must define integer Hour and Minute."
-        raise ValueError(msg)
+        raise TypeError(msg)
     return ScheduleTime(hour=raw_hour, minute=raw_minute)
 
 

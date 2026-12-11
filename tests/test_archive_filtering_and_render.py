@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
-from html.parser import HTMLParser
 import json
 import os
-from pathlib import Path
 import sqlite3
+from datetime import UTC, datetime
+from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any
 
 import httpx

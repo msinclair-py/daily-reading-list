@@ -13,17 +13,14 @@ from daily_reading_list.config import (
     load_models_config,
     load_topics_config,
 )
-from tests.support import (
-    FIXED_NOW,
-    StubModelHarness as _StubModelHarness,
-    arxiv_entry as _arxiv_entry,
-    build_arxiv_atom_feed as _build_arxiv_atom_feed,
-    empty_scholarly_source_response as _empty_scholarly_source_response,
-    extract_brief_card_html as _extract_brief_card_html,
-    recording_arxiv_transport as _recording_transport,
-    run_harness_cli as _run_cli,
-    write_workspace_configs as _write_workspace_configs,
-)
+from tests.support import StubModelHarness as _StubModelHarness
+from tests.support import arxiv_entry as _arxiv_entry
+from tests.support import build_arxiv_atom_feed as _build_arxiv_atom_feed
+from tests.support import empty_scholarly_source_response as _empty_scholarly_source_response
+from tests.support import extract_brief_card_html as _extract_brief_card_html
+from tests.support import recording_arxiv_transport as _recording_transport
+from tests.support import run_harness_cli as _run_cli
+from tests.support import write_workspace_configs as _write_workspace_configs
 
 
 def test_cli_run_renders_self_contained_arxiv_abstract_digest_from_root_configs(

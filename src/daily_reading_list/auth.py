@@ -144,7 +144,7 @@ def _load_alcf_python_token_getter() -> Callable[[str], object] | None:
             continue
         getter = getattr(module, "get_access_token", None)
         if callable(getter):
-            return getter  # type: ignore[no-any-return]
+            return getter
     return None
 
 

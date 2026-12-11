@@ -146,9 +146,7 @@ class ArxivSource:
             published_raw = entry.findtext("atom:published", default="", namespaces=ATOM_NS).strip()
             if not published_raw:
                 continue
-            published_dt = datetime.fromisoformat(
-                published_raw.replace("Z", "+00:00")
-            ).astimezone(UTC)
+            published_dt = datetime.fromisoformat(published_raw).astimezone(UTC)
             if not window.contains_datetime(published_dt):
                 continue
 
