@@ -897,3 +897,139 @@ def test_same_day_reruns_with_zero_new_papers_update_and_clear_partial_run_warni
     assert "OpenAlex" in empty_partial_html
     assert 'class="empty-digest"' in empty_partial_html
     assert "succeeded cleanly" not in empty_partial_html.lower()
+
+
+def test_headless_failure_alert_webhook_delivers_ntfy_slack_discord_and_generic_json_safely(
+    tmp_path: Path,
+) -> None:
+    topics: list[dict[str, Any]] = [
+        {
+            "name": "Autonomous Materials Discovery",
+            "intent": "Self-driving laboratories and active learning for materials synthesis.",
+            "keywords": ["self-driving laboratory"],
+        }
+    ]
+    alcf_models_config: dict[str, Any] = {
+        "active_profile": "alcf-tara",
+        "profiles": {
+            "alcf-tara": {
+                "provider": "openai_compatible",
+                "model": "openai/gpt-oss-120b",
+                "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+                "structured_output_mode": "prompted",
+                "supports_tools": True,
+                "auth": {"type": "alcf_globus", "service": "inference"},
+            }
+        },
+    }
+    write_workspace_configs(
+        tmp_path,
+        topics=topics,
+        models_config=alcf_models_config,
+    )
+
+    captured_webhooks: list[httpx.Request] = []
+    webhook_behavior = {"fail_mode": ""}
+
+    def record_webhook(request: httpx.Request) -> httpx.Response:
+        captured_webhooks.append(request)
+        if webhook_behavior["fail_mode"] == "timeout":
+            msg = "Webhook endpoint timed out"
+            raise httpx.ConnectTimeout(msg, request=request)
+        if webhook_behavior["fail_mode"] == "http_500":
+            return httpx.Response(500, text="Webhook receiver error", request=request)
+        return httpx.Response(200, text="ok", request=request)
+
+    transport = multi_source_transport(extra=record_webhook)
+    failed_moment = datetime(2026, 12, 11, 13, 0, tzinfo=UTC)
+
+    def expired_globus_resolver(_service: str) -> str:
+        msg = "invalid_grant: 30-day Globus refresh session expired"
+        raise RuntimeError(msg)
+
+    def run_with_webhook(
+        webhook_url: str | None,
+        *,
+        argv: Sequence[str] = ("run",),
+    ) -> None:
+        env: dict[str, str] = {}
+        if webhook_url is not None:
+            env["DAILY_READING_LIST_ALERT_WEBHOOK_URL"] = webhook_url
+        runner = HarnessRunner(
+            workspace_dir=tmp_path,
+            env=env,
+            http_transport=transport,
+            model_resolver=StubModelHarness().resolve,
+            alcf_token_resolver=expired_globus_resolver,
+            clock=lambda: failed_moment,
+            os_hooks=RecordingOsHooks(),
+        )
+        main(argv, runner=runner)
+
+    # 1. Dry-run failures and blank webhook env vars never emit webhook requests
+    with pytest.raises(AlcfAuthenticationError):
+        run_with_webhook("https://ntfy.sh/daily-reading-list", argv=("run", "--dry-run"))
+    assert captured_webhooks == []
+
+    with pytest.raises(AlcfAuthenticationError):
+        run_with_webhook("   ")
+    assert captured_webhooks == []
+
+    # 2. ntfy.sh receives plain-text UTF-8 body with Title and high Priority headers
+    with pytest.raises(AlcfAuthenticationError):
+        run_with_webhook("https://ntfy.sh/daily-reading-list-alerts")
+    assert len(captured_webhooks) == 1
+    ntfy_req = captured_webhooks.pop()
+    assert str(ntfy_req.url) == "https://ntfy.sh/daily-reading-list-alerts"
+    assert ntfy_req.method == "POST"
+    assert ntfy_req.headers["title"] == "Daily Reading List: ALCF Auth Failed"
+    assert ntfy_req.headers["priority"] == "high"
+    ntfy_body = ntfy_req.content.decode("utf-8")
+    assert "alcf-tokens login inference" in ntfy_body
+
+    # 3. Slack incoming webhook receives strict {"text": ...} JSON payload
+    with pytest.raises(AlcfAuthenticationError):
+        run_with_webhook("https://hooks.slack.com/services/T000/B000/XXXX")
+    assert len(captured_webhooks) == 1
+    slack_req = captured_webhooks.pop()
+    slack_payload = json.loads(slack_req.content.decode("utf-8"))
+    assert set(slack_payload.keys()) == {"text"}
+    assert "Daily Reading List: ALCF Auth Failed" in slack_payload["text"]
+    assert "alcf-tokens login inference" in slack_payload["text"]
+
+    # 4. Discord webhook receives strict {"content": ...} JSON payload bounded to <= 2000 chars
+    with pytest.raises(AlcfAuthenticationError):
+        run_with_webhook("https://discord.com/api/webhooks/123456789/ephemeral-token")
+    assert len(captured_webhooks) == 1
+    discord_req = captured_webhooks.pop()
+    discord_payload = json.loads(discord_req.content.decode("utf-8"))
+    assert set(discord_payload.keys()) == {"content"}
+    assert len(discord_payload["content"]) <= 2000
+    assert "Daily Reading List: ALCF Auth Failed" in discord_payload["content"]
+    assert "alcf-tokens login inference" in discord_payload["content"]
+
+    # 5. Generic JSON webhook receives structured diagnostic fields
+    with pytest.raises(AlcfAuthenticationError):
+        run_with_webhook("https://alerts.example.org/hooks/digest-failure")
+    assert len(captured_webhooks) == 1
+    generic_req = captured_webhooks.pop()
+    generic_payload = json.loads(generic_req.content.decode("utf-8"))
+    assert generic_payload["title"] == "Daily Reading List: ALCF Auth Failed"
+    assert "alcf-tokens login inference" in generic_payload["message"]
+    assert "alcf-tokens login inference" in generic_payload["remediation"]
+    assert generic_payload["heading"] == "Authentication Failed: ALCF Globus Session Expired"
+    assert generic_payload["failed_at"] == "2026-12-11T13:00:00Z"
+    assert "alcf-tokens login inference" in generic_payload["text"]
+
+    # 6. Webhook timeouts, HTTP 500s, and invalid URLs never mask the underlying AlcfAuthenticationError
+    for fail_mode, target_url in (
+        ("timeout", "https://alerts.example.org/hooks/digest-failure"),
+        ("http_500", "https://alerts.example.org/hooks/digest-failure"),
+        ("", "not-a-valid-http-url"),
+    ):
+        webhook_behavior["fail_mode"] = fail_mode
+        with pytest.raises(AlcfAuthenticationError, match="alcf-tokens login inference"):
+            run_with_webhook(target_url)
+    assert 'class="failure-banner"' in (tmp_path / "output" / "index.html").read_text(
+        encoding="utf-8"
+    )

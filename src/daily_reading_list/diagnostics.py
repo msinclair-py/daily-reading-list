@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
+from typing import Final
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic_ai.exceptions import ModelAuthenticationError, ModelHTTPError
@@ -15,6 +19,10 @@ from daily_reading_list.config import (
     ModelsConfig,
 )
 from daily_reading_list.renderer import DiagnosticFailureBanner
+
+ALERT_WEBHOOK_URL_ENV_VAR: Final = "DAILY_READING_LIST_ALERT_WEBHOOK_URL"
+_WEBHOOK_TIMEOUT_SECONDS: Final = 10.0
+_DISCORD_MAX_CONTENT_CHARS: Final = 2000
 
 
 class TotalSourceOutageError(RuntimeError):
@@ -167,3 +175,91 @@ def classify_run_failure(
             "Check endpoint health and re-run."
         ),
     )
+
+
+def _format_iso_utc(moment: datetime) -> str:
+    utc_moment = (
+        moment.replace(tzinfo=UTC)
+        if moment.tzinfo is None
+        else moment.astimezone(UTC)
+    )
+    return utc_moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def deliver_failure_webhook(
+    *,
+    alert: RunFailureAlert,
+    env: Mapping[str, str],
+    http_transport: httpx.BaseTransport | None = None,
+) -> None:
+    """Deliver a best-effort failure alert to an optional headless webhook (`ntfy.sh`, Slack, Discord, or JSON)."""
+    webhook_url = env.get(ALERT_WEBHOOK_URL_ENV_VAR, "").strip()
+    if not webhook_url:
+        return
+
+    parsed = urlsplit(webhook_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return
+
+    host = (parsed.hostname or "").lower()
+    is_ntfy = host == "ntfy.sh" or host.endswith(".ntfy.sh") or host.startswith("ntfy.")
+    is_slack = host == "hooks.slack.com" or host.endswith(".slack.com")
+    is_discord = host in ("discord.com", "discordapp.com") or host.endswith(
+        (".discord.com", ".discordapp.com")
+    )
+
+    with contextlib.suppress(httpx.HTTPError, ValueError, OSError), httpx.Client(
+        transport=http_transport,
+        headers={"User-Agent": "daily-reading-list/0.1.0"},
+        timeout=_WEBHOOK_TIMEOUT_SECONDS,
+    ) as client:
+        if is_ntfy:
+            ascii_title = alert.notification_title.encode(
+                "ascii", errors="replace"
+            ).decode("ascii")
+            body = f"{alert.notification_message}\n\n{alert.banner.remediation}"
+            client.post(
+                webhook_url,
+                content=body.encode("utf-8"),
+                headers={
+                    "Content-Type": "text/plain; charset=utf-8",
+                    "Title": ascii_title,
+                    "Priority": "high",
+                    "Tags": "warning",
+                },
+            )
+        elif is_slack:
+            client.post(
+                webhook_url,
+                json={
+                    "text": (
+                        f"*{alert.notification_title}*\n"
+                        f"{alert.notification_message}\n"
+                        f"{alert.banner.remediation}"
+                    )
+                },
+            )
+        elif is_discord:
+            content = (
+                f"**{alert.notification_title}**\n"
+                f"{alert.notification_message}\n"
+                f"{alert.banner.remediation}"
+            )[:_DISCORD_MAX_CONTENT_CHARS]
+            client.post(webhook_url, json={"content": content})
+        else:
+            client.post(
+                webhook_url,
+                json={
+                    "title": alert.notification_title,
+                    "message": alert.notification_message,
+                    "heading": alert.banner.heading,
+                    "summary": alert.banner.summary,
+                    "remediation": alert.banner.remediation,
+                    "failed_at": _format_iso_utc(alert.banner.failed_at),
+                    "text": (
+                        f"{alert.notification_title}\n"
+                        f"{alert.notification_message}\n"
+                        f"{alert.banner.remediation}"
+                    ),
+                },
+            )

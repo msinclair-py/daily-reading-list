@@ -28,6 +28,7 @@ from daily_reading_list.diagnostics import (
     TotalSourceOutageError,
     TotalSummarizationOutageError,
     classify_run_failure,
+    deliver_failure_webhook,
     is_model_authentication_error,
     summarize_failure_detail,
     summarize_source_failure,
@@ -138,6 +139,11 @@ class HarnessRunner:
         self._os_hooks.notify_failure(
             title=alert.notification_title,
             message=alert.notification_message,
+        )
+        deliver_failure_webhook(
+            alert=alert,
+            env=self._env,
+            http_transport=self._http_transport,
         )
 
     def run(self, *, days: int | None = None, dry_run: bool = False) -> Path:
