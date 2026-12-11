@@ -23,7 +23,7 @@ def _pdf_filename_for_paper_id(paper_id: str) -> str:
 
 
 class PdfCache:
-    """Manages cached open-access PDFs inside the runtime data directory."""
+    """Manages cached open-access PDFs inside the rendered static output directory."""
 
     def __init__(self, cache_dir: Path) -> None:
         self._cache_dir = cache_dir
