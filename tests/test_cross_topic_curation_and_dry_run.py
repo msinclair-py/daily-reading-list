@@ -1,12 +1,24 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RetryFeedbackPart,
+    TextPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import Model
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 
+from daily_reading_list.config import ModelProfile
 from daily_reading_list.digest_store import SqliteDigestStore
 from tests.support import (
     FIXED_NOW,
@@ -14,6 +26,7 @@ from tests.support import (
     arxiv_entry,
     build_arxiv_atom_feed,
     extract_brief_card_html,
+    extract_initial_user_prompt,
     multi_source_transport,
     run_harness_cli,
     write_workspace_configs,
@@ -906,6 +919,228 @@ def test_cli_dry_run_renders_preview_html_while_leaving_sqlite_ledger_and_histor
     assert "Cryogenic Kerr Microcomb for Quantum Interconnects" in index_html_path.read_text(
         encoding="utf-8"
     )
+
+
+def test_triage_recovers_from_compound_batch_errors_and_resolves_journal_doi_aliases_for_arxiv_papers(
+    tmp_path: Path,
+) -> None:
+    topics = [
+        {
+            "name": "Biomolecular Structure & Function Prediction",
+            "intent": "Deep-learning methods for protein structure and variant effect prediction.",
+            "keywords": ["variant effect prediction", "protein language model"],
+        },
+        {
+            "name": "Machine Learning in Biology",
+            "intent": "Foundation models and representation learning for biological sequences.",
+            "keywords": ["genomic language model"],
+        },
+    ]
+    write_workspace_configs(
+        tmp_path,
+        topics=topics,
+        models_config={
+            "active_profile": "alcf-prompted",
+            "profiles": {
+                "alcf-prompted": {
+                    "provider": "openai_compatible",
+                    "model": "openai/gpt-oss-120b",
+                    "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+                    "structured_output_mode": "prompted",
+                    "supports_tools": True,
+                    "auth": {"type": "env", "env_var": "OPENAI_API_KEY"},
+                }
+            },
+        },
+    )
+
+    openalex_payload = {
+        "results": [
+            {
+                "id": "https://openalex.org/W440010001",
+                "doi": "https://doi.org/10.1186/s43042-026-00930-9",
+                "title": "Ensemble Variant Effect Prediction in Oncoproteins",
+                "publication_date": "2026-12-09",
+                "authorships": [{"author": {"display_name": "Ayten Dizkirici"}}],
+                "abstract_inverted_index": {
+                    "Unsupervised": [0],
+                    "variant": [1],
+                    "effect": [2],
+                    "prediction": [3],
+                    "ensemble.": [4],
+                },
+                "primary_location": {
+                    "is_oa": False,
+                    "landing_page_url": "https://doi.org/10.1186/s43042-026-00930-9",
+                    "source": {"display_name": "Genome Medicine"},
+                },
+            },
+            {
+                "id": "https://openalex.org/W440010002",
+                "ids": {
+                    "doi": "https://doi.org/10.1038/s41467-026-79488-4",
+                    "arxiv": "https://arxiv.org/abs/2604.22235",
+                },
+                "doi": "https://doi.org/10.1038/s41467-026-79488-4",
+                "title": "Learning-Augmented Industrial Cable Assembly",
+                "publication_date": "2026-12-09",
+                "authorships": [{"author": {"display_name": "Yunho Kim"}}],
+                "abstract_inverted_index": {
+                    "Industrial": [0],
+                    "robotic": [1],
+                    "assembly": [2],
+                    "controller.": [3],
+                },
+                "primary_location": {
+                    "is_oa": False,
+                    "landing_page_url": "https://doi.org/10.1038/s41467-026-79488-4",
+                    "source": {"display_name": "Nature Communications"},
+                },
+            },
+            {
+                "id": "https://openalex.org/W440010003",
+                "doi": "https://doi.org/10.1038/s41598-026-83998-y",
+                "title": "Protein Language Models for Thermal Adaptation in Glycoside Hydrolases",
+                "publication_date": "2026-12-09",
+                "authorships": [{"author": {"display_name": "Thien-Hoang Ho"}}],
+                "abstract_inverted_index": {
+                    "ESM2": [0],
+                    "protein": [1],
+                    "language": [2, 6],
+                    "model": [3, 7],
+                    "And": [4],
+                    "genomic": [5],
+                    "embeddings.": [8],
+                },
+                "primary_location": {
+                    "is_oa": False,
+                    "landing_page_url": "https://doi.org/10.1038/s41598-026-83998-y",
+                    "source": {"display_name": "Scientific Reports"},
+                },
+            },
+        ]
+    }
+
+    def handle_openalex(req: httpx.Request) -> httpx.Response:
+        search = req.url.params["search"]
+        if "variant effect prediction" in search:
+            return httpx.Response(200, json=openalex_payload)
+        if "genomic language model" in search:
+            return httpx.Response(200, json={"results": [openalex_payload["results"][2]]})
+        return httpx.Response(200, json={"results": []})
+
+    triage_attempts = 0
+    seen_candidate_payloads: list[list[dict[str, Any]]] = []
+
+    def latest_retry_feedback(messages: list[ModelMessage]) -> str:
+        if len(messages) <= 1 or not isinstance(messages[-1], ModelRequest):
+            return ""
+        chunks: list[str] = []
+        for part in messages[-1].parts:
+            if isinstance(part, (UserPromptPart, RetryFeedbackPart)) and isinstance(
+                part.content, str
+            ):
+                chunks.append(part.content)
+        return "\n".join(chunks)
+
+    def model_resolver(_profile: ModelProfile, _api_key: str) -> Model:
+        def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal triage_attempts
+            prompt_data = json.loads(extract_initial_user_prompt(messages))
+
+            if "candidate_papers" in prompt_data:
+                triage_attempts += 1
+                if triage_attempts == 1:
+                    seen_candidate_payloads.append(prompt_data["candidate_papers"])
+                feedback = latest_retry_feedback(messages)
+
+                first_paper_topics = (
+                    ["Biomolecular Structure & Function Prediction"]
+                    if "doi:10.1186/s43042-026-00930-9" in feedback
+                    else [
+                        "Biomolecular Structure & Function Prediction",
+                        "Machine Learning in Biology",
+                    ]
+                )
+                assessments: list[dict[str, Any]] = [
+                    {
+                        "paper_id": "doi:10.1186/s43042-026-00930-9",
+                        "relevance_score": 9,
+                        "matched_topics": first_paper_topics,
+                        "rationale": "Directly evaluates variant effect prediction in oncoproteins.",
+                    },
+                    {
+                        # Model echoes the paper's published journal DOI instead of arXiv ID 2604.22235
+                        "paper_id": "doi:10.1038/s41467-026-79488-4",
+                        "relevance_score": 1,
+                        "matched_topics": [],
+                        "rationale": "Industrial robotics unrelated to biomolecular prediction.",
+                    },
+                ]
+                if "doi:10.1038/s41598-026-83998-y" in feedback:
+                    assessments.append(
+                        {
+                            "paper_id": "doi:10.1038/s41598-026-83998-y",
+                            "relevance_score": 9,
+                            "matched_topics": [
+                                "Biomolecular Structure & Function Prediction",
+                                "Machine Learning in Biology",
+                            ],
+                            "rationale": "Applies ESM2 embeddings to enzyme thermal adaptation.",
+                        }
+                    )
+                return ModelResponse(parts=[TextPart(content=json.dumps({"assessments": assessments}))])
+
+            paper = prompt_data["paper"]
+            synthesis = {
+                "brief": {"takeaway": f"Concise synthesis for {paper['title']}."},
+                "extended_summary": {
+                    "problem_and_motivation": "Addresses biomolecular sequence-to-function gap.",
+                    "methodology_and_approach": "Unsupervised protein language model representations.",
+                    "key_findings": "Improves variant and thermostability prediction accuracy.",
+                    "limitations_and_caveats": "Synthesized from Abstract Only without full text.",
+                    "topic_relevance": "Directly matches configured biological prediction Topics.",
+                },
+            }
+            return ModelResponse(parts=[TextPart(content=json.dumps(synthesis))])
+
+        return FunctionModel(respond)
+
+    transport = multi_source_transport(openalex=handle_openalex)
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=transport,
+            model_resolver=model_resolver,
+        )
+        == 0
+    )
+
+    assert triage_attempts == 2
+    assert all(
+        "doi" not in item and "arxiv_id" not in item
+        for item in seen_candidate_payloads[0]
+    )
+
+    store = SqliteDigestStore(tmp_path / "data" / "digests.sqlite3")
+    digest = store.load_digest(FIXED_NOW.date())
+    assert [entry.paper.paper_id for entry in digest.papers] == [
+        "doi:10.1038/s41598-026-83998-y",
+        "doi:10.1186/s43042-026-00930-9",
+    ]
+
+    # Re-running against the same feed recognizes the below-threshold arXiv/DOI Paper (2604.22235)
+    # as already triaged and makes zero additional LLM calls.
+    assert (
+        run_harness_cli(
+            tmp_path,
+            transport=transport,
+            model_resolver=model_resolver,
+        )
+        == 0
+    )
+    assert triage_attempts == 2
+
 
 
 
