@@ -111,7 +111,13 @@ class Paper(BaseModel):
     def to_triage_prompt_dict(self) -> dict[str, Any]:
         return self.model_dump(
             mode="json",
-            exclude={"canonical_url", "open_access_url", "structured_url"},
+            exclude={
+                "canonical_url",
+                "open_access_url",
+                "structured_url",
+                "doi",
+                "arxiv_id",
+            },
             exclude_none=True,
         )
 

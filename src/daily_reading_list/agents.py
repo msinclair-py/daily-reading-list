@@ -29,7 +29,7 @@ from daily_reading_list.full_text import (
     SectionTocEntry,
 )
 from daily_reading_list.selection import SelectedPaper, select_digest_papers
-from daily_reading_list.sources import normalize_arxiv_base_id
+from daily_reading_list.sources import normalize_arxiv_base_id, normalize_doi
 
 __all__ = [
     "ABSTRACT_ONLY_SUMMARIZER_INSTRUCTIONS",
@@ -46,7 +46,8 @@ TRIAGE_INSTRUCTIONS = (
     "Score every candidate Paper in candidate_papers from 1 to 10 against the reader's Topic "
     "natural-language intents, list all genuinely matching Topics in matched_topics from each "
     "Paper's candidate_topics (in descending order of relevance), and provide a concise one-line "
-    "rationale."
+    "rationale. Echo each Paper's exact paper_id unchanged, include every candidate Paper once, "
+    "and never include Topics in matched_topics that do not appear in that Paper's candidate_topics."
 )
 
 ABSTRACT_ONLY_SUMMARIZER_INSTRUCTIONS = (
@@ -72,13 +73,61 @@ TOOL_SUMMARIZER_INSTRUCTIONS = (
     "and limitations_and_caveats reflect concrete details from the full text."
 )
 
+_AGENT_OUTPUT_RETRIES = 3
 _SUMMARIZER_TOOL_REQUEST_LIMIT = 12
 
 
 @dataclass(frozen=True)
 class _TriageBatchDeps:
     candidates_by_id: dict[str, Paper]
+    aliases_to_id: dict[str, str]
     min_relevance_score: int
+
+
+def _build_triage_alias_map(batch: Sequence[Paper]) -> dict[str, str]:
+    counts: dict[str, int] = {}
+    owner: dict[str, str] = {}
+    for paper in batch:
+        candidate_keys = {paper.paper_id.lower()}
+        if paper.doi:
+            norm_doi = normalize_doi(paper.doi)
+            if norm_doi:
+                candidate_keys.add(norm_doi)
+                candidate_keys.add(f"doi:{norm_doi}")
+        if paper.arxiv_id:
+            norm_arxiv = normalize_arxiv_base_id(paper.arxiv_id)
+            if norm_arxiv:
+                candidate_keys.add(norm_arxiv)
+        for key in candidate_keys:
+            counts[key] = counts.get(key, 0) + 1
+            owner[key] = paper.paper_id
+    return {key: pid for key, pid in owner.items() if counts[key] == 1}
+
+
+def _resolve_triage_paper_id(
+    raw_id: str,
+    *,
+    candidates_by_id: dict[str, Paper],
+    aliases_to_id: dict[str, str],
+) -> str | None:
+    stripped = raw_id.strip()
+    if stripped in candidates_by_id:
+        return stripped
+    lowered = stripped.lower()
+    if lowered in aliases_to_id:
+        return aliases_to_id[lowered]
+    norm_arxiv = normalize_arxiv_base_id(stripped)
+    if norm_arxiv in candidates_by_id:
+        return norm_arxiv
+    if norm_arxiv in aliases_to_id:
+        return aliases_to_id[norm_arxiv]
+    norm_doi = normalize_doi(stripped)
+    if norm_doi:
+        if f"doi:{norm_doi}" in candidates_by_id:
+            return f"doi:{norm_doi}"
+        if norm_doi in aliases_to_id:
+            return aliases_to_id[norm_doi]
+    return None
 
 
 def triage_papers(
@@ -103,6 +152,7 @@ def triage_papers(
         output_type=stage_model.output_type(TriageBatchOutput),
         deps_type=_TriageBatchDeps,
         instructions=TRIAGE_INSTRUCTIONS,
+        retries=_AGENT_OUTPUT_RETRIES,
     )
 
     @agent.output_validator
@@ -111,27 +161,30 @@ def triage_papers(
         output: TriageBatchOutput,
     ) -> TriageBatchOutput:
         candidates_by_id = ctx.deps.candidates_by_id
+        aliases_to_id = ctx.deps.aliases_to_id
         normalized_assessments: list[PaperTriageAssessment] = []
         seen_ids: set[str] = set()
+        errors: list[str] = []
         for item in output.assessments:
-            raw_id = item.paper_id.strip()
-            if raw_id in candidates_by_id:
-                normalized_id = raw_id
-            else:
-                normalized_id = normalize_arxiv_base_id(raw_id)
-            candidate = candidates_by_id.get(normalized_id)
-            if candidate is None:
-                msg = (
+            normalized_id = _resolve_triage_paper_id(
+                item.paper_id,
+                candidates_by_id=candidates_by_id,
+                aliases_to_id=aliases_to_id,
+            )
+            if normalized_id is None:
+                errors.append(
                     f"Unknown paper_id '{item.paper_id}'; "
                     f"expected one of {list(candidates_by_id.keys())}."
                 )
-                raise ModelRetry(msg)
+                continue
+            candidate = candidates_by_id[normalized_id]
             if normalized_id in seen_ids:
-                msg = (
+                errors.append(
                     f"Duplicate Triage assessment for paper_id '{normalized_id}'; "
                     "return a single merged assessment listing all matched_topics."
                 )
-                raise ModelRetry(msg)
+                continue
+            seen_ids.add(normalized_id)
 
             cleaned_topics = list(
                 dict.fromkeys(t.strip() for t in item.matched_topics if t.strip())
@@ -142,19 +195,18 @@ def triage_papers(
                 if topic_name not in candidate.candidate_topics
             ]
             if invalid_topics:
-                msg = (
+                errors.append(
                     f"Paper '{normalized_id}' matched_topics {invalid_topics} "
                     f"must belong to its eligible candidate_topics: {candidate.candidate_topics}."
                 )
-                raise ModelRetry(msg)
+                continue
             if item.relevance_score >= ctx.deps.min_relevance_score and not cleaned_topics:
-                msg = (
+                errors.append(
                     f"Paper '{normalized_id}' scored {item.relevance_score} and must specify at "
                     f"least one matched Topic from {candidate.candidate_topics}."
                 )
-                raise ModelRetry(msg)
+                continue
 
-            seen_ids.add(normalized_id)
             normalized_assessments.append(
                 item.model_copy(
                     update={
@@ -166,13 +218,15 @@ def triage_papers(
 
         missing_ids = [pid for pid in candidates_by_id if pid not in seen_ids]
         if missing_ids:
-            msg = f"Missing Triage assessments for candidate paper_ids: {missing_ids}."
-            raise ModelRetry(msg)
+            errors.append(f"Missing Triage assessments for candidate paper_ids: {missing_ids}.")
+        if errors:
+            raise ModelRetry("\n".join(errors))
         return TriageBatchOutput(assessments=normalized_assessments)
 
     for start in range(0, len(candidates), batch_size):
         batch = candidates[start : start + batch_size]
         batch_by_id = {paper.paper_id: paper for paper in batch}
+        batch_aliases = _build_triage_alias_map(batch)
         eligible_topic_names = {
             topic_name
             for paper in batch
@@ -195,6 +249,7 @@ def triage_papers(
             prompt,
             deps=_TriageBatchDeps(
                 candidates_by_id=batch_by_id,
+                aliases_to_id=batch_aliases,
                 min_relevance_score=min_relevance_score,
             ),
         )
@@ -243,6 +298,7 @@ def _run_tool_equipped_summarizer(
         output_type=stage_model.output_type(PaperSynthesis),
         deps_type=ExtractedFullText,
         instructions=TOOL_SUMMARIZER_INSTRUCTIONS,
+        retries=_AGENT_OUTPUT_RETRIES,
     )
 
     @agent.tool
@@ -315,6 +371,7 @@ def summarize_paper(
         stage_model.model,
         output_type=stage_model.output_type(PaperSynthesis),
         instructions=FULL_TEXT_SUMMARIZER_INSTRUCTIONS,
+        retries=_AGENT_OUTPUT_RETRIES,
     )
     prompt = json.dumps(
         {
@@ -342,6 +399,7 @@ def _summarize_paper_abstract(
         stage_model.model,
         output_type=stage_model.output_type(PaperSynthesis),
         instructions=ABSTRACT_ONLY_SUMMARIZER_INSTRUCTIONS,
+        retries=_AGENT_OUTPUT_RETRIES,
     )
     prompt = json.dumps(
         {

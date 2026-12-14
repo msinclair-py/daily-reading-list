@@ -9,7 +9,7 @@ import httpx
 
 from daily_reading_list.config import RssFeedConfig
 from daily_reading_list.domain import DateWindow, Paper, Topic
-from daily_reading_list.sources._common import normalize_arxiv_base_id
+from daily_reading_list.sources._common import normalize_arxiv_base_id, normalize_doi
 from daily_reading_list.sources.arxiv import ArxivSource
 from daily_reading_list.sources.europe_pmc import EuropePmcSource
 from daily_reading_list.sources.openalex import OpenAlexSource
@@ -50,4 +50,5 @@ __all__ = [
     "Source",
     "build_sources",
     "normalize_arxiv_base_id",
+    "normalize_doi",
 ]
