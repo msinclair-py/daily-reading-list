@@ -1,0 +1,3 @@
+# Staged deterministic discovery and isolated per-paper agents
+
+Although this project is an agentic literature harness built on `pydantic-ai`, scholarly Source querying, pagination, and cross-day deduplication run in deterministic Python rather than inside an autonomous multi-turn search agent. `pydantic-ai` is scoped to two bounded stages: batched abstract Triage and isolated single-Paper summarization runs (equipped with section-inspection tools only for long full-text Papers, falling back to inline text when tool calling is unavailable). This prevents multi-Paper PDF context blowup and avoids brittle open-ended tool loops when switching between commercial frontier APIs and open-weight models served on ALCF vLLM endpoints.

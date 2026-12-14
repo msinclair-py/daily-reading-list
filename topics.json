@@ -12,29 +12,87 @@
   },
   "topics": [
     {
-      "name": "Agentic Scientific Workflows",
-      "intent": "Research on LLM-driven autonomous or staged scientific workflows, literature synthesis, tool-augmented hypothesis testing, and reliable structured evaluation in science and engineering.",
+      "name": "Molecular Simulation & Computational Biophysics",
+      "intent": "Atomistic, coarse-grained, and enhanced-sampling molecular dynamics simulations, free-energy calculations, force-field or neural-network potential development, and physical modeling of biomolecular dynamics, conformational landscapes, membranes, and macromolecular interactions.",
       "keywords": [
-        "scientific workflow",
-        "autonomous research agent",
-        "literature synthesis"
+        "molecular dynamics",
+        "molecular simulation",
+        "computational biophysics",
+        "biomolecular simulation",
+        "enhanced sampling",
+        "force field"
       ],
       "exclude_keywords": [
-        "cryptocurrency",
-        "ad bidding"
+        "traffic simulation",
+        "reservoir simulation",
+        "cosmological simulation"
       ]
     },
     {
-      "name": "Generative Molecular & Materials Design",
-      "intent": "Generative modeling, flow matching, diffusion models, and active learning applied to molecular discovery, protein design, or crystalline materials.",
+      "name": "Biomolecular Structure & Function Prediction",
+      "intent": "Computational and machine-learning methods for predicting 3D structures, conformational ensembles, complexes, and functional properties of proteins, nucleic acids, and biomolecular assemblies, including sequence-to-function modeling, binding or catalytic site prediction, and variant effect prediction.",
       "keywords": [
-        "molecular generation",
-        "protein design",
-        "flow matching materials"
+        "structure prediction",
+        "function prediction",
+        "protein language model",
+        "variant effect prediction",
+        "conformational ensemble",
+        "binding site prediction"
       ],
       "exclude_keywords": [
-        "video generation",
-        "text-to-image advertising"
+        "reinforced concrete",
+        "seismic",
+        "stock price"
+      ]
+    },
+    {
+      "name": "Computational Drug Design",
+      "intent": "Structure-based, ligand-based, and generative drug design, virtual screening, molecular docking, binding affinity and ADMET prediction, lead optimization, and de novo small-molecule, peptide, or biologic therapeutic design.",
+      "keywords": [
+        "drug design",
+        "drug discovery",
+        "virtual screening",
+        "molecular docking",
+        "lead optimization",
+        "molecular generation"
+      ],
+      "exclude_keywords": [
+        "health economics",
+        "medication adherence",
+        "pharmacy practice"
+      ]
+    },
+    {
+      "name": "Machine Learning in Biology",
+      "intent": "Machine learning, deep learning, foundation models, and generative or representation-learning methods developed for biological sequences, single-cell and spatial multi-omics, cellular perturbation modeling, and systems biology.",
+      "keywords": [
+        "machine learning in biology",
+        "computational biology",
+        "biological sequence",
+        "protein representation",
+        "genomic language model",
+        "multi-omics"
+      ],
+      "exclude_keywords": [
+        "crop yield",
+        "livestock"
+      ]
+    },
+    {
+      "name": "Cancer Biology",
+      "intent": "Mechanistic, genomic, computational, and translational cancer biology, including oncogenic signaling, tumorigenesis, tumor microenvironment and immune evasion, metastasis, therapeutic resistance mechanisms, and novel oncology target discovery.",
+      "keywords": [
+        "cancer biology",
+        "cancer genomics",
+        "tumor microenvironment",
+        "tumorigenesis",
+        "oncogenic",
+        "therapeutic resistance"
+      ],
+      "exclude_keywords": [
+        "case report",
+        "retrospective cohort",
+        "quality of life questionnaire"
       ]
     }
   ]
