@@ -1,0 +1,1798 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ page_title }}</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html { -webkit-text-size-adjust: 100%; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      transition: background-color 160ms ease, color 160ms ease;
+    }
+    button { font: inherit; }
+    [hidden] { display: none !important; }
+
+    /* Validated in the desert flip-card UI prototype */
+    .flip-scene { perspective: 1300px; }
+    .flip-inner {
+      display: grid;
+      position: relative;
+      width: 100%;
+      height: 100%;
+      transform-style: preserve-3d;
+      transition: transform 420ms cubic-bezier(0.22, 0.75, 0.25, 1);
+    }
+    .flip-scene.is-flipped-y .flip-inner { transform: rotateY(180deg); }
+    .flip-face {
+      grid-area: 1 / 1;
+      backface-visibility: hidden;
+      -webkit-backface-visibility: hidden;
+      transition: visibility 0s linear 210ms;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-width: 0;
+    }
+    .flip-face-back-y { transform: rotateY(180deg); }
+    .flip-scene:not(.is-flipped-y) .flip-face-back { pointer-events: none; visibility: hidden; }
+    .flip-scene.is-flipped-y .flip-face-front { pointer-events: none; visibility: hidden; }
+    .flip-scene:not(.is-flipped-y) .flip-face-front,
+    .flip-scene.is-flipped-y .flip-face-back { visibility: visible; transition-delay: 0s; }
+    @media (prefers-reduced-motion: reduce) {
+      .flip-inner { transition: none; transform: none !important; }
+      .flip-face-back-y { transform: none; }
+      .flip-scene.is-flipped-y .flip-face-front { display: none; }
+      .flip-scene:not(.is-flipped-y) .flip-face-back { display: none; }
+    }
+
+    /* =========================================================================
+       LAYOUT C (DEFAULT) — CHIHUAHUAN SPLIT WORKBENCH
+       Walnut left rail (#281F1A / #382C25, warm sand #F3EAD9, agave #7EA882),
+       warm dune-tan canvas (#F1E9DD), 2-col sandstone/adobe deck (#FFFDF9 / #F6EBDC,
+       burnt-sienna #BF5630, sage #E2ECE1 / #385B43), docked right inspector.
+       ========================================================================= */
+    body[data-layout="workbench"] {
+      --canvas-bg: #F1E9DD;
+      --card-front: #FFFDF9;
+      --card-back: #F6EBDC;
+      --card-border: #D5C5B0;
+      --card-border-hover: #A68A6D;
+      --ink: #251B15;
+      --muted: #6A5749;
+      --accent: #BF5630;
+      --pill-bg: #E2ECE1;
+      --pill-ink: #385B43;
+      --ochre-bg: #F3E4C2;
+      --ochre-ink: #7A5119;
+      background: var(--canvas-bg);
+      color: var(--ink);
+    }
+
+    /* =========================================================================
+       LAYOUT A (ALTERNATE) — SONORA FIELD GRID
+       Sun-bleached sandstone (#F4EDE1), parchment fronts (#FCF9F3), adobe backs
+       (#F3E4D1), terracotta (#C25E36), sage (#DFEADF / #3F644A), ironwood (#2A1E17).
+       ========================================================================= */
+    body[data-layout="field_grid"] {
+      --canvas-bg: #F4EDE1;
+      --card-front: #FCF9F3;
+      --card-back: #F3E4D1;
+      --card-border: #D9C9B2;
+      --card-border-hover: #C25E36;
+      --ink: #2A1E17;
+      --muted: #6C5849;
+      --accent: #C25E36;
+      --pill-bg: #DFEADF;
+      --pill-ink: #3F644A;
+      --ochre-bg: #F3E4C2;
+      --ochre-ink: #7A5119;
+      background: var(--canvas-bg);
+      color: var(--ink);
+    }
+
+    /* Shell visibility & grid geometry */
+    body[data-layout="workbench"] .field-masthead { display: none; }
+    body[data-layout="field_grid"] .workbench-rail { display: none; }
+    body[data-layout="field_grid"] .workbench-inspector { display: none !important; }
+    body[data-layout="field_grid"] .workbench-main-bar { display: none; }
+
+    body[data-layout="workbench"] .app-shell {
+      display: grid;
+      grid-template-columns: 260px minmax(0, 1fr) 400px;
+      min-height: 100vh;
+    }
+    body[data-layout="workbench"] .app-shell.no-inspector {
+      grid-template-columns: 260px minmax(0, 1fr);
+    }
+    body[data-layout="field_grid"] .app-shell {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 1.75rem 1.5rem 5rem;
+      display: block;
+    }
+
+    /* Walnut left navigation rail (Workbench) */
+    .workbench-rail {
+      background: #281F1A;
+      color: #F3EAD9;
+      padding: 1.35rem 1.1rem 4rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+    .rail-logo {
+      margin: 0;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.22rem;
+      font-weight: 700;
+      color: #FFF9F0;
+    }
+    .rail-logo-sub {
+      font-size: 0.76rem;
+      color: #BCA995;
+      margin-top: 0.2rem;
+    }
+    .rail-layout-switch {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.25rem;
+      background: #1D1612;
+      border: 1px solid #4D3D34;
+      border-radius: 8px;
+      padding: 0.22rem;
+      margin-top: 0.65rem;
+    }
+    .rail-layout-btn {
+      border: none;
+      background: transparent;
+      color: #BCA995;
+      font-size: 0.75rem;
+      font-weight: 700;
+      padding: 0.32rem 0.4rem;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .rail-layout-btn.is-active {
+      background: #BF5630;
+      color: #FFFDF9;
+    }
+    .rail-profile-box {
+      background: #382C25;
+      border: 1px solid #4D3D34;
+      border-radius: 10px;
+      padding: 0.78rem 0.85rem;
+    }
+    .rail-profile-label {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #7EA882;
+      font-weight: 700;
+    }
+    .rail-profile-name {
+      font-size: 0.92rem;
+      font-weight: 700;
+      margin: 0.2rem 0 0.5rem;
+      color: #F3EAD9;
+    }
+    .rail-profile-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+    .rail-action-btn {
+      display: block;
+      width: 100%;
+      border: 1px solid #635044;
+      background: #201814;
+      color: #F3EAD9;
+      text-decoration: none;
+      text-align: center;
+      border-radius: 6px;
+      padding: 0.36rem 0.6rem;
+      font-size: 0.77rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .rail-action-btn:hover { border-color: #7EA882; }
+    .rail-nav-group h3 {
+      margin: 0 0 0.42rem;
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.09em;
+      color: #BCA995;
+    }
+    .rail-nav-btn,
+    .rail-archive-link {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.4rem;
+      width: 100%;
+      border: 1px solid transparent;
+      background: transparent;
+      color: #E2D4C3;
+      text-decoration: none;
+      font-size: 0.81rem;
+      font-weight: 600;
+      padding: 0.38rem 0.55rem;
+      border-radius: 6px;
+      cursor: pointer;
+      text-align: left;
+      margin-bottom: 0.16rem;
+    }
+    .rail-archive-link {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem;
+    }
+    .rail-nav-btn:hover,
+    .rail-archive-link:hover { background: rgba(255, 255, 255, 0.06); }
+    .rail-nav-btn.is-active,
+    .rail-archive-link.is-active {
+      background: #BF5630;
+      color: #FFFDF9;
+    }
+    .rail-nav-btn.is-former-personal:not(.is-active) {
+      border-style: dashed;
+      border-color: #6B584B;
+      color: #BCA995;
+    }
+    .rail-count {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.74rem;
+      opacity: 0.9;
+    }
+
+    /* Sonora Field Grid Top Masthead */
+    .field-masthead {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 1rem;
+      padding-bottom: 1.15rem;
+      border-bottom: 2px solid #D9C9B2;
+      margin-bottom: 1.15rem;
+    }
+    .field-eyebrow {
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      color: #C25E36;
+      font-weight: 700;
+      margin-bottom: 0.25rem;
+    }
+    .field-brand h1 {
+      margin: 0;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.95rem;
+      font-weight: 700;
+      color: #2A1E17;
+    }
+    .field-subtitle {
+      margin: 0.2rem 0 0;
+      color: #6C5849;
+      font-size: 0.9rem;
+    }
+    .field-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.6rem;
+    }
+    .field-layout-switch {
+      display: inline-flex;
+      align-items: center;
+      background: #E8DEC9;
+      border: 1px solid #CBB89E;
+      border-radius: 999px;
+      padding: 0.2rem;
+      gap: 0.15rem;
+    }
+    .field-layout-btn {
+      border: none;
+      background: transparent;
+      color: #6C5849;
+      font-size: 0.76rem;
+      font-weight: 700;
+      padding: 0.24rem 0.65rem;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .field-layout-btn.is-active {
+      background: #C25E36;
+      color: #FFFDF9;
+    }
+    .field-archive-pills {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.28rem;
+      background: #EAE0CF;
+      padding: 0.24rem 0.35rem;
+      border-radius: 999px;
+      border: 1px solid #D9C9B2;
+    }
+    .field-archive-link {
+      text-decoration: none;
+      color: #6C5849;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.76rem;
+      font-weight: 700;
+      padding: 0.22rem 0.58rem;
+      border-radius: 999px;
+    }
+    .field-archive-link.is-active {
+      background: #FCF9F3;
+      color: #2A1E17;
+      box-shadow: 0 1px 2px rgba(42, 30, 23, 0.1);
+    }
+    .field-profile-cluster {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem;
+    }
+    .field-pill-link,
+    .field-pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      background: #FCF9F3;
+      border: 1px solid #BFA88B;
+      border-radius: 999px;
+      padding: 0.32rem 0.8rem;
+      font-size: 0.8rem;
+      font-weight: 700;
+      color: #2A1E17;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .field-pill-link.is-authed {
+      border-color: #3F644A;
+      background: #DFEADF;
+      color: #3F644A;
+    }
+    .field-topic-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.42rem;
+      margin-bottom: 1.15rem;
+    }
+    body[data-layout="workbench"] .field-topic-toolbar { display: none; }
+    .field-topic-chip {
+      border: 1px solid #D9C9B2;
+      background: #FCF9F3;
+      color: #6C5849;
+      border-radius: 999px;
+      padding: 0.28rem 0.78rem;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .field-topic-chip.is-active {
+      background: #3F644A;
+      border-color: #3F644A;
+      color: #FFFDF9;
+    }
+    .field-topic-chip.is-former-personal:not(.is-active) {
+      background: #EFE7DA;
+      border-style: dashed;
+      border-color: #B9A58D;
+      color: #7A6757;
+    }
+
+    /* Main canvas & banners */
+    body[data-layout="workbench"] .digest-main {
+      padding: 1.4rem 1.45rem 5rem;
+      min-width: 0;
+    }
+    .workbench-main-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.6rem;
+      margin-bottom: 1.1rem;
+      padding-bottom: 0.75rem;
+      border-bottom: 1px solid var(--card-border);
+    }
+    .workbench-main-bar h2 {
+      margin: 0;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.38rem;
+    }
+    .workbench-hint {
+      font-size: 0.79rem;
+      color: var(--muted);
+    }
+
+    .banner-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+      margin-bottom: 1.15rem;
+    }
+    .banner-stack:empty { display: none; }
+    .desert-banner {
+      border-radius: 10px;
+      padding: 0.85rem 1.1rem;
+      font-size: 0.89rem;
+      line-height: 1.5;
+    }
+    .desert-banner-alert {
+      background: #FDF0EC;
+      border: 1.5px solid #C85A38;
+      color: #5E2110;
+    }
+    .desert-banner-warn {
+      background: #F6ECDA;
+      border: 1px solid #CFA86B;
+      color: #5F4215;
+    }
+    .desert-banner-info {
+      background: #EAEFE8;
+      border: 1px solid #9BB59D;
+      color: #28452F;
+    }
+    .desert-banner-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.5rem;
+      margin-bottom: 0.25rem;
+    }
+    .desert-banner-ts {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem;
+      font-weight: 700;
+    }
+    .desert-banner ul {
+      margin: 0.4rem 0 0;
+      padding-left: 1.2rem;
+    }
+
+    /* Personal Digest States (a)-(d) & Cards Stage */
+    .personal-state-callout {
+      background: linear-gradient(180deg, #EFE5D4 0%, #E8DAC3 100%);
+      border: 1px solid #CDB89C;
+      border-left: 5px solid var(--accent);
+      border-radius: 12px;
+      padding: 1rem 1.15rem;
+      margin-bottom: 1.15rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+    }
+    .personal-state-callout h3 {
+      margin: 0 0 0.22rem;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.05rem;
+    }
+    .personal-state-callout p {
+      margin: 0;
+      font-size: 0.87rem;
+      color: var(--muted);
+    }
+    .personal-state-cta {
+      display: inline-block;
+      background: #281F1A;
+      color: #F3EAD9;
+      text-decoration: none;
+      font-size: 0.8rem;
+      font-weight: 700;
+      padding: 0.45rem 0.85rem;
+      border-radius: 8px;
+      white-space: nowrap;
+    }
+    .personal-state-strip {
+      background: rgba(217, 201, 178, 0.35);
+      border: 1px dashed var(--card-border);
+      border-radius: 8px;
+      padding: 0.52rem 0.85rem;
+      margin-bottom: 1rem;
+      font-size: 0.82rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    /* Unified 2-col deck in Workbench vs Stacked 3-col shelves in Field Grid */
+    body[data-layout="workbench"] .digest-cards-stage {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.95rem;
+      align-items: stretch;
+    }
+    @media (max-width: 640px) {
+      body[data-layout="workbench"] .digest-cards-stage {
+        grid-template-columns: 1fr;
+      }
+    }
+    body[data-layout="workbench"] .shelf-wrapper,
+    body[data-layout="workbench"] .cards-container {
+      display: contents;
+    }
+    body[data-layout="workbench"] .field-only-head,
+    body[data-layout="workbench"] .field-empty-shelf-note {
+      display: none !important;
+    }
+
+    body[data-layout="field_grid"] .personal-shelf-has-cards {
+      background: linear-gradient(180deg, #EFE5D4 0%, #EADCC6 100%);
+      border: 1px solid #CDB89C;
+      border-left: 5px solid #C25E36;
+      border-radius: 14px;
+      padding: 1.15rem 1.25rem 1.3rem;
+      margin: 0 0 1.75rem;
+    }
+    .field-only-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.6rem;
+      margin-bottom: 0.9rem;
+    }
+    .field-only-head h2 {
+      margin: 0;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.25rem;
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+    }
+    .shelf-count-badge {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.74rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      padding: 0.18rem 0.58rem;
+      border-radius: 999px;
+      background: #C25E36;
+      color: #FFFDF9;
+    }
+    .shelf-count-badge.is-shared { background: #5B4636; }
+    .shelf-note {
+      margin: 0;
+      font-size: 0.83rem;
+      color: var(--muted);
+    }
+    body[data-layout="field_grid"] .cards-container {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1.05rem;
+      align-items: stretch;
+    }
+    @media (max-width: 1020px) {
+      body[data-layout="field_grid"] .cards-container {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+    @media (max-width: 660px) {
+      body[data-layout="field_grid"] .cards-container {
+        grid-template-columns: 1fr;
+      }
+    }
+    .field-empty-shelf-note {
+      font-size: 0.85rem;
+      color: var(--muted);
+      padding: 0.55rem 0.8rem;
+      border: 1px dashed var(--card-border);
+      border-radius: 8px;
+      background: rgba(252, 249, 243, 0.65);
+    }
+
+    /* Flip-Card Styling */
+    .paper-card {
+      min-height: 244px;
+    }
+    .paper-card .flip-face {
+      border-radius: 11px;
+      border: 1px solid var(--card-border);
+      padding: 1rem 1.08rem 0.92rem;
+      box-shadow: 0 2px 6px rgba(58, 39, 24, 0.05);
+    }
+    .paper-card.is-inspected .flip-face {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(191, 86, 48, 0.24);
+    }
+    .paper-face-front {
+      background: var(--card-front);
+      cursor: pointer;
+      transition: border-color 140ms ease, box-shadow 140ms ease;
+    }
+    .paper-face-front:hover {
+      border-color: var(--card-border-hover);
+      box-shadow: 0 5px 14px rgba(58, 39, 24, 0.09);
+    }
+    .paper-face-back {
+      background: var(--card-back);
+      border-color: #CCA888;
+      cursor: pointer;
+    }
+    .paper-face-front:focus-visible,
+    .paper-face-back:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .card-top-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.34rem;
+      align-items: center;
+      margin-bottom: 0.6rem;
+    }
+    .personal-ribbon {
+      display: inline-block;
+      background: #F4D8C7;
+      color: #8F3818;
+      font-size: 0.69rem;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      padding: 0.14rem 0.5rem;
+      border-radius: 5px;
+    }
+    body[data-layout="field_grid"] .personal-ribbon { display: none; }
+    .topic-pill {
+      display: inline-block;
+      background: var(--pill-bg);
+      color: var(--pill-ink);
+      font-size: 0.71rem;
+      font-weight: 700;
+      padding: 0.15rem 0.52rem;
+      border-radius: 999px;
+      line-height: 1.3;
+    }
+    .topic-pill.is-former-personal {
+      background: #EFE7DA;
+      color: #725F4F;
+      border: 1px dashed #B59F88;
+    }
+    .score-stamp {
+      margin-left: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.73rem;
+      font-weight: 700;
+      color: var(--muted);
+    }
+    .paper-title {
+      margin: 0 0 0.42rem;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.07rem;
+      line-height: 1.34;
+      color: var(--ink);
+    }
+    .paper-authors-short {
+      margin: 0;
+      font-size: 0.83rem;
+      color: var(--muted);
+      font-weight: 500;
+    }
+    .card-front-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.45rem;
+      padding-top: 0.68rem;
+      margin-top: 0.78rem;
+      border-top: 1px dashed #E1D3BF;
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+    .source-basis-line {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .flip-cue {
+      margin-left: auto;
+      font-weight: 700;
+      color: var(--accent);
+      white-space: nowrap;
+    }
+    .fb-readonly-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.2rem;
+      font-size: 0.71rem;
+      font-weight: 700;
+      padding: 0.12rem 0.46rem;
+      border-radius: 999px;
+    }
+    .fb-readonly-badge.is-up {
+      background: #DFEADF;
+      color: #385B43;
+    }
+    .fb-readonly-badge.is-down {
+      background: #F6DFD4;
+      color: #8F3818;
+    }
+
+    /* Card Back (Brief + Controls) */
+    .card-back-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.36rem;
+      margin-bottom: 0.48rem;
+    }
+    .brief-eyebrow {
+      font-size: 0.71rem;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--accent);
+    }
+    .basis-pill {
+      font-size: 0.7rem;
+      font-weight: 700;
+      padding: 0.12rem 0.48rem;
+      border-radius: 999px;
+      background: var(--ochre-bg);
+      color: var(--ochre-ink);
+    }
+    .back-top-controls {
+      display: inline-flex;
+      gap: 0.28rem;
+      margin-left: auto;
+    }
+    .card-small-btn {
+      border: 1px solid #C8AE92;
+      background: rgba(255, 253, 249, 0.78);
+      color: var(--ink);
+      border-radius: 999px;
+      padding: 0.15rem 0.55rem;
+      font-size: 0.72rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .card-small-btn:hover { border-color: var(--accent); }
+    .brief-takeaway {
+      margin: 0;
+      font-size: 0.87rem;
+      line-height: 1.5;
+      color: var(--ink);
+    }
+    .card-back-actions {
+      margin-top: 0.78rem;
+      padding-top: 0.58rem;
+      border-top: 1px solid rgba(152, 116, 84, 0.26);
+      display: flex;
+      flex-direction: column;
+      gap: 0.46rem;
+      cursor: default;
+    }
+    .open-ext-btn {
+      width: 100%;
+      border: none;
+      background: #281F1A;
+      color: #FFFDF9;
+      font-size: 0.8rem;
+      font-weight: 700;
+      padding: 0.44rem 0.75rem;
+      border-radius: 7px;
+      cursor: pointer;
+      text-align: center;
+    }
+    body[data-layout="field_grid"] .open-ext-btn {
+      background: #C25E36;
+    }
+    .open-ext-btn:hover { opacity: 0.92; }
+    .back-subrow {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.4rem;
+      flex-wrap: wrap;
+    }
+    .mini-links {
+      display: flex;
+      align-items: center;
+      gap: 0.32rem;
+      flex-wrap: wrap;
+    }
+    .mini-link {
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--ink);
+      background: rgba(255, 253, 249, 0.82);
+      border: 1px solid #CBB296;
+      padding: 0.17rem 0.48rem;
+      border-radius: 6px;
+      text-decoration: none;
+    }
+    .mini-link:hover { border-color: var(--accent); color: var(--accent); }
+
+    /* Feedback Buttons (Strictly on Brief back & Extended Summary) */
+    .fb-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.28rem;
+    }
+    .fb-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.22rem;
+      border: 1px solid #CBB9A3;
+      background: rgba(255, 253, 249, 0.88);
+      color: #5C4A3C;
+      border-radius: 999px;
+      padding: 0.17rem 0.5rem;
+      font-size: 0.73rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .fb-btn:hover:not(:disabled) { border-color: #8A6E53; }
+    .fb-btn:disabled { opacity: 0.65; cursor: not-allowed; }
+    .fb-btn.is-up {
+      background: #3F644A;
+      border-color: #3F644A;
+      color: #FFFDF9;
+    }
+    .fb-btn.is-down {
+      background: #9E4325;
+      border-color: #9E4325;
+      color: #FFFDF9;
+    }
+
+    /* Empty Shared Digest Card */
+    .desert-empty-edition {
+      grid-column: 1 / -1;
+      background: var(--card-front);
+      border: 1px solid var(--card-border);
+      border-radius: 12px;
+      padding: 2.2rem 1.75rem;
+      text-align: center;
+    }
+    .desert-empty-edition h2 {
+      margin: 0 0 0.45rem;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.32rem;
+    }
+    .desert-empty-edition p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.94rem;
+    }
+
+    /* Extended Summary: Workbench Docked Inspector & Field Grid Slide-over Drawer */
+    .workbench-inspector {
+      background: #FCF9F4;
+      border-left: 1px solid #D5C5B0;
+      padding: 1.35rem 1.35rem 4rem;
+      overflow-y: auto;
+      height: 100vh;
+      position: sticky;
+      top: 0;
+    }
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(34, 23, 16, 0.46);
+      z-index: 900;
+      display: flex;
+      justify-content: flex-end;
+    }
+    .field-drawer {
+      width: min(620px, 94vw);
+      height: 100%;
+      background: #FCF8F0;
+      border-left: 2px solid #C8B197;
+      box-shadow: -12px 0 36px rgba(34, 23, 16, 0.22);
+      overflow-y: auto;
+      padding: 1.55rem 1.7rem 4rem;
+      color: #2A1E17;
+    }
+    .ext-panel-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 0.85rem;
+      padding-bottom: 0.9rem;
+      border-bottom: 1px solid #DFD0BC;
+      margin-bottom: 1rem;
+    }
+    .ext-panel-title {
+      margin: 0.4rem 0 0.35rem;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.26rem;
+      line-height: 1.3;
+    }
+    .ext-authors {
+      margin: 0;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+    .ext-brief-box {
+      background: #F2E4D1;
+      border-left: 4px solid var(--accent);
+      padding: 0.72rem 0.95rem;
+      border-radius: 8px;
+      font-size: 0.89rem;
+      line-height: 1.5;
+      margin-bottom: 1.05rem;
+    }
+    .ext-section {
+      margin-bottom: 0.98rem;
+    }
+    .ext-section h3 {
+      margin: 0 0 0.22rem;
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #8A4B2D;
+    }
+    .ext-section p {
+      margin: 0;
+      font-size: 0.91rem;
+      line-height: 1.56;
+    }
+    .ext-actions-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      margin-top: 1.2rem;
+      padding-top: 0.9rem;
+      border-top: 1px solid #DFD0BC;
+    }
+
+    /* Narrow-viewport (< 900px) responsive collapse for Chihuahuan Split Workbench */
+    @media (max-width: 899px) {
+      body[data-layout="workbench"] .app-shell,
+      body[data-layout="workbench"] .app-shell.no-inspector {
+        grid-template-columns: 1fr;
+      }
+      body[data-layout="workbench"] .workbench-rail {
+        padding: 1rem 1.1rem;
+        gap: 0.8rem;
+      }
+      body[data-layout="workbench"] .digest-cards-stage {
+        grid-template-columns: 1fr;
+      }
+      body[data-layout="workbench"] .workbench-inspector {
+        position: fixed;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        width: min(480px, 94vw);
+        z-index: 910;
+        box-shadow: -10px 0 30px rgba(25, 16, 11, 0.28);
+      }
+    }
+  </style>
+</head>
+<body data-layout="{{ initial_layout }}"
+      data-authenticated="{{ 'true' if profile else 'false' }}"
+      data-dry-run="{{ 'true' if dry_run else 'false' }}"
+      data-digest-date="{{ current_date_iso or '' }}"
+      {% if csrf_token %}data-csrf-token="{{ csrf_token }}"{% endif %}>
+  <div class="app-shell no-inspector" id="drl-app-shell">
+    <!-- Chihuahuan Split Workbench Left Walnut Rail -->
+    <aside class="workbench-rail" aria-label="Workbench Navigation">
+      <div>
+        <h1 class="rail-logo">Daily Reading List</h1>
+        <div class="rail-logo-sub">Chihuahuan Research Workbench</div>
+        <div class="rail-layout-switch" role="group" aria-label="Layout Switcher">
+          <button type="button" class="rail-layout-btn {{ 'is-active' if initial_layout == 'workbench' else '' }}" data-action="set-layout" data-layout="workbench">Workbench</button>
+          <button type="button" class="rail-layout-btn {{ 'is-active' if initial_layout == 'field_grid' else '' }}" data-action="set-layout" data-layout="field_grid">Field Grid</button>
+        </div>
+        {% if profile %}
+        <button type="button"
+                class="rail-action-btn"
+                style="margin-top:0.42rem;"
+                data-action="save-default-layout"
+                {% if dry_run %}disabled title="Preview-only in --dry-run mode"{% endif %}>
+          <span data-default-layout-label>
+            {% if profile.default_layout == initial_layout %}&#10003; Profile Default{% else %}Save as Profile Default{% endif %}
+          </span>
+        </button>
+        {% endif %}
+      </div>
+
+      <div class="rail-profile-box">
+        {% if profile %}
+          <div class="rail-profile-label">Invite-Only Profile</div>
+          <div class="rail-profile-name">{{ profile.display_name }} (@{{ profile.handle }})</div>
+          {% if profile and not dry_run %}
+          <div class="rail-profile-actions">
+            <a class="rail-action-btn" href="/profile/topics">Personal Topics &amp; Feedback</a>
+            <form method="post" action="/logout" style="margin:0;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="rail-action-btn">Sign Out</button>
+            </form>
+          </div>
+          {% endif %}
+        {% else %}
+          <div class="rail-profile-label">Public Visitor</div>
+          <div class="rail-profile-name">Shared Digest Edition</div>
+          {% if profile and not dry_run %}
+          <div class="rail-profile-actions">
+            <a class="rail-action-btn" href="/login">Profile Sign In &rarr;</a>
+          </div>
+          {% endif %}
+        {% endif %}
+      </div>
+
+      {% if profile and has_digest %}
+      <div class="rail-nav-group" aria-label="Digest Stream Scope">
+        <h3>Digest Stream</h3>
+        <button type="button" class="rail-nav-btn is-active" data-action="stream-scope" data-scope="all">
+          <span>Unified Stream</span>
+          <span class="rail-count">({{ personal_cards|length + shared_cards|length }})</span>
+        </button>
+        <button type="button" class="rail-nav-btn" data-action="stream-scope" data-scope="personal">
+          <span>&#9733; Personal Digest</span>
+          <span class="rail-count">({{ personal_cards|length }})</span>
+        </button>
+        <button type="button" class="rail-nav-btn" data-action="stream-scope" data-scope="shared">
+          <span>Shared Digest</span>
+          <span class="rail-count">({{ shared_cards|length }})</span>
+        </button>
+      </div>
+      {% endif %}
+
+      {% if has_digest %}
+      <div class="rail-nav-group">
+        <h3>Topics</h3>
+        <div id="workbench-topic-list">
+          <button type="button"
+                  class="rail-nav-btn is-active"
+                  data-filter-surface="workbench"
+                  data-topic-filter=""
+                  aria-pressed="true">
+            <span>All Topics</span>
+            <span class="rail-count">{{ initial_workbench_total }}</span>
+          </button>
+          {% for chip in workbench_topics_initial %}
+          <button type="button"
+                  class="rail-nav-btn {{ 'is-former-personal' if chip.is_former_personal else '' }}"
+                  data-filter-surface="workbench"
+                  data-topic-filter="{{ chip.label }}"
+                  aria-pressed="false"
+                  {% if chip.is_former_personal %}title="Former Personal Topic — renamed or removed from your current Personal Topics"{% endif %}>
+            <span>{{ chip.label }}</span>
+            <span class="rail-count">{{ chip.count }}</span>
+          </button>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+
+      {% if archive_links %}
+      <nav class="rail-nav-group" aria-label="Digest Archive" data-archive-nav="workbench">
+        <h3>Archive Editions</h3>
+        {% for item in archive_links %}
+        <a class="rail-archive-link {{ 'is-active' if item.is_current else '' }}"
+           href="{{ item.href }}"
+           {% if item.digest_date %}data-digest-date="{{ item.digest_date }}"{% endif %}
+           {% if item.is_current %}aria-current="page"{% endif %}>
+          <span>{{ item.label }}</span>
+          {% if item.badge %}<span class="rail-count">{{ item.badge }}</span>{% endif %}
+        </a>
+        {% endfor %}
+      </nav>
+      {% endif %}
+    </aside>
+
+    <!-- Main Reader Area -->
+    <main class="digest-main">
+      <!-- Sonora Field Grid Top Masthead -->
+      <header class="field-masthead">
+        <div class="field-brand">
+          <div class="field-eyebrow">Sonora Field Grid &middot; Daily Literature Digest</div>
+          <h1>Daily Reading List</h1>
+          <p class="field-subtitle">
+            {% if current_date_iso %}
+              Edition <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">{{ current_date_iso }}</span> &middot; Click any Paper card to flip for its selection Brief
+            {% else %}
+              Initial Digest Edition Pending
+            {% endif %}
+          </p>
+        </div>
+        <div class="field-controls">
+          <div class="field-layout-switch" role="group" aria-label="Field Layout Switcher">
+            <button type="button" class="field-layout-btn {{ 'is-active' if initial_layout == 'workbench' else '' }}" data-action="set-layout" data-layout="workbench">Workbench</button>
+            <button type="button" class="field-layout-btn {{ 'is-active' if initial_layout == 'field_grid' else '' }}" data-action="set-layout" data-layout="field_grid">Field Grid</button>
+          </div>
+          {% if profile %}
+          <button type="button"
+                  class="field-pill-btn"
+                  data-action="save-default-layout"
+                  {% if dry_run %}disabled title="Preview-only in --dry-run mode"{% endif %}>
+            <span data-default-layout-label>
+              {% if profile.default_layout == initial_layout %}&#10003; Profile Default{% else %}Save as Profile Default{% endif %}
+            </span>
+          </button>
+          {% endif %}
+          {% if archive_links %}
+          <nav class="field-archive-pills" aria-label="Field Digest Archive">
+            {% for item in archive_links %}
+            <a class="field-archive-link {{ 'is-active' if item.is_current else '' }}"
+               href="{{ item.href }}"
+               {% if item.is_current %}aria-current="page"{% endif %}>{{ item.label }}</a>
+            {% endfor %}
+          </nav>
+          {% endif %}
+          <div class="field-profile-cluster">
+            {% if profile %}
+              {% if profile and not dry_run %}
+              <a class="field-pill-link is-authed" href="/profile/topics">&#9679; @{{ profile.handle }} &middot; Topics</a>
+              <form method="post" action="/logout" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="field-pill-btn">Sign Out</button>
+              </form>
+              {% else %}
+              <span class="field-pill-link is-authed">&#9679; Preview: @{{ profile.handle }}</span>
+              {% endif %}
+            {% elif not dry_run %}
+              <a class="field-pill-link" href="/login">Profile Sign In &rarr;</a>
+            {% endif %}
+          </div>
+        </div>
+      </header>
+
+      <!-- Diagnostic, Dry-Run, & Drift Banners -->
+      <div class="banner-stack">
+        {% if dry_run_banner %}
+        <div class="desert-banner desert-banner-warn" role="status" data-dry-run-banner>
+          <strong>Dry-Run Preview</strong> &mdash; {{ dry_run_banner }}
+        </div>
+        {% endif %}
+
+        {% if global_diagnostic_banner %}
+          {% if global_diagnostic_banner.sanitized %}
+          <div class="desert-banner desert-banner-warn" role="status" data-run-diagnostic="sanitized">
+            <strong>Status Notice</strong> &mdash; {{ global_diagnostic_banner.summary }}
+          </div>
+          {% else %}
+          <div class="desert-banner desert-banner-alert" role="alert" data-run-diagnostic="full">
+            <div class="desert-banner-header">
+              <strong>{{ global_diagnostic_banner.heading }}</strong>
+              <span class="desert-banner-ts">{{ global_diagnostic_banner.timestamp }}</span>
+            </div>
+            <div>{{ global_diagnostic_banner.summary }}</div>
+            <div style="margin-top:0.25rem;"><strong>Action Required:</strong> {{ global_diagnostic_banner.remediation }}</div>
+          </div>
+          {% endif %}
+        {% endif %}
+
+        {% if profile_error_banner %}
+        <div class="desert-banner desert-banner-alert" role="alert" data-profile-error-banner>
+          <strong>Personal Digest Curation Error (@{{ profile.handle }})</strong> &mdash;
+          {{ profile_error_banner }}
+          {% if profile and not dry_run %}
+          <a href="/profile/topics" style="color:inherit;font-weight:700;margin-left:0.35rem;">Review Personal Topics &rarr;</a>
+          {% endif %}
+        </div>
+        {% endif %}
+
+        {% if shared_warnings_banner %}
+          {% if shared_warnings_banner.sanitized %}
+          <div class="desert-banner desert-banner-warn" role="status" data-shared-warnings="sanitized">
+            <strong>Partial-Run Notice</strong> &mdash; {{ shared_warnings_banner.summary }}
+          </div>
+          {% else %}
+          <div class="desert-banner desert-banner-warn" role="status" data-shared-warnings="full">
+            <strong>Shared Digest Partial-Run Notice</strong> &mdash; {{ shared_warnings_banner.summary }}
+            <ul>
+              {% for item in shared_warnings_banner.items %}
+              <li>{{ item }}</li>
+              {% endfor %}
+            </ul>
+          </div>
+          {% endif %}
+        {% endif %}
+
+        {% if personal_warnings %}
+        <div class="desert-banner desert-banner-warn" role="status" data-personal-warnings>
+          <strong>Personal Digest Partial-Run Notice (@{{ profile.handle }})</strong>
+          <ul>
+            {% for item in personal_warnings %}
+            <li>{{ item }}</li>
+            {% endfor %}
+          </ul>
+        </div>
+        {% endif %}
+
+        {% if topics_drift_notice %}
+        <div class="desert-banner desert-banner-info" role="status" data-topics-drift-notice>
+          <strong>Personal Topics Updated</strong> &mdash; {{ topics_drift_notice }}
+        </div>
+        {% endif %}
+      </div>
+
+      {% if not has_digest %}
+        <section class="desert-empty-edition" data-pending-initial-digest>
+          <h2>Initial Digest Curation Pending</h2>
+          <p>No published Shared Digest exists in SQLite yet. Run <code>daily-reading-list run</code> to curate and publish the first edition.</p>
+        </section>
+      {% else %}
+        <!-- Field Grid Edition-Wide Topic Filter Toolbar -->
+        {% if field_grid_topics %}
+        <div class="field-topic-toolbar" role="toolbar" aria-label="Filter Edition by Topic" id="field-topic-toolbar">
+          <button type="button"
+                  class="field-topic-chip is-active"
+                  data-filter-surface="field_grid"
+                  data-topic-filter=""
+                  aria-pressed="true">
+            All Topics ({{ personal_cards|length + shared_cards|length }})
+          </button>
+          {% for chip in field_grid_topics %}
+          <button type="button"
+                  class="field-topic-chip {{ 'is-former-personal' if chip.is_former_personal else '' }}"
+                  data-filter-surface="field_grid"
+                  data-topic-filter="{{ chip.label }}"
+                  aria-pressed="false"
+                  {% if chip.is_former_personal %}title="Former Personal Topic — renamed or removed from your current Personal Topics"{% endif %}>
+            {{ chip.label }} ({{ chip.count }})
+          </button>
+          {% endfor %}
+        </div>
+        {% endif %}
+
+        <!-- Workbench Main Heading Bar -->
+        <div class="workbench-main-bar">
+          <h2>
+            <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">{{ current_date_iso }}</span>
+            Edition (<span data-visible-count>{{ personal_cards|length + shared_cards|length }}</span>
+            <span data-visible-noun>{{ 'Paper' if (personal_cards|length + shared_cards|length) == 1 else 'Papers' }}</span>)
+          </h2>
+          <span class="workbench-hint" data-topic-filter-status aria-live="polite">
+            Click anywhere on card (or press Enter/Space) to flip &middot; Copy Brief on back
+          </span>
+        </div>
+
+        <!-- Zero-Card Personal Digest Callouts / Historical Strips (States a-d + error guard) -->
+        {% if personal_zero_state %}
+          {% if personal_zero_state.is_slim_strip %}
+          <div class="personal-state-strip"
+               data-personal-state="{{ personal_zero_state.kind }}"
+               data-personal-zero-banner
+               data-is-slim-strip="true">
+            <span>{{ personal_zero_state.message }}</span>
+            {% if not dry_run and personal_zero_state.cta_href %}
+            <a href="{{ personal_zero_state.cta_href }}" style="color:var(--accent);font-weight:700;text-decoration:none;">{{ personal_zero_state.cta_label }}</a>
+            {% endif %}
+          </div>
+          <div class="personal-state-callout"
+               data-personal-state-full-card="{{ personal_zero_state.kind }}"
+               hidden>
+            <div>
+              <h3>{{ personal_zero_state.heading }}</h3>
+              <p>{{ personal_zero_state.message }}</p>
+            </div>
+            {% if not dry_run and personal_zero_state.cta_href %}
+            <a class="personal-state-cta" href="{{ personal_zero_state.cta_href }}">{{ personal_zero_state.cta_label }}</a>
+            {% endif %}
+          </div>
+          {% else %}
+          <div class="personal-state-callout"
+               data-personal-state="{{ personal_zero_state.kind }}"
+               data-personal-zero-banner>
+            <div>
+              <h3>{{ personal_zero_state.heading }}</h3>
+              <p>{{ personal_zero_state.message }}</p>
+            </div>
+            {% if not dry_run and personal_zero_state.cta_href %}
+            <a class="personal-state-cta" href="{{ personal_zero_state.cta_href }}">{{ personal_zero_state.cta_label }}</a>
+            {% endif %}
+          </div>
+          {% endif %}
+        {% endif %}
+
+        <!-- Cards Stage (Unified 2-col in Workbench via display:contents; Stacked 3-col shelves in Field Grid) -->
+        <div class="digest-cards-stage" id="digest-cards-stage">
+          {% if profile and personal_cards %}
+          <section class="shelf-wrapper personal-shelf-has-cards" aria-label="Personal Digest" data-shelf="personal">
+            <div class="field-only-head">
+              <h2>
+                Personal Digest
+                <span class="shelf-count-badge">{{ personal_cards|length }} {{ 'Paper' if personal_cards|length == 1 else 'Papers' }} &middot; @{{ profile.handle }}</span>
+              </h2>
+              <p class="shelf-note">Curated against your Personal Topics &amp; Feedback</p>
+            </div>
+            <div class="field-empty-shelf-note" data-empty-shelf-note="personal" hidden></div>
+            <div class="cards-container">
+              {% for card in personal_cards %}
+                {% include "_paper_card.html" %}
+              {% endfor %}
+            </div>
+          </section>
+          {% endif %}
+
+          <section class="shelf-wrapper shared-digest-section" aria-label="Shared Digest" data-shelf="shared">
+            <div class="field-only-head">
+              <h2>
+                Shared Digest
+                <span class="shelf-count-badge is-shared">{{ shared_cards|length }} {{ 'Paper' if shared_cards|length == 1 else 'Papers' }}</span>
+              </h2>
+              <p class="shelf-note">Site-wide daily edition curated from global Topics</p>
+            </div>
+            <div class="field-empty-shelf-note" data-empty-shelf-note="shared" hidden></div>
+            {% if shared_cards %}
+            <div class="cards-container">
+              {% for card in shared_cards %}
+                {% include "_paper_card.html" %}
+              {% endfor %}
+            </div>
+            {% else %}
+            <div class="desert-empty-edition" data-empty-shared-digest>
+              <h2>No Qualifying Papers Today</h2>
+              <p>{{ empty_shared_message }}</p>
+            </div>
+            {% endif %}
+          </section>
+        </div>
+      {% endif %}
+    </main>
+
+    <!-- Workbench Docked Right-Hand Extended Summary Inspector (Starts Closed!) -->
+    <aside class="workbench-inspector"
+           id="workbench-inspector"
+           aria-label="Extended Summary Inspector"
+           data-extended-inspector
+           hidden>
+      <div id="workbench-inspector-content"></div>
+    </aside>
+  </div>
+
+  <!-- Field Grid Slide-Over Modal Drawer (Starts Closed!) -->
+  <div class="drawer-backdrop"
+       id="field-drawer-backdrop"
+       data-extended-drawer
+       data-action="backdrop-close"
+       hidden>
+    <aside class="field-drawer" role="dialog" aria-modal="true" aria-label="Extended Summary">
+      <div id="field-drawer-content"></div>
+    </aside>
+  </div>
+
+  <script id="drl-filter-metadata" type="application/json">{{ filter_metadata_json | safe }}</script>
+  <script>
+    (function () {
+      var body = document.body;
+      var shell = document.getElementById("drl-app-shell");
+      var isAuthed = body.getAttribute("data-authenticated") === "true";
+      var isDryRun = body.getAttribute("data-dry-run") === "true";
+      var digestDate = body.getAttribute("data-digest-date") || "";
+      var csrfToken = body.getAttribute("data-csrf-token") || "";
+      var profileSavedLayout = body.getAttribute("data-layout") || "workbench";
+
+      var metaEl = document.getElementById("drl-filter-metadata");
+      var filterMeta = { workbench: { all: [], personal: [], shared: [] }, totals: { all: 0, personal: 0, shared: 0 } };
+      if (metaEl && metaEl.textContent) {
+        try { filterMeta = JSON.parse(metaEl.textContent); } catch (_e) {}
+      }
+
+      var state = {
+        layout: profileSavedLayout,
+        savedDefaultLayout: profileSavedLayout,
+        streamScope: "all",
+        topicFilter: "",
+        inspectedCardKey: null
+      };
+
+      if (!isAuthed) {
+        try {
+          var cachedLayout = window.localStorage && window.localStorage.getItem("drl_layout");
+          if (cachedLayout === "workbench" || cachedLayout === "field_grid") {
+            state.layout = cachedLayout;
+          }
+        } catch (_e) {}
+      }
+
+      var cards = Array.prototype.slice.call(document.querySelectorAll("article[data-paper-card]"));
+
+      function setFaceFocusability(card, isFlipped) {
+        var front = card.querySelector(".flip-face-front");
+        var back = card.querySelector(".flip-face-back");
+        if (front) front.setAttribute("tabindex", isFlipped ? "-1" : "0");
+        if (back) back.setAttribute("tabindex", isFlipped ? "0" : "-1");
+        var backControls = card.querySelectorAll(".flip-face-back a, .flip-face-back button");
+        Array.prototype.forEach.call(backControls, function (ctrl) {
+          if (isFlipped) {
+            ctrl.removeAttribute("tabindex");
+          } else {
+            ctrl.setAttribute("tabindex", "-1");
+          }
+        });
+      }
+
+      cards.forEach(function (c) {
+        setFaceFocusability(c, c.classList.contains("is-flipped-y"));
+      });
+
+      function toggleCardFlip(card) {
+        if (!card) return;
+        var nextFlipped = !card.classList.contains("is-flipped-y");
+        card.classList.toggle("is-flipped-y", nextFlipped);
+        setFaceFocusability(card, nextFlipped);
+      }
+
+      function syncLayoutUI() {
+        body.setAttribute("data-layout", state.layout);
+        Array.prototype.forEach.call(
+          document.querySelectorAll("[data-action='set-layout']"),
+          function (btn) {
+            var active = btn.getAttribute("data-layout") === state.layout;
+            btn.classList.toggle("is-active", active);
+          }
+        );
+        Array.prototype.forEach.call(
+          document.querySelectorAll("[data-default-layout-label]"),
+          function (lbl) {
+            lbl.textContent = state.savedDefaultLayout === state.layout
+              ? "\u2713 Profile Default"
+              : "Save as Profile Default";
+          }
+        );
+        applyVisibilityAndFilters();
+        syncExtendedContainers();
+      }
+
+      function renderWorkbenchTopicButtons() {
+        var listEl = document.getElementById("workbench-topic-list");
+        if (!listEl) return;
+        var scopeKey = isAuthed ? state.streamScope : "shared";
+        var chips = (filterMeta.workbench && filterMeta.workbench[scopeKey]) || [];
+        var total = (filterMeta.totals && filterMeta.totals[scopeKey]) || 0;
+        var htmlParts = [
+          '<button type="button" class="rail-nav-btn ' + (!state.topicFilter ? "is-active" : "") + '" ' +
+          'data-filter-surface="workbench" data-topic-filter="" aria-pressed="' + (!state.topicFilter ? "true" : "false") + '">' +
+          '<span>All Topics</span><span class="rail-count">' + total + '</span></button>'
+        ];
+        chips.forEach(function (chip) {
+          var isSelected = state.topicFilter.toLowerCase() === chip.label.toLowerCase();
+          var cls = "rail-nav-btn" + (isSelected ? " is-active" : "") + (chip.is_former_personal ? " is-former-personal" : "");
+          var titleAttr = chip.is_former_personal
+            ? ' title="Former Personal Topic \u2014 renamed or removed from your current Personal Topics"'
+            : "";
+          var escaped = chip.label
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;");
+          htmlParts.push(
+            '<button type="button" class="' + cls + '" data-filter-surface="workbench" ' +
+            'data-topic-filter="' + escaped + '" aria-pressed="' + (isSelected ? "true" : "false") + '"' + titleAttr + '>' +
+            '<span>' + escaped + '</span><span class="rail-count">' + chip.count + '</span></button>'
+          );
+        });
+        listEl.innerHTML = htmlParts.join("");
+      }
+
+      function applyVisibilityAndFilters() {
+        var activeTopicLower = state.topicFilter.toLowerCase();
+        var effectiveScope = (state.layout === "workbench" && isAuthed) ? state.streamScope : "all";
+        var visibleTotal = 0;
+        var visibleByShelf = { personal: 0, shared: 0 };
+
+        cards.forEach(function (card) {
+          var cardScope = card.getAttribute("data-digest-scope") || "shared";
+          var scopeMatch = effectiveScope === "all" || cardScope === effectiveScope;
+          var topicMatch = true;
+          if (activeTopicLower) {
+            var topicsLower = [];
+            try { topicsLower = JSON.parse(card.getAttribute("data-topics-lower") || "[]"); } catch (_e) {}
+            topicMatch = topicsLower.indexOf(activeTopicLower) !== -1;
+          }
+          var isVisible = scopeMatch && topicMatch;
+          card.hidden = !isVisible;
+          if (isVisible) {
+            visibleTotal += 1;
+            if (cardScope === "personal") visibleByShelf.personal += 1;
+            else visibleByShelf.shared += 1;
+          }
+        });
+
+        Array.prototype.forEach.call(
+          document.querySelectorAll("[data-topic-filter]"),
+          function (btn) {
+            var val = (btn.getAttribute("data-topic-filter") || "").toLowerCase();
+            var selected = val === activeTopicLower;
+            btn.classList.toggle("is-active", selected);
+            btn.setAttribute("aria-pressed", selected ? "true" : "false");
+          }
+        );
+
+        var countEl = document.querySelector("[data-visible-count]");
+        var nounEl = document.querySelector("[data-visible-noun]");
+        if (countEl) countEl.textContent = String(visibleTotal);
+        if (nounEl) nounEl.textContent = visibleTotal === 1 ? "Paper" : "Papers";
+
+        var statusEl = document.querySelector("[data-topic-filter-status]");
+        if (statusEl) {
+          if (state.topicFilter) {
+            statusEl.textContent = "Showing " + visibleTotal + " " + (visibleTotal === 1 ? "Paper" : "Papers") + " matching " + state.topicFilter;
+          } else {
+            statusEl.textContent = "Click anywhere on card (or press Enter/Space) to flip \u00b7 Copy Brief on back";
+          }
+        }
+
+        // Zero-card Personal Digest callout/strip visibility across scopes & Topic filters
+        var zeroBanner = document.querySelector("[data-personal-zero-banner]");
+        var fullHistoricalCard = document.querySelector("[data-personal-state-full-card]");
+        if (zeroBanner) {
+          var isSlimStrip = zeroBanner.getAttribute("data-is-slim-strip") === "true";
+          if (state.layout === "workbench" && effectiveScope === "shared") {
+            zeroBanner.hidden = true;
+            if (fullHistoricalCard) fullHistoricalCard.hidden = true;
+          } else if (state.layout === "workbench" && effectiveScope === "personal" && isSlimStrip && fullHistoricalCard) {
+            zeroBanner.hidden = true;
+            fullHistoricalCard.hidden = false;
+          } else {
+            if (fullHistoricalCard) fullHistoricalCard.hidden = true;
+            zeroBanner.hidden = Boolean(activeTopicLower);
+          }
+        }
+
+        // Field Grid empty-shelf one-line notes when an active Topic filter matches only one shelf
+        ["personal", "shared"].forEach(function (shelfName) {
+          var noteEl = document.querySelector("[data-empty-shelf-note='" + shelfName + "']");
+          if (!noteEl) return;
+          if (state.layout === "field_grid" && activeTopicLower && visibleByShelf[shelfName] === 0) {
+            var label = shelfName === "personal" ? "Personal Digest" : "Shared Digest";
+            noteEl.textContent = "No matching Papers in " + label + " for " + state.topicFilter + ".";
+            noteEl.hidden = false;
+          } else {
+            noteEl.hidden = true;
+          }
+        });
+
+        var emptySharedCard = document.querySelector("[data-empty-shared-digest]");
+        if (emptySharedCard) {
+          emptySharedCard.hidden = (state.layout === "workbench" && effectiveScope === "personal");
+        }
+
+        // Auto-close Extended Summary inspector if active scope or Topic filter hides the inspected card
+        if (state.inspectedCardKey) {
+          var inspectedCard = document.querySelector("article[data-card-key='" + state.inspectedCardKey + "']");
+          if (!inspectedCard || inspectedCard.hidden) {
+            closeExtendedSummary();
+          }
+        }
+      }
+
+      function syncExtendedContainers() {
+        var inspector = document.getElementById("workbench-inspector");
+        var inspectorContent = document.getElementById("workbench-inspector-content");
+        var drawerBackdrop = document.getElementById("field-drawer-backdrop");
+        var drawerContent = document.getElementById("field-drawer-content");
+
+        cards.forEach(function (c) {
+          c.classList.toggle("is-inspected", c.getAttribute("data-card-key") === state.inspectedCardKey);
+        });
+
+        if (!state.inspectedCardKey) {
+          if (inspector) inspector.hidden = true;
+          if (drawerBackdrop) drawerBackdrop.hidden = true;
+          if (shell) shell.classList.add("no-inspector");
+          return;
+        }
+
+        var card = document.querySelector("article[data-card-key='" + state.inspectedCardKey + "']");
+        var payload = card ? card.querySelector("[data-extended-payload]") : null;
+        if (!payload) {
+          if (inspector) inspector.hidden = true;
+          if (drawerBackdrop) drawerBackdrop.hidden = true;
+          if (shell) shell.classList.add("no-inspector");
+          return;
+        }
+
+        if (state.layout === "workbench") {
+          if (drawerBackdrop) drawerBackdrop.hidden = true;
+          if (inspectorContent) inspectorContent.innerHTML = payload.innerHTML;
+          if (inspector) inspector.hidden = false;
+          if (shell) shell.classList.remove("no-inspector");
+        } else {
+          if (inspector) inspector.hidden = true;
+          if (shell) shell.classList.add("no-inspector");
+          if (drawerContent) drawerContent.innerHTML = payload.innerHTML;
+          if (drawerBackdrop) drawerBackdrop.hidden = false;
+        }
+      }
+
+      function closeExtendedSummary() {
+        state.inspectedCardKey = null;
+        syncExtendedContainers();
+      }
+
+      function copyBriefFromCard(card, triggerBtn) {
+        if (!card) return;
+        var title = (card.querySelector(".paper-title") || {}).textContent || "";
+        var authors = (card.querySelector(".paper-authors-short") || {}).textContent || "";
+        var brief = (card.querySelector(".brief-takeaway") || {}).textContent || "";
+        var formatted = title.trim() + " (" + authors.trim() + ")\n" + brief.trim();
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(formatted).catch(function () {});
+        }
+        if (triggerBtn) {
+          var original = triggerBtn.textContent;
+          triggerBtn.textContent = "\u2713 Copied";
+          window.setTimeout(function () { triggerBtn.textContent = original; }, 1400);
+        }
+      }
+
+      function applyFeedbackStateAcrossMatchingCards(targetCard, nextSentiment) {
+        var targetKeys = [];
+        try { targetKeys = JSON.parse(targetCard.getAttribute("data-identity-keys") || "[]"); } catch (_e) {}
+        var keySet = {};
+        targetKeys.forEach(function (k) { keySet[k] = true; });
+
+        cards.forEach(function (card) {
+          var cKeys = [];
+          try { cKeys = JSON.parse(card.getAttribute("data-identity-keys") || "[]"); } catch (_e) {}
+          var overlaps = cKeys.some(function (k) { return Boolean(keySet[k]); });
+          if (!overlaps && card !== targetCard) return;
+
+          card.setAttribute("data-feedback", nextSentiment || "");
+          var badge = card.querySelector("[data-readonly-feedback]");
+          if (badge) {
+            if (!nextSentiment) {
+              badge.hidden = true;
+              badge.className = "fb-readonly-badge";
+              badge.textContent = "";
+            } else {
+              badge.hidden = false;
+              badge.className = "fb-readonly-badge " + (nextSentiment === "up" ? "is-up" : "is-down");
+              badge.textContent = nextSentiment === "up" ? "\u25b2 Rated Up" : "\u25bc Rated Down";
+            }
+          }
+          Array.prototype.forEach.call(
+            card.querySelectorAll("[data-action='feedback']"),
+            function (btn) {
+              var vote = btn.getAttribute("data-sentiment");
+              btn.classList.toggle("is-up", vote === "up" && nextSentiment === "up");
+              btn.classList.toggle("is-down", vote === "down" && nextSentiment === "down");
+              btn.setAttribute("aria-pressed", vote === nextSentiment ? "true" : "false");
+            }
+          );
+        });
+        syncExtendedContainers();
+      }
+
+      document.addEventListener("click", function (e) {
+        var linkEl = e.target.closest("a[href]");
+        if (linkEl && linkEl.closest(".paper-card")) {
+          e.stopPropagation();
+          return;
+        }
+
+        var actionEl = e.target.closest("[data-action]");
+        if (!actionEl) {
+          var topicBtn = e.target.closest("[data-topic-filter]");
+          if (topicBtn) {
+            var clickedTopic = topicBtn.getAttribute("data-topic-filter") || "";
+            state.topicFilter = (clickedTopic && clickedTopic.toLowerCase() === state.topicFilter.toLowerCase())
+              ? ""
+              : clickedTopic;
+            applyVisibilityAndFilters();
+          }
+          return;
+        }
+
+        var action = actionEl.getAttribute("data-action");
+        if (action === "flip") {
+          if (e.target.closest("[data-no-flip]")) return;
+          toggleCardFlip(actionEl.closest("article[data-paper-card]"));
+        } else if (action === "unflip") {
+          e.stopPropagation();
+          toggleCardFlip(actionEl.closest("article[data-paper-card]"));
+        } else if (action === "copy-brief") {
+          e.stopPropagation();
+          copyBriefFromCard(actionEl.closest("article[data-paper-card]"), actionEl);
+        } else if (action === "open-ext") {
+          e.stopPropagation();
+          var card = actionEl.closest("article[data-paper-card]");
+          if (card) {
+            state.inspectedCardKey = card.getAttribute("data-card-key");
+            syncExtendedContainers();
+          }
+        } else if (action === "close-ext") {
+          e.stopPropagation();
+          closeExtendedSummary();
+        } else if (action === "backdrop-close" && e.target === actionEl) {
+          closeExtendedSummary();
+        } else if (action === "set-layout") {
+          var nextLayout = actionEl.getAttribute("data-layout") || "workbench";
+          state.layout = nextLayout;
+          try { window.localStorage && window.localStorage.setItem("drl_layout", nextLayout); } catch (_e) {}
+          syncLayoutUI();
+        } else if (action === "stream-scope") {
+          state.streamScope = actionEl.getAttribute("data-scope") || "all";
+          state.topicFilter = "";
+          Array.prototype.forEach.call(
+            document.querySelectorAll("[data-action='stream-scope']"),
+            function (btn) {
+              btn.classList.toggle("is-active", btn.getAttribute("data-scope") === state.streamScope);
+            }
+          );
+          renderWorkbenchTopicButtons();
+          applyVisibilityAndFilters();
+        } else if (action === "feedback" && !isDryRun && isAuthed) {
+          e.stopPropagation();
+          var paperId = actionEl.getAttribute("data-paper-id");
+          var clickedVote = actionEl.getAttribute("data-sentiment");
+          var ownerCard = document.querySelector("article[data-paper-id='" + CSS.escape(paperId) + "']") ||
+                          actionEl.closest("article[data-paper-card]");
+          var currentVote = ownerCard ? (ownerCard.getAttribute("data-feedback") || "") : "";
+          var desired = currentVote === clickedVote ? null : clickedVote;
+          submitFeedbackMutation(paperId, desired, ownerCard);
+        } else if (action === "save-default-layout" && !isDryRun && isAuthed) {
+          saveDefaultLayoutMutation(state.layout);
+        }
+      });
+
+      document.addEventListener("keydown", function (e) {
+        var tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+        if (tag === "input" || tag === "textarea" || tag === "select") return;
+        if ((e.key === "Enter" || e.key === " ") && e.target && e.target.getAttribute("data-action") === "flip") {
+          e.preventDefault();
+          toggleCardFlip(e.target.closest("article[data-paper-card]"));
+        } else if (e.key === "Escape" && state.inspectedCardKey) {
+          closeExtendedSummary();
+        }
+      });
+
+      {% if profile and not dry_run %}
+      function submitFeedbackMutation(paperId, sentiment, ownerCard) {
+        if (!paperId) return;
+        fetch("/profile/feedback", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": csrfToken
+          },
+          body: JSON.stringify({
+            paper_id: paperId,
+            sentiment: sentiment,
+            digest_date: digestDate || null
+          })
+        }).then(function (resp) {
+          if (!resp.ok) return null;
+          return resp.json();
+        }).then(function (data) {
+          if (data && ownerCard) {
+            applyFeedbackStateAcrossMatchingCards(ownerCard, data.sentiment);
+          }
+        }).catch(function () {});
+      }
+
+      function saveDefaultLayoutMutation(defaultLayout) {
+        fetch("/profile/preferences", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": csrfToken
+          },
+          body: JSON.stringify({ default_layout: defaultLayout })
+        }).then(function (resp) {
+          if (!resp.ok) return null;
+          return resp.json();
+        }).then(function (data) {
+          if (data && data.default_layout) {
+            state.savedDefaultLayout = data.default_layout;
+            syncLayoutUI();
+          }
+        }).catch(function () {});
+      }
+      {% endif %}
+
+      syncLayoutUI();
+    })();
+  </script>
+</body>
+</html>

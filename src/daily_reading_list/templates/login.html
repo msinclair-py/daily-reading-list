@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Profile Sign In &mdash; Daily Reading List</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2rem 1.25rem;
+      background: #F1E9DD;
+      color: #251B15;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    }
+    .login-card {
+      max-width: 440px;
+      width: 100%;
+      background: #FFFDF9;
+      border: 1px solid #D5C5B0;
+      border-top: 5px solid #BF5630;
+      border-radius: 12px;
+      padding: 2rem 1.9rem;
+      box-shadow: 0 8px 26px rgba(40, 31, 26, 0.08);
+    }
+    .eyebrow {
+      font-size: 0.74rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: #BF5630;
+      margin-bottom: 0.35rem;
+    }
+    h1 {
+      margin: 0 0 0.35rem;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.65rem;
+      color: #251B15;
+    }
+    .subtitle {
+      margin: 0 0 1.35rem;
+      font-size: 0.88rem;
+      color: #6A5749;
+      line-height: 1.48;
+    }
+    .login-error {
+      background: #FDF0EC;
+      border: 1px solid #C85A38;
+      color: #5E2110;
+      border-radius: 8px;
+      padding: 0.7rem 0.9rem;
+      font-size: 0.86rem;
+      margin-bottom: 1.1rem;
+    }
+    .field-group {
+      margin-bottom: 1rem;
+    }
+    label {
+      display: block;
+      font-size: 0.8rem;
+      font-weight: 700;
+      color: #251B15;
+      margin-bottom: 0.32rem;
+    }
+    input[type="text"],
+    input[type="password"] {
+      width: 100%;
+      border: 1px solid #CBB9A3;
+      background: #FCF9F3;
+      color: #251B15;
+      border-radius: 8px;
+      padding: 0.58rem 0.75rem;
+      font: inherit;
+      font-size: 0.92rem;
+    }
+    input[type="text"]:focus,
+    input[type="password"]:focus {
+      outline: 2px solid #BF5630;
+      outline-offset: 1px;
+      border-color: #BF5630;
+    }
+    .submit-btn {
+      width: 100%;
+      border: none;
+      background: #281F1A;
+      color: #F3EAD9;
+      font: inherit;
+      font-size: 0.9rem;
+      font-weight: 700;
+      padding: 0.65rem 1rem;
+      border-radius: 8px;
+      cursor: pointer;
+      margin-top: 0.3rem;
+    }
+    .submit-btn:hover { background: #382C25; }
+    .login-foot {
+      margin-top: 1.2rem;
+      padding-top: 0.9rem;
+      border-top: 1px solid #E6D9C7;
+      font-size: 0.82rem;
+      color: #6A5749;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .login-foot a {
+      color: #BF5630;
+      font-weight: 700;
+      text-decoration: none;
+    }
+  </style>
+</head>
+<body>
+  <main class="login-card">
+    <div class="eyebrow">Invite-Only Reader Profile</div>
+    <h1>Sign In</h1>
+    <p class="subtitle">Sign in with your administrator-issued Profile handle and password to access your Personal Digest, Topics, and Feedback.</p>
+
+    {% if error_message %}
+    <div class="login-error" role="alert">{{ error_message }}</div>
+    {% endif %}
+
+    <form method="post" action="/login">
+      <input type="hidden" name="next" value="{{ next_url }}">
+      <div class="field-group">
+        <label for="handle-input">Profile Handle</label>
+        <input id="handle-input"
+               type="text"
+               name="handle"
+               value="{{ prefill_handle }}"
+               autocomplete="username"
+               autocapitalize="none"
+               required>
+      </div>
+      <div class="field-group">
+        <label for="password-input">Password</label>
+        <input id="password-input"
+               type="password"
+               name="password"
+               autocomplete="current-password"
+               required>
+      </div>
+      <button type="submit" class="submit-btn">Sign In to Profile</button>
+    </form>
+
+    <div class="login-foot">
+      <span>Public Shared Digest requires no login.</span>
+      <a href="/">&larr; Shared Digest</a>
+    </div>
+  </main>
+</body>
+</html>

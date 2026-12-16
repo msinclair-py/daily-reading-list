@@ -1,0 +1,7 @@
+---
+status: accepted
+---
+
+# Shared-first multi-Digest isolation, Topic-scoped seen caching, and privacy-preserving synthesis reuse
+
+Daily curation executes and commits the public 12-Paper Shared Digest in its own SQLite transaction before iterating independently through active Profiles (`0..8` Topics in `data/profiles/<handle>/topics.json`, forbidding per-Profile `settings` or `rss_feeds` overrides), so empty candidate pools, malformed Profile Topic files, or non-auth per-Profile model errors never block the Shared Digest or sibling Profiles. Personal Digests exclude only published Shared Digest Papers (`digest_papers` across historical and same-day editions) rather than global `seen_paper_identities` Triage rejects, while each Profile splits permanent delivered-Paper exclusions (`personal_digest_papers`) from `topics.json`-fingerprint-scoped evaluated Triage cache entries so steady-state calendar-date Source overlaps avoid duplicate LLM Triage calls yet Topic edits immediately re-open recent undelivered candidates. Within a run, scholarly Source queries, RSS feeds, and `ExtractedFullText` / PDF downloads are cached across all Digests, whereas batched `pydantic-ai` Triage runs strictly per Profile and `PaperSynthesis` is reused only when the canonical matched `(Topic.name, Topic.intent)` tuple is identical—preventing one Profile's private Topic names or Feedback from leaking into another Profile's selection scores, Brief, or Extended Summary.

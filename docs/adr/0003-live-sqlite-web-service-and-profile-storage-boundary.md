@@ -1,0 +1,7 @@
+---
+status: accepted
+---
+
+# Live SQLite web service, invite-only Profiles, and per-Profile Topic JSON boundary
+
+Superseding ADR-0002's static-only HTML output while retaining single-host scheduled execution and `models.json` runtime credential resolution (including 48-hour / ~30-day ALCF Globus High-Assurance bearer token refresh), published Shared Digests and Personal Digests are served live by a single-worker FastAPI/Uvicorn/Jinja2 web process (`daily-reading-list serve`) behind Caddy, preserving standalone static HTML generation solely for `daily-reading-list run --dry-run` (`output/dry-run.html` and `output/dry-run-<handle>.html`) and direct static `/pdfs/*` serving from `output/pdfs/`. Reader Profiles are invite-only identities managed by the administrator via CLI (`daily-reading-list profile ...`) with stdlib `hashlib.scrypt` password hashes and revocable SQLite-backed bearer sessions rather than public registration, OAuth, or email reset infrastructure. All relational and transactional state—Shared Digests, Personal Digests, Profiles, password hashes, sessions, layout reading preferences, Feedback, and latest run diagnostics—lives in a single WAL-mode SQLite database (`data/digests.sqlite3`) with short write transactions outside network/LLM work, while each Profile's Topic definitions remain in a dedicated gitignored `data/profiles/<handle>/topics.json` file updated via atomic rename so Topic intents stay directly inspectable as JSON without splitting application consistency across multiple databases.

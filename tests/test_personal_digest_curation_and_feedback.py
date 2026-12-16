@@ -1,0 +1,1011 @@
+from __future__ import annotations
+
+import json
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.models import Model
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+from daily_reading_list import HarnessRunner
+from daily_reading_list.cli import main
+from daily_reading_list.config import AlcfAuthenticationError, ModelProfile
+from daily_reading_list.digest_store import SqliteDigestStore
+from daily_reading_list.profiles import ProfileTopicsConfig, save_profile_topics_config
+from tests.support import (
+    RecordingOsHooks,
+    StubModelHarness,
+    arxiv_entry,
+    build_arxiv_atom_feed,
+    extract_initial_user_prompt,
+    multi_source_transport,
+    write_workspace_configs,
+)
+
+
+def _extract_password(stdout: str) -> str:
+    for line in stdout.splitlines():
+        if "password" in line.lower() and ":" in line:
+            return line.split(":", maxsplit=1)[1].strip()
+    raise AssertionError(f"Password not found in stdout:\n{stdout}")
+
+
+def _extract_csrf(html_text: str) -> str:
+    m = re.search(r'data-csrf-token="([^"]+)"', html_text)
+    if m:
+        return m.group(1)
+    m2 = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_text)
+    if m2:
+        return m2.group(1)
+    raise AssertionError("CSRF token not found.")
+
+
+def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invalidation_and_fault_isolation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rss_url = "https://feeds.example.org/biophysics.rss"
+    write_workspace_configs(
+        tmp_path,
+        settings={
+            "max_papers_per_digest": 2,
+            "min_relevance_score": 7,
+            "rss_feeds": [rss_url],
+        },
+        topics=[
+            {
+                "name": "Membrane Biophysics",
+                "intent": "Global Shared Topic on lipid bilayer dynamics.",
+                "keywords": ["lipid bilayer"],
+            }
+        ],
+    )
+
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+    arxiv_queries: list[str] = []
+    rss_fetches: list[str] = []
+    html_fetches: list[str] = []
+
+    # 6 Papers total:
+    # - 2612.51001 & 2612.51002 score 10 & 9 globally -> take the 2 Shared Digest slots!
+    # - 2612.51003 scores 5 globally (Shared Triage reject!), but scores 10 for Profiles!
+    # - 2612.51004 & 2612.51005 also match "lipid bilayer" (high-volume Topic capped at max_papers=1 on @alice)
+    # - 2612.52001 & 2612.53001 match @alice's quieter Kinase & Cryo-EM Topics
+    bilayer_feed = build_arxiv_atom_feed(
+        [
+            arxiv_entry(
+                arxiv_id_with_version=f"2612.5100{idx}v1",
+                title=f"Lipid Bilayer Study #{idx}",
+                authors=[f"Bilayer Author {idx}"],
+                published="2026-12-16T08:00:00Z",
+                summary=f"Investigates lipid bilayer permeability mechanism {idx}.",
+            )
+            for idx in range(1, 6)
+        ]
+    )
+    kinase_feed = build_arxiv_atom_feed(
+        [
+            arxiv_entry(
+                arxiv_id_with_version="2612.52001v1",
+                title="Allosteric Kinase Pocket Discovery",
+                authors=["Marcus Lindqvist"],
+                published="2026-12-16T07:30:00Z",
+                summary="Maps cryptic allosteric kinase pockets.",
+            )
+        ]
+    )
+    cryo_feed = build_arxiv_atom_feed(
+        [
+            arxiv_entry(
+                arxiv_id_with_version="2612.53001v1",
+                title="Continuous Cryo-EM Spliceosome Flow",
+                authors=["Lukas Berger"],
+                published="2026-12-16T07:00:00Z",
+                summary="Reconstructs continuous cryo-em heterogeneity.",
+            )
+        ]
+    )
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Biophysics Feed</title></channel></rss>"""
+
+    def handle_arxiv(req: httpx.Request) -> httpx.Response:
+        q = req.url.params["search_query"]
+        arxiv_queries.append(q)
+        if "lipid bilayer" in q:
+            return httpx.Response(200, text=bilayer_feed)
+        if "allosteric kinase" in q:
+            return httpx.Response(200, text=kinase_feed)
+        if "cryo-em heterogeneity" in q:
+            return httpx.Response(200, text=cryo_feed)
+        return httpx.Response(200, text=build_arxiv_atom_feed([]))
+
+    def handle_rss(_req: httpx.Request) -> httpx.Response:
+        rss_fetches.append(rss_url)
+        return httpx.Response(200, text=rss_xml)
+
+    def handle_extra(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.startswith("https://arxiv.org/html/"):
+            html_fetches.append(url)
+            return httpx.Response(
+                200,
+                text=(
+                    "<!DOCTYPE html><html><body><article class='ltx_document'>"
+                    "<section class='ltx_section'><h2 class='ltx_title_section'>1 Introduction</h2>"
+                    "<p class='ltx_p'>Shared cached full-text body section.</p></section>"
+                    "</article></body></html>"
+                ),
+                headers={"content-type": "text/html"},
+            )
+        return httpx.Response(404)
+
+    summarizer_calls: list[tuple[str, tuple[tuple[str, str], ...]]] = []
+    triage_calls: list[dict[str, Any]] = []
+
+    def model_resolver(_profile: ModelProfile, _api_key: str) -> Model:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            prompt_data = json.loads(extract_initial_user_prompt(messages))
+            output_tool = info.output_tools[0]
+            if "candidate_papers" in prompt_data:
+                triage_calls.append(prompt_data)
+                topic_intents = " ".join(t["intent"] for t in prompt_data["topics"])
+                if "FAIL_MODEL_FOR_BROKEN_PROFILE" in topic_intents:
+                    raise ModelHTTPError(
+                        status_code=503,
+                        model_name="stub-model",
+                        body={"detail": "transient model overload"},
+                    )
+                is_global = any(
+                    t["intent"] == "Global Shared Topic on lipid bilayer dynamics."
+                    and len(prompt_data["topics"]) == 1
+                    and t["name"] == "Membrane Biophysics"
+                    for t in prompt_data["topics"]
+                ) and "2612.51001" in {c["paper_id"] for c in prompt_data["candidate_papers"]}
+
+                assessments = []
+                for item in prompt_data["candidate_papers"]:
+                    pid = item["paper_id"]
+                    if is_global:
+                        score_map = {
+                            "2612.51001": 10,
+                            "2612.51002": 9,
+                            "2612.51003": 5,  # Rejected by global Shared Triage (< 7)
+                            "2612.51004": 4,
+                            "2612.51005": 4,
+                        }
+                        score = score_map.get(pid, 4)
+                    else:
+                        # For Profiles, 51003, 51004, 51005 all score 10, while Kinase/Cryo score 8/7
+                        p_map = {
+                            "2612.51003": 10,
+                            "2612.51004": 10,
+                            "2612.51005": 10,
+                            "2612.52001": 8,
+                            "2612.53001": 7,
+                        }
+                        score = p_map.get(pid, 8)
+                    assessments.append(
+                        {
+                            "paper_id": pid,
+                            "relevance_score": score,
+                            "matched_topics": list(item["candidate_topics"]),
+                            "rationale": f"Scored {pid}.",
+                        }
+                    )
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name=output_tool.name, args={"assessments": assessments})]
+                )
+
+            paper = prompt_data["paper"]
+            matched_tuple = tuple(
+                (t["name"], t["intent"]) for t in prompt_data["matched_topics"]
+            )
+            summarizer_calls.append((paper["paper_id"], matched_tuple))
+            topic_names = ", ".join(t["name"] for t in prompt_data["matched_topics"])
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name=output_tool.name,
+                        args={
+                            "brief": {"takeaway": f"Brief for {paper['paper_id']} under {topic_names}."},
+                            "extended_summary": {
+                                "problem_and_motivation": "Problem.",
+                                "methodology_and_approach": "Method.",
+                                "key_findings": "Findings.",
+                                "limitations_and_caveats": "Caveats.",
+                                "topic_relevance": f"Relevant to {topic_names}.",
+                            },
+                        },
+                    )
+                ]
+            )
+
+        return FunctionModel(respond)
+
+    runner = HarnessRunner(
+        workspace_dir=tmp_path,
+        env={"OPENAI_API_KEY": "sk-test"},
+        http_transport=multi_source_transport(
+            arxiv=handle_arxiv,
+            feeds={rss_url: handle_rss},
+            extra=handle_extra,
+        ),
+        model_resolver=model_resolver,
+        clock=lambda: now,
+    )
+
+    # Create Profiles across every lifecycle & fault-isolation state:
+    # 1. @alice: clones "Membrane Biophysics" verbatim (same name & intent, max_papers=1) + Kinase + Cryo
+    # 2. @bob: clones "Membrane Biophysics" verbatim (max_papers=1) -> must reuse synthesis with @alice!
+    # 3. @carol: renames to "Private Peptide Membranes" with private intent (max_papers=1) -> reuses Source
+    #    query & full-text extraction, NEVER reuses @alice/@bob's synthesis!
+    # 4. @zero_topics: 0 Topics -> skipped cleanly with no personal_digests row
+    # 5. @malformed_prof: corrupt topics.json -> isolated error on profile, never blocks others
+    # 6. @model_err_prof: non-auth 503 during Triage -> isolated error on profile, never blocks others
+    # 7. @disabled_prof: disabled -> skipped completely
+    for handle in (
+        "alice",
+        "bob",
+        "carol",
+        "zero_topics",
+        "malformed_prof",
+        "model_err_prof",
+        "disabled_prof",
+    ):
+        assert main(("profile", "create", handle), runner=runner) == 0
+        capsys.readouterr()
+
+    save_profile_topics_config(
+        tmp_path,
+        "alice",
+        ProfileTopicsConfig.model_validate(
+            {
+                "topics": [
+                    {
+                        "name": "Membrane Biophysics",
+                        "intent": "Global Shared Topic on lipid bilayer dynamics.",
+                        "keywords": ["lipid bilayer"],
+                        "max_papers": 1,
+                    },
+                    {
+                        "name": "Kinase Allostery",
+                        "intent": "Cryptic allosteric kinase pockets.",
+                        "keywords": ["allosteric kinase"],
+                        "max_papers": 1,
+                    },
+                    {
+                        "name": "Cryo-EM Ensembles",
+                        "intent": "Continuous cryo-EM conformational ensembles.",
+                        "keywords": ["cryo-em heterogeneity"],
+                        "max_papers": 1,
+                    },
+                ]
+            }
+        ),
+    )
+    save_profile_topics_config(
+        tmp_path,
+        "bob",
+        ProfileTopicsConfig.model_validate(
+            {
+                "topics": [
+                    {
+                        "name": "Membrane Biophysics",
+                        "intent": "Global Shared Topic on lipid bilayer dynamics.",
+                        "keywords": ["lipid bilayer"],
+                        "max_papers": 1,
+                    }
+                ]
+            }
+        ),
+    )
+    save_profile_topics_config(
+        tmp_path,
+        "carol",
+        ProfileTopicsConfig.model_validate(
+            {
+                "topics": [
+                    {
+                        "name": "Private Peptide Membranes",
+                        "intent": "Confidential macrocycle permeability program.",
+                        "keywords": ["lipid bilayer"],
+                        "max_papers": 1,
+                    }
+                ]
+            }
+        ),
+    )
+    (tmp_path / "data" / "profiles" / "malformed_prof" / "topics.json").write_text(
+        "{corrupt json",
+        encoding="utf-8",
+    )
+    save_profile_topics_config(
+        tmp_path,
+        "model_err_prof",
+        ProfileTopicsConfig.model_validate(
+            {
+                "topics": [
+                    {
+                        "name": "Failing Topic",
+                        "intent": "FAIL_MODEL_FOR_BROKEN_PROFILE",
+                        "keywords": ["allosteric kinase"],
+                    }
+                ]
+            }
+        ),
+    )
+    save_profile_topics_config(
+        tmp_path,
+        "disabled_prof",
+        ProfileTopicsConfig.model_validate(
+            {
+                "topics": [
+                    {
+                        "name": "Disabled Topic",
+                        "intent": "Should never run while disabled.",
+                        "keywords": ["lipid bilayer"],
+                    }
+                ]
+            }
+        ),
+    )
+    assert main(("profile", "disable", "disabled_prof"), runner=runner) == 0
+    capsys.readouterr()
+
+    # Execute full daily run
+    assert main(("run",), runner=runner) == 0
+
+    store = SqliteDigestStore(tmp_path / "data" / "digests.sqlite3")
+    shared_digest = store.load_digest(now.date())
+    assert [p.paper.paper_id for p in shared_digest.papers] == ["2612.51001", "2612.51002"]
+
+    # Layer 1 cache invariants:
+    # - RSS feed fetched strictly ONCE across Shared Digest + all active Profiles!
+    assert len(rss_fetches) == 1
+    # - "lipid bilayer" arXiv query executed strictly ONCE across Shared Digest, @alice, @bob, and @carol!
+    lipid_queries = [q for q in arxiv_queries if "lipid bilayer" in q]
+    assert len(lipid_queries) == 1
+    # - "allosteric kinase" arXiv query executed strictly ONCE across @alice and @model_err_prof!
+    kinase_queries = [q for q in arxiv_queries if "allosteric kinase" in q]
+    assert len(kinase_queries) == 1
+
+    # @alice Personal Digest:
+    # - Excludes published Shared Digest 51001 & 51002
+    # - Includes Shared Triage reject 51003!
+    # - Strictly enforces max_papers=1 on "Membrane Biophysics" (rejecting 10/10 51004 & 51005 so 8/10
+    #   Kinase 52001 and 7/10 Cryo 53001 take slots 2 & 3!)
+    alice_prof = store.find_profile_by_handle("alice")
+    bob_prof = store.find_profile_by_handle("bob")
+    carol_prof = store.find_profile_by_handle("carol")
+    zero_prof = store.find_profile_by_handle("zero_topics")
+    mal_prof = store.find_profile_by_handle("malformed_prof")
+    err_prof = store.find_profile_by_handle("model_err_prof")
+    dis_prof = store.find_profile_by_handle("disabled_prof")
+    assert all(
+        p is not None
+        for p in (alice_prof, bob_prof, carol_prof, zero_prof, mal_prof, err_prof, dis_prof)
+    )
+    assert alice_prof and bob_prof and carol_prof and zero_prof and mal_prof and err_prof and dis_prof
+
+    alice_pd = store.find_personal_digest(alice_prof.profile_id, now.date())
+    assert alice_pd is not None
+    assert [p.paper.paper_id for p in alice_pd.papers] == [
+        "2612.51003",
+        "2612.52001",
+        "2612.53001",
+    ]
+
+    # @bob (max_papers=1 on Membrane Biophysics, only 1 Topic configured -> strictly 1 Paper, not 3!)
+    bob_pd = store.find_personal_digest(bob_prof.profile_id, now.date())
+    assert bob_pd is not None
+    assert [p.paper.paper_id for p in bob_pd.papers] == ["2612.51003"]
+
+    # @carol gets 2612.51003 synthesized specifically for her private Topic without leaking to/from @alice/@bob
+    carol_pd = store.find_personal_digest(carol_prof.profile_id, now.date())
+    assert carol_pd is not None
+    assert [p.paper.paper_id for p in carol_pd.papers] == ["2612.51003"]
+    assert "Private Peptide Membranes" in carol_pd.papers[0].brief.takeaway
+    assert "Private Peptide Membranes" not in alice_pd.papers[0].brief.takeaway
+
+    # Layer 3 cache invariants:
+    # - Full-text HTML for 2612.51003 fetched strictly ONCE across @alice, @bob, and @carol!
+    assert html_fetches.count("https://arxiv.org/html/2612.51003") == 1
+    # - Summarizer for 2612.51003 ran TWICE total: once shared by (@alice, @bob) with identical
+    #   (Topic.name, Topic.intent), and once isolated for @carol's private (Topic.name, Topic.intent)!
+    calls_for_51003 = [topics_key for pid, topics_key in summarizer_calls if pid == "2612.51003"]
+    assert len(calls_for_51003) == 2
+
+    # Fault isolation invariants:
+    assert store.find_personal_digest(zero_prof.profile_id, now.date()) is None
+    assert zero_prof.last_curation_status == "skipped_empty_topics"
+    assert store.find_personal_digest(mal_prof.profile_id, now.date()) is None
+    assert mal_prof.last_curation_status == "error"
+    assert mal_prof.last_curation_error is not None
+    assert store.find_personal_digest(err_prof.profile_id, now.date()) is None
+    assert err_prof.last_curation_status == "error"
+    assert store.find_personal_digest(dis_prof.profile_id, now.date()) is None
+    assert store.get_run_diagnostic() is None
+
+    # Topic-fingerprint seen-cache invalidation vs permanent delivered exclusion:
+    # Day 2 for @bob: steady-state rerun without Topic edit skips already-evaluated 51004 & 51005 (0 Triage calls!)
+    day2_now = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+    triage_calls.clear()
+    day2_runner = HarnessRunner(
+        workspace_dir=tmp_path,
+        env={"OPENAI_API_KEY": "sk-test"},
+        http_transport=multi_source_transport(
+            arxiv=handle_arxiv,
+            feeds={rss_url: handle_rss},
+            extra=handle_extra,
+        ),
+        model_resolver=model_resolver,
+        clock=lambda: day2_now,
+    )
+    # Publish Day 2 Shared Digest first (0 new papers), then check @bob's Triage calls
+    assert main(("run",), runner=day2_runner) == 0
+    bob_day2_pd = store.find_personal_digest(bob_prof.profile_id, day2_now.date())
+    assert bob_day2_pd is not None
+    assert bob_day2_pd.papers == []  # 0-Paper quiet day row persisted!
+
+    # Now @bob edits his Topic (raising max_papers from 1 to 2) -> new topics_fingerprint invalidates
+    # evaluated-but-undelivered 51004 & 51005 while keeping already-delivered 51003 permanently excluded!
+    save_profile_topics_config(
+        tmp_path,
+        "bob",
+        ProfileTopicsConfig.model_validate(
+            {
+                "topics": [
+                    {
+                        "name": "Membrane Biophysics",
+                        "intent": "Updated intent unlocking second membrane paper.",
+                        "keywords": ["lipid bilayer"],
+                        "max_papers": 2,
+                    }
+                ]
+            }
+        ),
+    )
+    day3_now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+    day3_runner = HarnessRunner(
+        workspace_dir=tmp_path,
+        env={"OPENAI_API_KEY": "sk-test"},
+        http_transport=multi_source_transport(
+            arxiv=handle_arxiv,
+            feeds={rss_url: handle_rss},
+            extra=handle_extra,
+        ),
+        model_resolver=model_resolver,
+        clock=lambda: day3_now,
+    )
+    assert main(("run", "--days", "3"), runner=day3_runner) == 0
+    bob_day3_pd = store.find_personal_digest(bob_prof.profile_id, day3_now.date())
+    assert bob_day3_pd is not None
+    assert [p.paper.paper_id for p in bob_day3_pd.papers] == ["2612.51004", "2612.51005"]
+
+
+def test_feedback_conditioned_triage_examples_targeted_profile_cli_dry_runs_reader_states_and_diagnostics(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_workspace_configs(
+        tmp_path,
+        settings={"max_papers_per_digest": 1, "min_relevance_score": 7},
+        topics=[
+            {
+                "name": "Shared Oncology",
+                "intent": "Global oncology studies.",
+                "keywords": ["pancreatic stroma"],
+            }
+        ],
+        models_config={
+            "active_profile": "alcf-tara",
+            "profiles": {
+                "alcf-tara": {
+                    "provider": "openai_compatible",
+                    "model": "openai/gpt-oss-120b",
+                    "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/vllm/v1",
+                    "structured_output_mode": "prompted",
+                    "auth": {"type": "alcf_globus", "service": "inference"},
+                }
+            },
+        },
+    )
+
+    state: dict[str, Any] = {
+        "now": datetime(2026, 12, 14, 12, 0, tzinfo=UTC),
+        "auth_expired": False,
+        "epmc_down": False,
+    }
+    captured_triage_prompts: list[dict[str, Any]] = []
+
+    arxiv_day1 = build_arxiv_atom_feed(
+        [
+            arxiv_entry(
+                arxiv_id_with_version="2612.61001v1",
+                title="Spatial Pancreatic Stroma Perturbation Atlas",
+                authors=["Clara Morales"],
+                published="2026-12-14T08:00:00Z",
+                summary=(
+                    "Maps pancreatic stroma resistance niches using spatial kinase signaling "
+                    + ("detailed experimental controls " * 20)
+                ),
+            ),
+            arxiv_entry(
+                arxiv_id_with_version="2612.61002v1",
+                title="Excluded Mouse Xenograft Pancreatic Stroma Note",
+                authors=["Mouse Author"],
+                published="2026-12-14T07:00:00Z",
+                summary="Uses mouse xenograft models for pancreatic stroma kinase assays.",
+            ),
+        ]
+    )
+    day2_shared_entry = arxiv_entry(
+        arxiv_id_with_version="2612.62001v1",
+        title="Day-Two Shared Pancreatic Stroma Landscape",
+        authors=["Hannah Stern"],
+        published="2026-12-15T09:00:00Z",
+        summary="Day-two pancreatic stroma single-cell atlas.",
+    )
+    day2_kinase_entry = arxiv_entry(
+        arxiv_id_with_version="2612.62002v1",
+        title="Human Organoid Kinase Resistance Circuits",
+        authors=["Marcus Lindqvist"],
+        published="2026-12-15T08:30:00Z",
+        summary="Probes kinase signaling resistance in patient organoids.",
+    )
+
+    def handle_arxiv(req: httpx.Request) -> httpx.Response:
+        if state["now"].day == 14:
+            return httpx.Response(200, text=arxiv_day1)
+        q = req.url.params["search_query"]
+        if "pancreatic stroma" in q:
+            return httpx.Response(200, text=build_arxiv_atom_feed([day2_shared_entry]))
+        return httpx.Response(200, text=build_arxiv_atom_feed([day2_shared_entry, day2_kinase_entry]))
+
+    def handle_epmc(req: httpx.Request) -> httpx.Response:
+        if state["epmc_down"]:
+            return httpx.Response(503, text="Europe PMC maintenance", request=req)
+        return httpx.Response(200, json={"resultList": {"result": []}})
+
+    def alcf_token(_svc: str) -> str:
+        if state["auth_expired"]:
+            msg = "invalid_grant: 30-day Globus refresh token expired"
+            raise RuntimeError(msg)
+        return "valid-globus-token"
+
+    stub = StubModelHarness(
+        scores_by_id={
+            "2612.61001": 9,
+            "2612.61002": 8,
+            "2612.62001": 9,
+            "2612.62002": 9,
+        }
+    )
+
+    def recording_resolver(profile: ModelProfile, api_key: str) -> Model:
+        base_model = stub.resolve(profile, api_key)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                parsed = json.loads(extract_initial_user_prompt(messages))
+                if "candidate_papers" in parsed:
+                    captured_triage_prompts.append(parsed)
+            assert isinstance(base_model, FunctionModel)
+            assert base_model.function is not None
+            res = base_model.function(messages, info)
+            assert isinstance(res, ModelResponse)
+            return res
+
+        return FunctionModel(respond)
+
+    os_hooks = RecordingOsHooks()
+    runner = HarnessRunner(
+        workspace_dir=tmp_path,
+        env={},
+        http_transport=multi_source_transport(arxiv=handle_arxiv, europe_pmc=handle_epmc),
+        model_resolver=recording_resolver,
+        alcf_token_resolver=alcf_token,
+        clock=lambda: state["now"],
+        os_hooks=os_hooks,
+    )
+
+    # Day 1 (2026-12-14): Publish Shared Digest BEFORE @sato exists (so 2026-12-14 is pre-creation!)
+    state["epmc_down"] = True  # Trigger partial-run warning on Day 1 Shared Digest
+    write_workspace_configs(
+        tmp_path,
+        settings={"max_papers_per_digest": 2, "min_relevance_score": 7},
+        topics=[
+            {
+                "name": "Shared Oncology",
+                "intent": "Global oncology studies.",
+                "keywords": ["pancreatic stroma"],
+            }
+        ],
+        models_config={
+            "active_profile": "alcf-tara",
+            "profiles": {
+                "alcf-tara": {
+                    "provider": "openai_compatible",
+                    "model": "openai/gpt-oss-120b",
+                    "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/vllm/v1",
+                    "structured_output_mode": "prompted",
+                    "auth": {"type": "alcf_globus", "service": "inference"},
+                }
+            },
+        },
+    )
+    assert main(("run",), runner=runner) == 0
+    state["epmc_down"] = False
+
+    # Day 2 (2026-12-15): Create @sato (0 Topics initially -> State (a) onboarding!)
+    state["now"] = datetime(2026, 12, 15, 10, 0, tzinfo=UTC)
+    assert main(("profile", "create", "sato"), runner=runner) == 0
+    sato_pw = _extract_password(capsys.readouterr().out)
+
+    app = runner.create_web_app()
+    pub_client = TestClient(app, base_url="http://127.0.0.1:8000")
+    sato_client = TestClient(app, base_url="http://127.0.0.1:8000")
+    sato_client.post(
+        "/login",
+        data={"handle": "sato", "password": sato_pw, "next": "/"},
+        follow_redirects=False,
+    )
+
+    # Latest edition right now is still 2026-12-14:
+    # - Public visitor sees sanitized partial-run notice (never raw "Europe PMC" / "HTTP 503")
+    pub_day1 = pub_client.get("/").text
+    assert 'data-shared-warnings="sanitized"' in pub_day1
+    assert "HTTP 503" not in pub_day1
+    # - Signed-in @sato sees full Shared Digest warning list AND State (a) zero-Topic onboarding!
+    sato_day1 = sato_client.get("/").text
+    assert 'data-shared-warnings="full"' in sato_day1
+    assert "Europe PMC" in sato_day1
+    assert 'data-personal-state="zero_topics_onboarding"' in sato_day1
+
+    # @sato records day-0 Feedback on Day 1 Shared Digest Papers:
+    # - Thumbs-up on 2612.61001 ("kinase signaling", >400-char abstract)
+    # - Thumbs-down on 2612.61002 (contains "mouse xenograft", which @sato will add to exclude_keywords!)
+    csrf = _extract_csrf(sato_day1)
+    assert (
+        sato_client.post(
+            "/profile/feedback",
+            json={"paper_id": "2612.61001", "sentiment": "up"},
+            headers={"X-CSRF-Token": csrf},
+        ).status_code
+        == 200
+    )
+    assert (
+        sato_client.post(
+            "/profile/feedback",
+            json={"paper_id": "2612.61002", "sentiment": "down"},
+            headers={"X-CSRF-Token": csrf},
+        ).status_code
+        == 200
+    )
+
+    # @sato configures 1 Personal Topic ("Legacy Kinase Name") excluding "mouse xenograft"
+    save_profile_topics_config(
+        tmp_path,
+        "sato",
+        ProfileTopicsConfig.model_validate(
+            {
+                "topics": [
+                    {
+                        "name": "Legacy Kinase Name",
+                        "intent": "Patient organoid kinase signaling circuits.",
+                        "keywords": ["kinase signaling"],
+                        "exclude_keywords": ["mouse xenograft"],
+                    }
+                ]
+            }
+        ),
+    )
+
+    # State (b) — 1 Personal Topic configured, awaiting next scheduled curation
+    assert 'data-personal-state="pending_curation"' in sato_client.get("/").text
+
+    # Targeted non-dry-run `run --profile sato` BEFORE today's (2026-12-15) Shared Digest exists fails fast!
+    assert main(("run", "--profile", "sato"), runner=runner) != 0
+    err_msg = capsys.readouterr().err
+    assert "2026-12-15" in err_msg or "shared digest" in err_msg.lower()
+
+    # Targeted `--dry-run --profile sato` BEFORE today's Shared Digest exists curates an ephemeral
+    # Shared Digest + Feedback-conditioned Personal Digest preview to `output/dry-run-sato.html`
+    # with ZERO SQLite writes and ZERO `fetch(` calls!
+    db_bytes_before_dry_run = (tmp_path / "data" / "digests.sqlite3").read_bytes()
+    captured_triage_prompts.clear()
+    assert main(("run", "--dry-run", "--profile", "sato"), runner=runner) == 0
+    dry_stdout = capsys.readouterr().out
+    dry_sato_path = tmp_path / "output" / "dry-run-sato.html"
+    assert dry_sato_path.is_file()
+    assert "dry-run-sato.html" in dry_stdout
+    assert (tmp_path / "data" / "digests.sqlite3").read_bytes() == db_bytes_before_dry_run
+    dry_sato_html = dry_sato_path.read_text(encoding="utf-8")
+    assert "fetch(" not in dry_sato_html
+    assert "ephemeral in-memory Shared Digest" in dry_sato_html
+    assert "Human Organoid Kinase Resistance Circuits" in dry_sato_html
+
+    # Verify Feedback conditioning prompt invariants from the dry-run Personal Digest Triage call:
+    # - Shared Digest Triage prompt had NO `reader_feedback_examples`
+    # - Personal Digest Triage prompt included `reader_feedback_examples` with 2612.61001 (`up`,
+    #   matched via `Topic.matches_text`, NO `paper_id` field, `abstract_excerpt` <= 400 chars),
+    #   and EXCLUDED 2612.61002 because it matched batch Topic `exclude_keywords` ("mouse xenograft")!
+    assert "reader_feedback_examples" not in captured_triage_prompts[0]
+    personal_prompt = captured_triage_prompts[-1]
+    assert "reader_feedback_examples" in personal_prompt
+    examples = personal_prompt["reader_feedback_examples"]
+    assert len(examples) == 1
+    assert examples[0]["sentiment"] == "up"
+    assert "paper_id" not in examples[0]
+    assert len(examples[0]["abstract_excerpt"]) <= 400
+    assert examples[0]["matched_profile_topics"] == ["Legacy Kinase Name"]
+
+    # Bare `run --dry-run` writes `output/dry-run.html` (Shared Digest only, skipping Profiles, zero fetch)
+    assert main(("run", "--dry-run"), runner=runner) == 0
+    capsys.readouterr()
+    bare_dry_html = (tmp_path / "output" / "dry-run.html").read_text(encoding="utf-8")
+    assert "fetch(" not in bare_dry_html
+    assert "@sato" not in bare_dry_html
+
+    # Publish Day 2 Shared Digest only first (by temporarily disabling @sato), then re-enable and run
+    # `daily-reading-list run --profile sato` mid-day!
+    assert main(("profile", "disable", "sato"), runner=runner) == 0
+    capsys.readouterr()
+    # Disabled Profile is still previewable via `--dry-run --profile sato` (reusing persisted Shared Digest!)
+    assert main(("run",), runner=runner) == 0
+    captured_triage_prompts.clear()
+    assert main(("run", "--dry-run", "--profile", "sato"), runner=runner) == 0
+    capsys.readouterr()
+    assert len(captured_triage_prompts) == 1  # Zero Shared Digest LLM calls when today's Shared Digest exists!
+    assert "disabled" in dry_sato_path.read_text(encoding="utf-8").lower()
+
+    # Re-enable @sato, sign back in, and backfill today's Personal Digest via `run --profile sato`
+    assert main(("profile", "enable", "sato"), runner=runner) == 0
+    capsys.readouterr()
+    sato_client.post(
+        "/login",
+        data={"handle": "sato", "password": sato_pw, "next": "/"},
+        follow_redirects=False,
+    )
+    assert main(("run", "--profile", "sato"), runner=runner) == 0
+
+    # Historical Day 1 permalink (/digests/2026-12-14) renders State (d) pre-creation strip
+    hist_html = sato_client.get("/digests/2026-12-14").text
+    assert 'data-personal-state="historical_pre_creation"' in hist_html
+
+    # @sato renames "Legacy Kinase Name" -> "Renamed Organoid Kinases" mid-day:
+    # - Today's immutable Personal Digest retains "Legacy Kinase Name" styled as "Former Personal Topic"
+    # - GET / shows mid-day `data-topics-drift-notice`, whereas GET /digests/2026-12-15 stays snapshot-pure!
+    save_profile_topics_config(
+        tmp_path,
+        "sato",
+        ProfileTopicsConfig.model_validate(
+            {
+                "topics": [
+                    {
+                        "name": "Renamed Organoid Kinases",
+                        "intent": "Patient organoid kinase signaling circuits.",
+                        "keywords": ["kinase signaling"],
+                    }
+                ]
+            }
+        ),
+    )
+    home_after_rename = sato_client.get("/").text
+    assert "data-topics-drift-notice" in home_after_rename
+    assert "is-former-personal" in home_after_rename
+    assert "Former Personal Topic" in home_after_rename
+
+    permalink_after_rename = sato_client.get("/digests/2026-12-15").text
+    assert "data-topics-drift-notice" not in permalink_after_rename
+    assert "is-former-personal" in permalink_after_rename
+
+    # Audience-tiered global `run_diagnostics` when ALCF Globus session expires on Day 3:
+    state["now"] = datetime(2026, 12, 16, 7, 0, tzinfo=UTC)
+    state["auth_expired"] = True
+    with pytest.raises(AlcfAuthenticationError):
+        main(("run",), runner=runner)
+    assert len(os_hooks.notifications) == 1
+
+    # Public visitor on GET / sees ONLY sanitized notice (zero CLI commands / model names / exceptions)
+    pub_failed_home = pub_client.get("/").text
+    assert 'data-run-diagnostic="sanitized"' in pub_failed_home
+    assert "2026-12-16 07:00 UTC" in pub_failed_home
+    assert "alcf-tokens login inference" not in pub_failed_home
+    assert "alcf-tara" not in pub_failed_home
+
+    # Signed-in @sato on GET / sees full remediation (`alcf-tokens login inference`), while dated
+    # archive permalinks (/digests/2026-12-15) omit global `run_diagnostics` completely!
+    sato_failed_home = sato_client.get("/").text
+    assert 'data-run-diagnostic="full"' in sato_failed_home
+    assert "alcf-tokens login inference" in sato_failed_home
+    assert "data-run-diagnostic" not in sato_client.get("/digests/2026-12-15").text
+
+
+def test_feedback_triage_round_robin_caps_at_six_per_sentiment_and_falls_back_to_two_unmatched(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_workspace_configs(
+        tmp_path,
+        settings={"max_papers_per_digest": 12, "min_relevance_score": 7},
+        topics=[
+            {
+                "name": "Broad Biophysics",
+                "intent": "Broad molecular simulation and cryo-EM.",
+                "keywords": ["simulation"],
+            }
+        ],
+    )
+
+    # Day 1 Shared Digest publishes 11 Papers:
+    # - 7 matching Topic A ("metadynamics") -> all rated UP
+    # - 1 matching Topic B ("allosteric kinase") -> rated UP (must NOT be crowded out by the 7 Topic A items!)
+    # - 3 matching NEITHER Topic A nor Topic B ("cryo-tomography") -> all 3 rated DOWN (0 Topic-matched DOWN
+    #   items -> must fall back to at most 2 most-recent unmatched DOWN items!)
+    day1_entries = (
+        [
+            arxiv_entry(
+                arxiv_id_with_version=f"2612.7100{idx}v1",
+                title=f"Metadynamics Simulation Paper #{idx}",
+                authors=[f"Meta Author {idx}"],
+                published="2026-12-14T10:00:00Z",
+                summary=f"Applies metadynamics simulation protocol {idx}.",
+            )
+            for idx in range(1, 8)
+        ]
+        + [
+            arxiv_entry(
+                arxiv_id_with_version="2612.72001v1",
+                title="Quiet Allosteric Kinase Simulation Paper",
+                authors=["Kinase Author"],
+                published="2026-12-14T09:30:00Z",
+                summary="Models allosteric kinase simulation pathways.",
+            )
+        ]
+        + [
+            arxiv_entry(
+                arxiv_id_with_version=f"2612.7300{idx}v1",
+                title=f"Unmatched Cryo-Tomography Simulation #{idx}",
+                authors=[f"Tomography Author {idx}"],
+                published="2026-12-14T08:00:00Z",
+                summary=f"In-situ cryo-tomography simulation benchmark {idx}.",
+            )
+            for idx in range(1, 4)
+        ]
+    )
+
+    day2_entries = [
+        arxiv_entry(
+            arxiv_id_with_version="2612.74001v1",
+            title="New Metadynamics Candidate",
+            authors=["New Meta"],
+            published="2026-12-15T10:00:00Z",
+            summary="Fresh metadynamics candidate paper.",
+        ),
+        arxiv_entry(
+            arxiv_id_with_version="2612.74002v1",
+            title="New Allosteric Kinase Candidate",
+            authors=["New Kinase"],
+            published="2026-12-15T09:30:00Z",
+            summary="Fresh allosteric kinase candidate paper.",
+        ),
+    ]
+
+    clock_state = {"now": datetime(2026, 12, 14, 12, 0, tzinfo=UTC)}
+    captured_prompts: list[dict[str, Any]] = []
+
+    def handle_arxiv(req: httpx.Request) -> httpx.Response:
+        if clock_state["now"].day == 14:
+            return httpx.Response(200, text=build_arxiv_atom_feed(day1_entries))
+        q = req.url.params["search_query"]
+        if "metadynamics" in q:
+            return httpx.Response(200, text=build_arxiv_atom_feed([day2_entries[0]]))
+        if "allosteric kinase" in q:
+            return httpx.Response(200, text=build_arxiv_atom_feed([day2_entries[1]]))
+        return httpx.Response(200, text=build_arxiv_atom_feed([]))
+
+    stub = StubModelHarness()
+
+    def recording_resolver(profile: ModelProfile, api_key: str) -> Model:
+        base = stub.resolve(profile, api_key)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                p = json.loads(extract_initial_user_prompt(messages))
+                if "candidate_papers" in p:
+                    captured_prompts.append(p)
+            assert isinstance(base, FunctionModel)
+            assert base.function is not None
+            res = base.function(messages, info)
+            assert isinstance(res, ModelResponse)
+            return res
+
+        return FunctionModel(respond)
+
+    runner = HarnessRunner(
+        workspace_dir=tmp_path,
+        env={"OPENAI_API_KEY": "sk-test"},
+        http_transport=multi_source_transport(arxiv=handle_arxiv),
+        model_resolver=recording_resolver,
+        clock=lambda: clock_state["now"],
+    )
+    assert main(("run",), runner=runner) == 0
+
+    assert main(("profile", "create", "round_robin_reader"), runner=runner) == 0
+    pw = _extract_password(capsys.readouterr().out)
+    client = TestClient(runner.create_web_app(), base_url="http://127.0.0.1:8000")
+    client.post(
+        "/login",
+        data={"handle": "round_robin_reader", "password": pw, "next": "/"},
+        follow_redirects=False,
+    )
+    csrf = _extract_csrf(client.get("/").text)
+
+    # Record Quiet Allosteric Kinase UP earliest, then 7 Metadynamics UP later -> round-robin must STILL
+    # include Quiet Allosteric Kinase inside the <= 6 UP cap!
+    for minute_offset, (pid, vote) in enumerate(
+        (
+            ("2612.72001", "up"),
+            *[(f"2612.7100{idx}", "up") for idx in range(1, 8)],
+            *[(f"2612.7300{idx}", "down") for idx in range(1, 4)],
+        ),
+        start=1,
+    ):
+        clock_state["now"] = datetime(2026, 12, 14, 13, minute_offset, tzinfo=UTC)
+        assert (
+            client.post(
+                "/profile/feedback",
+                json={"paper_id": pid, "sentiment": vote},
+                headers={"X-CSRF-Token": csrf},
+            ).status_code
+            == 200
+        )
+
+    save_profile_topics_config(
+        tmp_path,
+        "round_robin_reader",
+        ProfileTopicsConfig.model_validate(
+            {
+                "topics": [
+                    {
+                        "name": "Metadynamics Topic",
+                        "intent": "Metadynamics free-energy calculations.",
+                        "keywords": ["metadynamics"],
+                    },
+                    {
+                        "name": "Kinase Topic",
+                        "intent": "Allosteric kinase pocket discovery.",
+                        "keywords": ["allosteric kinase"],
+                    },
+                ]
+            }
+        ),
+    )
+
+    clock_state["now"] = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+    captured_prompts.clear()
+    assert main(("run", "--dry-run", "--profile", "round_robin_reader"), runner=runner) == 0
+    capsys.readouterr()
+
+    personal_triage_prompt = captured_prompts[-1]
+    examples = personal_triage_prompt["reader_feedback_examples"]
+    up_examples = [ex for ex in examples if ex["sentiment"] == "up"]
+    down_examples = [ex for ex in examples if ex["sentiment"] == "down"]
+
+    assert len(up_examples) == 6
+    assert any("Quiet Allosteric Kinase Simulation Paper" == ex["title"] for ex in up_examples)
+    # 0 Topic-matched DOWN examples -> falls back to strictly 2 most-recent unmatched DOWN examples (#3 and #2)
+    assert [ex["title"] for ex in down_examples] == [
+        "Unmatched Cryo-Tomography Simulation #3",
+        "Unmatched Cryo-Tomography Simulation #2",
+    ]
+    assert all("paper_id" not in ex for ex in examples)
+

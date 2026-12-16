@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import pymupdf
+from fastapi.testclient import TestClient
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -21,7 +22,6 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from daily_reading_list import HarnessRunner
-from daily_reading_list.cli import main
 from daily_reading_list.config import ModelProfile
 from daily_reading_list.digest_store import SqliteDigestStore
 from tests.support import (
@@ -31,6 +31,7 @@ from tests.support import (
     build_arxiv_atom_feed,
     extract_brief_card_html,
     extract_initial_user_prompt,
+    fetch_live_html,
     multi_source_transport,
     run_harness_cli,
     write_workspace_configs,
@@ -299,28 +300,28 @@ def test_tier1_resolves_arxiv_semantic_html_and_europe_pmc_jats_xml_with_full_te
     assert by_id["2612.88001"].synthesis_basis == "Full Text"
     assert by_id["doi:10.7554/elife.88001"].synthesis_basis == "Full Text"
 
-    rendered_html = (tmp_path / "output" / "index.html").read_text(encoding="utf-8")
+    rendered_html = fetch_live_html(tmp_path)
     arxiv_card = extract_brief_card_html(
         rendered_html, "Equivariant Scaffold Transport in Torsion Space"
     )
-    assert '<span class="basis-badge">Full Text</span>' in arxiv_card
+    assert '<span class="basis-pill">Full Text</span>' in arxiv_card
     assert "Abstract Only" not in arxiv_card
     assert "full text was not inspected" not in arxiv_card.lower()
     assert "beta=0.035" in arxiv_card
     assert "Untested on membrane pores." in arxiv_card
     assert 'href="https://arxiv.org/abs/2612.88001"' in arxiv_card
     assert 'href="https://arxiv.org/pdf/2612.88001"' in arxiv_card
-    assert "Local PDF" not in arxiv_card
+    assert "Cached Local PDF" not in arxiv_card
 
     epmc_card = extract_brief_card_html(
         rendered_html, "Joint Cryo-EM Refinement of Dynamic Ribosomal States"
     )
-    assert '<span class="basis-badge">Full Text</span>' in epmc_card
+    assert '<span class="basis-pill">Full Text</span>' in epmc_card
     assert "Abstract Only" not in epmc_card
     assert "full text was not inspected" not in epmc_card.lower()
     assert "1.9 Angstrom Nyquist resolution" in epmc_card
     assert "Breaks down below 35 kDa particle mass." in epmc_card
-    assert "Local PDF" not in epmc_card
+    assert "Cached Local PDF" not in epmc_card
 
 
 def _build_scientific_pdf_bytes(
@@ -780,20 +781,20 @@ def test_tier2_extracts_real_pymupdf_sections_without_backmatter_and_tier3_degra
     assert by_id["doi:10.1126/science.88104"].synthesis_basis == "Abstract Only"
     assert by_id["doi:10.1021/jacs.6c88105"].synthesis_basis == "Abstract Only"
 
-    rendered_html = (tmp_path / "output" / "index.html").read_text(encoding="utf-8")
+    rendered_html = fetch_live_html(tmp_path)
     majorana_card = extract_brief_card_html(
         rendered_html, "Majorana Vortex Lattice Transport in Iron Chalcogenides"
     )
-    assert '<span class="basis-badge">Full Text</span>' in majorana_card
+    assert '<span class="basis-pill">Full Text</span>' in majorana_card
     assert "42-microsecond coherence window" in majorana_card
     assert "full text was not inspected" not in majorana_card.lower()
 
     letter_card = extract_brief_card_html(
         rendered_html, "Quantized Thermal Hall Conductance in Unheaded Letter"
     )
-    assert '<span class="basis-badge">Full Text</span>' in letter_card
+    assert '<span class="basis-pill">Full Text</span>' in letter_card
     assert 'href="https://journals.example.org/prl/pdf/88106.pdf"' in letter_card
-    assert "Local PDF" in letter_card
+    assert "Cached Local PDF" in letter_card
 
     for gated_title in (
         "Paywalled Lattice Transport Across Bio-Hybrid Membranes",
@@ -801,7 +802,7 @@ def test_tier2_extracts_real_pymupdf_sections_without_backmatter_and_tier3_degra
         "Closed-Access Catalytic Lattice Transport Without OA Link",
     ):
         gated_card = extract_brief_card_html(rendered_html, gated_title)
-        assert '<span class="basis-badge">Abstract Only</span>' in gated_card
+        assert '<span class="basis-pill">Abstract Only</span>' in gated_card
         assert "abstract" in gated_card.split("Limitations &amp; Caveats")[1].lower()
 
 
@@ -1074,11 +1075,11 @@ def test_long_full_text_attaches_and_executes_section_tools_while_short_abstract
     assert recorded_search_results[0]["matches"][0]["section_id"] == "s3"
     assert "lambda=0.0125" in recorded_search_results[0]["matches"][0]["snippet"]
 
-    tools_html = (ws_tools / "output" / "index.html").read_text(encoding="utf-8")
+    tools_html = fetch_live_html(ws_tools)
     long_card = extract_brief_card_html(
         tools_html, "Long Spherical Neural Operator for MHD Turbulence"
     )
-    assert '<span class="basis-badge">Full Text</span>' in long_card
+    assert '<span class="basis-pill">Full Text</span>' in long_card
     assert "Spherical Fourier-Galerkin kernel" in long_card
     assert "lambda=0.0125" in long_card
     assert "Gibbs ringing near Mach-4 shock discontinuities" in long_card
@@ -1086,13 +1087,13 @@ def test_long_full_text_attaches_and_executes_section_tools_while_short_abstract
     short_card = extract_brief_card_html(
         tools_html, "Short Periodic Burgers Neural Operator Note"
     )
-    assert '<span class="basis-badge">Full Text</span>' in short_card
+    assert '<span class="basis-pill">Full Text</span>' in short_card
     assert "Crank-Nicolson stepping" in short_card
 
     abstract_card = extract_brief_card_html(
         tools_html, "Abstract-Only Closed Neural Operator Preprint"
     )
-    assert '<span class="basis-badge">Abstract Only</span>' in abstract_card
+    assert '<span class="basis-pill">Abstract Only</span>' in abstract_card
 
     # Part 2: Very long full text (>25k chars) on a profile with supports_tools=False bypasses tools
     # and synthesizes in a single pass from deterministically trimmed inline sections
@@ -1207,8 +1208,8 @@ def test_long_full_text_attaches_and_executes_section_tools_while_short_abstract
     for idx, sec in enumerate(trimmed_sections, start=1):
         assert f"sec-{idx}-head" in sec["content"]
 
-    no_tools_html = (ws_no_tools / "output" / "index.html").read_text(encoding="utf-8")
-    assert '<span class="basis-badge">Full Text</span>' in no_tools_html
+    no_tools_html = fetch_live_html(ws_no_tools)
+    assert '<span class="basis-pill">Full Text</span>' in no_tools_html
     assert "sec-5-head" in no_tools_html
 
 
@@ -1223,7 +1224,7 @@ class _ActionLinksParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = dict(attrs)
         classes = (attr_map.get("class") or "").split()
-        if tag == "div" and "paper-actions" in classes:
+        if tag == "div" and "mini-links" in classes:
             self._in_actions = True
         elif self._in_actions and tag == "a":
             self._current_href = attr_map.get("href") or ""
@@ -1393,34 +1394,44 @@ def test_rolling_seven_day_pdf_cache_prunes_on_day_eight_and_refreshes_archived_
     )
     output_dir = tmp_path / "output"
 
-    # Day 1 (2026-12-01 07:00 UTC): caches Day 1 PDF and renders Visit Full Paper + Open Access PDF + Local PDF
+    # Day 1 (2026-12-01 07:00 UTC): caches Day 1 PDF and serves Canonical Source + Open Access PDF + Cached Local PDF
     t_day1 = datetime(2026, 12, 1, 7, 0, tzinfo=UTC)
     assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t_day1) == 0
 
-    day1_html = (output_dir / "2026-12-01.html").read_text(encoding="utf-8")
+    live_client = TestClient(
+        HarnessRunner(workspace_dir=tmp_path, env={}).create_web_app(),
+        base_url="http://127.0.0.1:8000",
+    )
+    day1_html = fetch_live_html(tmp_path, "/digests/2026-12-01", client=live_client)
     day1_links = _parse_action_links(
         extract_brief_card_html(day1_html, "Day-One Operando Electrocatalyst Reconstruction")
     )
-    assert ("Visit Full Paper", "https://www.nature.com/articles/s41586-026-88301-1") in day1_links
+    assert any(
+        href == "https://www.nature.com/articles/s41586-026-88301-1" and "Canonical Source" in label
+        for label, href in day1_links
+    )
     assert any(
         href == "https://zenodo.org/records/88301/files/day1.pdf" and "Open Access" in label
         for label, href in day1_links
     )
-    day1_local_href = next(href for label, href in day1_links if label == "Local PDF")
-    day1_cached_path = (output_dir / day1_local_href).resolve()
+    day1_local_href = next(href for label, href in day1_links if label == "Cached Local PDF")
+    assert day1_local_href.startswith("/pdfs/")
+    pdf_resp = live_client.get(day1_local_href)
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.content.startswith(b"%PDF-")
+    day1_cached_path = (output_dir / day1_local_href.lstrip("/")).resolve()
     assert day1_cached_path.is_file()
-    _assert_no_broken_local_links(output_dir)
 
     # Day 4 (2026-12-04 07:00 UTC): caches Day 4 PDF while retaining Day 1 PDF
     state["day"] = 4
     t_day4 = datetime(2026, 12, 4, 7, 0, tzinfo=UTC)
     assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t_day4) == 0
-    day4_html = (output_dir / "2026-12-04.html").read_text(encoding="utf-8")
+    day4_html = fetch_live_html(tmp_path, "/digests/2026-12-04", client=live_client)
     day4_links = _parse_action_links(
         extract_brief_card_html(day4_html, "Day-Four Operando Electrocatalyst XAS Dynamics")
     )
-    day4_local_href = next(href for label, href in day4_links if label == "Local PDF")
-    day4_cached_path = (output_dir / day4_local_href).resolve()
+    day4_local_href = next(href for label, href in day4_links if label == "Cached Local PDF")
+    day4_cached_path = (output_dir / day4_local_href.lstrip("/")).resolve()
     assert day1_cached_path.is_file()
     assert day4_cached_path.is_file()
 
@@ -1430,10 +1441,10 @@ def test_rolling_seven_day_pdf_cache_prunes_on_day_eight_and_refreshes_archived_
     assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t_day7) == 0
     assert day1_cached_path.is_file()
     assert any(
-        label == "Local PDF"
+        label == "Cached Local PDF"
         for label, _ in _parse_action_links(
             extract_brief_card_html(
-                (output_dir / "2026-12-01.html").read_text(encoding="utf-8"),
+                fetch_live_html(tmp_path, "/digests/2026-12-01", client=live_client),
                 "Day-One Operando Electrocatalyst Reconstruction",
             )
         )
@@ -1454,9 +1465,10 @@ def test_rolling_seven_day_pdf_cache_prunes_on_day_eight_and_refreshes_archived_
     )
     assert day1_cached_path.is_file()
     assert not (output_dir / "pdfs" / "2612.88308.pdf").exists()
+    _assert_no_broken_local_links(output_dir)
 
     # Day 8 real daily run (2026-12-08 07:00 UTC): prunes Day 1 PDF, keeps Day 4 & Day 8 PDFs,
-    # and refreshes 2026-12-01.html so it contains zero broken Local PDF links
+    # and live `/digests/2026-12-01` dynamically drops the pruned Cached Local PDF link
     assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t_day8) == 0
     assert not day1_cached_path.exists()
     assert day4_cached_path.is_file()
@@ -1466,15 +1478,15 @@ def test_rolling_seven_day_pdf_cache_prunes_on_day_eight_and_refreshes_archived_
 
     refreshed_day1_links = _parse_action_links(
         extract_brief_card_html(
-            (output_dir / "2026-12-01.html").read_text(encoding="utf-8"),
+            fetch_live_html(tmp_path, "/digests/2026-12-01", client=live_client),
             "Day-One Operando Electrocatalyst Reconstruction",
         )
     )
-    assert all(label != "Local PDF" for label, _ in refreshed_day1_links)
-    assert (
-        "Visit Full Paper",
-        "https://www.nature.com/articles/s41586-026-88301-1",
-    ) in refreshed_day1_links
+    assert all(label != "Cached Local PDF" for label, _ in refreshed_day1_links)
+    assert any(
+        href == "https://www.nature.com/articles/s41586-026-88301-1" and "Canonical Source" in label
+        for label, href in refreshed_day1_links
+    )
     assert any(
         href == "https://zenodo.org/records/88301/files/day1.pdf"
         for _, href in refreshed_day1_links
@@ -1482,34 +1494,38 @@ def test_rolling_seven_day_pdf_cache_prunes_on_day_eight_and_refreshes_archived_
 
     refreshed_day4_links = _parse_action_links(
         extract_brief_card_html(
-            (output_dir / "2026-12-04.html").read_text(encoding="utf-8"),
+            fetch_live_html(tmp_path, "/digests/2026-12-04", client=live_client),
             "Day-Four Operando Electrocatalyst XAS Dynamics",
         )
     )
-    assert any(label == "Local PDF" for label, _ in refreshed_day4_links)
+    assert any(label == "Cached Local PDF" for label, _ in refreshed_day4_links)
 
     day8_links = _parse_action_links(
         extract_brief_card_html(
-            (output_dir / "index.html").read_text(encoding="utf-8"),
+            fetch_live_html(tmp_path, "/", client=live_client),
             "Day-Eight Operando Electrocatalyst Single-Atom Sites",
         )
     )
-    assert ("Visit Full Paper", "https://arxiv.org/abs/2612.88308") in day8_links
+    assert any(
+        href == "https://arxiv.org/abs/2612.88308" and "Canonical Source" in label
+        for label, href in day8_links
+    )
     assert any(
         href == "https://arxiv.org/pdf/2612.88308" and "Open Access" in label
         for label, href in day8_links
     )
-    assert any(label == "Local PDF" for label, _ in day8_links)
+    assert any(label == "Cached Local PDF" for label, _ in day8_links)
     _assert_no_broken_local_links(output_dir)
 
-    # Zero-token `render` CLI drops Local PDF from 2026-12-04.html when its cached file is deleted
+    # Zero-token live web serving immediately drops Cached Local PDF from `/digests/2026-12-04`
+    # when its cached file is deleted on disk, with zero HTTP or LLM calls
     day4_cached_path.unlink()
 
     def fail_http(req: httpx.Request) -> httpx.Response:
-        raise AssertionError(f"Unexpected HTTP call during render: {req.url}")
+        raise AssertionError(f"Unexpected HTTP call during live web render: {req.url}")
 
     def fail_model(profile: ModelProfile, _key: str) -> Model:
-        raise AssertionError(f"Unexpected LLM call during render: {profile.model}")
+        raise AssertionError(f"Unexpected LLM call during live web render: {profile.model}")
 
     offline_runner = HarnessRunner(
         workspace_dir=tmp_path,
@@ -1517,18 +1533,18 @@ def test_rolling_seven_day_pdf_cache_prunes_on_day_eight_and_refreshes_archived_
         http_transport=httpx.MockTransport(fail_http),
         model_resolver=fail_model,
     )
-    assert main(("render",), runner=offline_runner) == 0
-
-    post_render_day4_links = _parse_action_links(
+    post_unlink_day4_links = _parse_action_links(
         extract_brief_card_html(
-            (output_dir / "2026-12-04.html").read_text(encoding="utf-8"),
+            fetch_live_html(tmp_path, "/digests/2026-12-04", runner=offline_runner),
             "Day-Four Operando Electrocatalyst XAS Dynamics",
         )
     )
-    assert all(label != "Local PDF" for label, _ in post_render_day4_links)
-    assert ("Visit Full Paper", "https://arxiv.org/abs/2612.88304") in post_render_day4_links
-    assert any(href == "https://arxiv.org/pdf/2612.88304" for _, href in post_render_day4_links)
-    _assert_no_broken_local_links(output_dir)
+    assert all(label != "Cached Local PDF" for label, _ in post_unlink_day4_links)
+    assert any(
+        href == "https://arxiv.org/abs/2612.88304" and "Canonical Source" in label
+        for label, href in post_unlink_day4_links
+    )
+    assert any(href == "https://arxiv.org/pdf/2612.88304" for _, href in post_unlink_day4_links)
 
     # Custom pdf_retention_days=2 prunes Day 8's PDF on 2026-12-10
     write_workspace_configs(
@@ -1542,12 +1558,11 @@ def test_rolling_seven_day_pdf_cache_prunes_on_day_eight_and_refreshes_archived_
     assert not day8_cached_path.exists()
     post_custom_prune_day8_links = _parse_action_links(
         extract_brief_card_html(
-            (output_dir / "2026-12-08.html").read_text(encoding="utf-8"),
+            fetch_live_html(tmp_path, "/digests/2026-12-08", client=live_client),
             "Day-Eight Operando Electrocatalyst Single-Atom Sites",
         )
     )
-    assert all(label != "Local PDF" for label, _ in post_custom_prune_day8_links)
-    _assert_no_broken_local_links(output_dir)
+    assert all(label != "Cached Local PDF" for label, _ in post_custom_prune_day8_links)
 
 
 

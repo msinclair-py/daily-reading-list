@@ -1,0 +1,185 @@
+<article class="paper-card flip-scene"
+         data-paper-card
+         data-card-key="{{ card.card_key }}"
+         data-paper-id="{{ card.paper_id }}"
+         data-digest-scope="{{ card.digest_scope }}"
+         data-topics="{{ card.topics_json }}"
+         data-topics-lower="{{ card.topics_lower_json }}"
+         data-identity-keys="{{ card.identity_keys_json }}"
+         data-feedback="{{ card.initial_feedback or '' }}">
+  <div class="flip-inner">
+    <!-- Front Face: Metadata only (never interactive thumbs on the unflipped front) -->
+    <div class="paper-face-front flip-face flip-face-front"
+         role="button"
+         tabindex="0"
+         aria-label="Flip card for Brief: {{ card.title }}"
+         data-action="flip">
+      <div>
+        <div class="card-top-meta">
+          {% if card.digest_scope == "personal" %}
+          <span class="personal-ribbon">&#9733; Personal Digest</span>
+          {% endif %}
+          {% for pill in card.topic_pills %}
+          {% if pill.is_former_personal %}
+          <span class="topic-pill is-former-personal" title="Former Personal Topic — renamed or removed from your current Personal Topics">{{ pill.label }}</span>
+          {% else %}
+          <span class="topic-pill">{{ pill.label }}</span>
+          {% endif %}
+          {% endfor %}
+          <span class="score-stamp">{{ card.relevance_score }}/10</span>
+        </div>
+        <h3 class="paper-title">{{ card.title }}</h3>
+        <p class="paper-authors-short">{{ card.short_authors }}</p>
+      </div>
+      <div class="card-front-foot">
+        <span class="source-basis-line">
+          {{ card.source }} &middot;
+          <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">{{ card.published_date_iso }}</span>
+          &middot; {{ card.synthesis_basis }}
+        </span>
+        {% if profile %}
+        <span class="fb-readonly-badge {{ 'is-up' if card.initial_feedback == 'up' else ('is-down' if card.initial_feedback == 'down' else '') }}"
+              data-readonly-feedback
+              {% if not card.initial_feedback %}hidden{% endif %}>
+          {% if card.initial_feedback == 'up' %}&#9650; Rated Up{% elif card.initial_feedback == 'down' %}&#9660; Rated Down{% endif %}
+        </span>
+        {% endif %}
+        <span class="flip-cue" aria-hidden="true">Brief &#8635;</span>
+      </div>
+    </div>
+
+    <!-- Back Face: Selection Brief, Copy Brief, Front button, Links, Extended Summary trigger, & Feedback -->
+    <div class="paper-face-back flip-face flip-face-back flip-face-back-y"
+         role="button"
+         tabindex="-1"
+         aria-label="Flip back to Paper metadata: {{ card.title }}"
+         data-action="flip">
+      <div>
+        <div class="card-back-header">
+          <span class="brief-eyebrow">Selection Brief</span>
+          <span class="basis-pill">{{ card.synthesis_basis }}</span>
+          <div class="back-top-controls" data-no-flip="1">
+            <button type="button" class="card-small-btn" data-action="copy-brief">Copy Brief</button>
+            <button type="button" class="card-small-btn" data-action="unflip">&#8634; Front</button>
+          </div>
+        </div>
+        <p class="brief-takeaway">{{ card.brief_takeaway }}</p>
+      </div>
+
+      <div class="card-back-actions" data-no-flip="1">
+        <button type="button" class="open-ext-btn" data-action="open-ext">
+          Read Extended Summary &rarr;
+        </button>
+        <div class="back-subrow">
+          <div class="mini-links">
+            <a class="mini-link" href="{{ card.canonical_url }}" target="_blank" rel="noopener noreferrer">Canonical Source &#8599;</a>
+            {% if card.distinct_open_access_url %}
+            <a class="mini-link" href="{{ card.distinct_open_access_url }}" target="_blank" rel="noopener noreferrer">{{ card.oa_label }} &#8599;</a>
+            {% endif %}
+            {% if card.local_pdf_href %}
+            <a class="mini-link" href="{{ card.local_pdf_href }}" target="_blank" rel="noopener noreferrer">Cached Local PDF</a>
+            {% endif %}
+          </div>
+          {% if profile %}
+          <div class="fb-group" role="group" aria-label="Paper Feedback">
+            <button type="button"
+                    class="fb-btn {{ 'is-up' if card.initial_feedback == 'up' else '' }}"
+                    data-action="feedback"
+                    data-paper-id="{{ card.paper_id }}"
+                    data-sentiment="up"
+                    aria-pressed="{{ 'true' if card.initial_feedback == 'up' else 'false' }}"
+                    {% if dry_run %}disabled title="Preview-only in --dry-run mode"{% endif %}>
+              &#128077; Up
+            </button>
+            <button type="button"
+                    class="fb-btn {{ 'is-down' if card.initial_feedback == 'down' else '' }}"
+                    data-action="feedback"
+                    data-paper-id="{{ card.paper_id }}"
+                    data-sentiment="down"
+                    aria-pressed="{{ 'true' if card.initial_feedback == 'down' else 'false' }}"
+                    {% if dry_run %}disabled title="Preview-only in --dry-run mode"{% endif %}>
+              &#128078; Down
+            </button>
+          </div>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Server-rendered Extended Summary payload revealed on demand in Inspector / Drawer -->
+  <div class="extended-summary-payload" data-extended-payload hidden>
+    <div class="ext-panel-top">
+      <div>
+        <div style="display:flex;flex-wrap:wrap;gap:0.32rem;align-items:center;">
+          {% for pill in card.topic_pills %}
+          {% if pill.is_former_personal %}
+          <span class="topic-pill is-former-personal" title="Former Personal Topic — renamed or removed from your current Personal Topics">{{ pill.label }}</span>
+          {% else %}
+          <span class="topic-pill">{{ pill.label }}</span>
+          {% endif %}
+          {% endfor %}
+          <span class="basis-pill">{{ card.synthesis_basis }} &middot; Triage {{ card.relevance_score }}/10</span>
+        </div>
+        <h2 class="ext-panel-title">{{ card.title }}</h2>
+        <p class="ext-authors"><strong>Authors:</strong> {{ card.full_authors }} &middot; {{ card.source }} ({{ card.published_date_iso }})</p>
+      </div>
+      <button type="button" class="card-small-btn" data-action="close-ext">Close &times;</button>
+    </div>
+
+    <div class="ext-brief-box"><strong>Brief:</strong> {{ card.brief_takeaway }}</div>
+
+    <section class="ext-section">
+      <h3>Problem &amp; Motivation</h3>
+      <p>{{ card.extended_summary.problem_and_motivation }}</p>
+    </section>
+    <section class="ext-section">
+      <h3>Methodology &amp; Approach</h3>
+      <p>{{ card.extended_summary.methodology_and_approach }}</p>
+    </section>
+    <section class="ext-section">
+      <h3>Key Findings</h3>
+      <p>{{ card.extended_summary.key_findings }}</p>
+    </section>
+    <section class="ext-section">
+      <h3>Limitations &amp; Caveats</h3>
+      <p>{{ card.extended_summary.limitations_and_caveats }}</p>
+    </section>
+    <section class="ext-section">
+      <h3>Relevance to {{ card.topics_heading }}</h3>
+      <p>{{ card.extended_summary.topic_relevance }}</p>
+    </section>
+
+    <div class="ext-actions-bar">
+      <a class="mini-link" href="{{ card.canonical_url }}" target="_blank" rel="noopener noreferrer">Visit Canonical Source &#8599;</a>
+      {% if card.distinct_open_access_url %}
+      <a class="mini-link" href="{{ card.distinct_open_access_url }}" target="_blank" rel="noopener noreferrer">{{ card.oa_label }} &#8599;</a>
+      {% endif %}
+      {% if card.local_pdf_href %}
+      <a class="mini-link" href="{{ card.local_pdf_href }}" target="_blank" rel="noopener noreferrer">Cached Local PDF</a>
+      {% endif %}
+      {% if profile %}
+      <div class="fb-group" role="group" aria-label="Extended Summary Feedback" style="margin-left:auto;">
+        <button type="button"
+                class="fb-btn {{ 'is-up' if card.initial_feedback == 'up' else '' }}"
+                data-action="feedback"
+                data-paper-id="{{ card.paper_id }}"
+                data-sentiment="up"
+                aria-pressed="{{ 'true' if card.initial_feedback == 'up' else 'false' }}"
+                {% if dry_run %}disabled title="Preview-only in --dry-run mode"{% endif %}>
+          &#128077; Up
+        </button>
+        <button type="button"
+                class="fb-btn {{ 'is-down' if card.initial_feedback == 'down' else '' }}"
+                data-action="feedback"
+                data-paper-id="{{ card.paper_id }}"
+                data-sentiment="down"
+                aria-pressed="{{ 'true' if card.initial_feedback == 'down' else 'false' }}"
+                {% if dry_run %}disabled title="Preview-only in --dry-run mode"{% endif %}>
+          &#128078; Down
+        </button>
+      </div>
+      {% endif %}
+    </div>
+  </div>
+</article>

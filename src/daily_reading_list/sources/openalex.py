@@ -111,14 +111,14 @@ class OpenAlexSource:
     ) -> list[Paper]:
         return discover_across_topics(
             topics,
-            lambda topic: self._fetch_topic_candidates(
+            lambda topic: self.fetch_topic_candidates(
                 topic=topic,
                 window=window,
                 candidate_limit=candidate_limit,
             ),
         )
 
-    def _fetch_topic_candidates(
+    def fetch_topic_candidates(
         self,
         *,
         topic: Topic,

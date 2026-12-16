@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -18,6 +19,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
+from daily_reading_list import HarnessRunner
 from daily_reading_list.config import ModelProfile
 from daily_reading_list.digest_store import SqliteDigestStore
 from tests.support import (
@@ -27,6 +29,7 @@ from tests.support import (
     build_arxiv_atom_feed,
     extract_brief_card_html,
     extract_initial_user_prompt,
+    fetch_live_html,
     multi_source_transport,
     run_harness_cli,
     write_workspace_configs,
@@ -204,8 +207,8 @@ def test_multi_topic_candidate_is_merged_summarized_once_and_rendered_with_all_m
     ]
     assert by_id["2612.50002"].matched_topics == ["Generative Molecular Design"]
 
-    rendered_html = (tmp_path / "output" / "index.html").read_text(encoding="utf-8")
-    assert rendered_html.count('<details class="brief-card"') == 2
+    rendered_html = fetch_live_html(tmp_path)
+    assert rendered_html.count('<article class="paper-card flip-scene"') == 2
 
     cross_card = extract_brief_card_html(rendered_html, cross_cutting_title)
     assert '<span class="topic-pill">Agentic Scientific Workflows</span>' in cross_card
@@ -637,17 +640,15 @@ def test_zero_qualifying_papers_records_and_renders_dated_empty_state_digest(
     assert day1_digest.generated_at == day1_now
     assert day1_digest.papers == []
 
-    day1_dated_path = tmp_path / "output" / "2026-12-09.html"
-    index_path = tmp_path / "output" / "index.html"
-    assert day1_dated_path.is_file()
-    assert index_path.is_file()
+    assert not (tmp_path / "output" / "2026-12-09.html").exists()
+    assert not (tmp_path / "output" / "index.html").exists()
 
-    day1_html = day1_dated_path.read_text(encoding="utf-8")
-    assert day1_html == index_path.read_text(encoding="utf-8")
-    assert '<details class="brief-card"' not in day1_html
-    assert 'class="empty-digest"' in day1_html
+    day1_html = fetch_live_html(tmp_path, "/")
+    day1_dated_html = fetch_live_html(tmp_path, "/digests/2026-12-09")
+    assert "2026-12-09 14:00 UTC" in day1_dated_html
+    assert '<article class="paper-card flip-scene"' not in day1_html
+    assert "data-empty-shared-digest" in day1_html
     assert "2026-12-09" in day1_html
-    assert "0 Papers" in day1_html
     assert "2026-12-09 14:00 UTC" in day1_html
     assert "scheduled" in day1_html.lower()
     assert "succeeded" in day1_html.lower()
@@ -655,8 +656,8 @@ def test_zero_qualifying_papers_records_and_renders_dated_empty_state_digest(
     assert "Tangential Hall Conductivity Note" not in day1_html
 
     # Day 2 (2026-12-10): Yesterday's low-scoring Papers are already marked seen and zero new Papers
-    # appear -> zero LLM calls, dated 2026-12-10 empty-state Digest recorded & rendered while
-    # preserving 2026-12-09.html.
+    # appear -> zero LLM calls, dated 2026-12-10 empty-state Digest recorded & served while
+    # preserving `/digests/2026-12-09`.
     day2_now = datetime(2026, 12, 10, 7, 0, tzinfo=UTC)
     assert (
         run_harness_cli(
@@ -675,15 +676,16 @@ def test_zero_qualifying_papers_records_and_renders_dated_empty_state_digest(
     assert day2_digest.generated_at == day2_now
     assert day2_digest.papers == []
 
-    day2_dated_path = tmp_path / "output" / "2026-12-10.html"
-    assert day2_dated_path.is_file()
-    refreshed_day1_html = day1_dated_path.read_text(encoding="utf-8")
+    assert not (tmp_path / "output" / "2026-12-10.html").exists()
+    refreshed_day1_html = fetch_live_html(tmp_path, "/digests/2026-12-09")
     assert "2026-12-09 14:00 UTC" in refreshed_day1_html
     assert "2026-12-10 07:00 UTC" not in refreshed_day1_html
-    assert 'href="2026-12-10.html"' in refreshed_day1_html
-    assert 'data-digest-date="2026-12-09" aria-current="page"' in refreshed_day1_html
-    day2_html = index_path.read_text(encoding="utf-8")
-    assert day2_html == day2_dated_path.read_text(encoding="utf-8")
+    assert 'href="/digests/2026-12-10"' in refreshed_day1_html
+    assert 'data-digest-date="2026-12-09"' in refreshed_day1_html
+    assert 'aria-current="page"' in refreshed_day1_html
+    day2_html = fetch_live_html(tmp_path, "/")
+    day2_dated_html = fetch_live_html(tmp_path, "/digests/2026-12-10")
+    assert "2026-12-10 07:00 UTC" in day2_dated_html
     assert "2026-12-10" in day2_html
     assert "2026-12-10 07:00 UTC" in day2_html
     assert "no qualifying papers" in day2_html.lower()
@@ -815,8 +817,8 @@ def test_cli_dry_run_renders_preview_html_while_leaving_sqlite_ledger_and_histor
     )
 
     sqlite_path = ws_live / "data" / "digests.sqlite3"
-    day1_html_path = ws_live / "output" / "2026-12-08.html"
-    index_html_path = ws_live / "output" / "index.html"
+    assert not (ws_live / "output" / "2026-12-08.html").exists()
+    assert not (ws_live / "output" / "index.html").exists()
     store = SqliteDigestStore(sqlite_path)
 
     # Same-day full-cap non-dry re-run at 16:00 does NOT advance digests.generated_at past an
@@ -847,8 +849,8 @@ def test_cli_dry_run_renders_preview_html_while_leaving_sqlite_ledger_and_histor
     assert store.get_latest_digest_timestamp() == day1_time
 
     sqlite_bytes_before = sqlite_path.read_bytes()
-    day1_html_before = day1_html_path.read_bytes()
-    index_html_before = index_html_path.read_bytes()
+    day1_served_before = fetch_live_html(ws_live, "/digests/2026-12-08")
+    home_served_before = fetch_live_html(ws_live, "/")
     seen_before = store.get_seen_identity()
     latest_ts_before = store.get_latest_digest_timestamp()
 
@@ -885,14 +887,19 @@ def test_cli_dry_run_renders_preview_html_while_leaving_sqlite_ledger_and_histor
     assert "Cryogenic Kerr Microcomb for Quantum Interconnects" in preview_html
     assert "Day-One Soliton Kerr Microcomb" not in preview_html
 
-    # SQLite file, seen-Paper ledger, historical Digests, and published HTML remain 100% unchanged
+    # SQLite file, seen-Paper ledger, historical Digests, and live served HTML remain 100% unchanged
     assert sqlite_path.read_bytes() == sqlite_bytes_before
     assert store.get_seen_identity() == seen_before
     assert store.get_latest_digest_timestamp() == latest_ts_before
     with pytest.raises(KeyError):
         store.load_digest(dry_run_time.date())
-    assert day1_html_path.read_bytes() == day1_html_before
-    assert index_html_path.read_bytes() == index_html_before
+    assert fetch_live_html(ws_live, "/digests/2026-12-08") == day1_served_before
+    assert fetch_live_html(ws_live, "/") == home_served_before
+    live_client = TestClient(
+        HarnessRunner(workspace_dir=ws_live, env={}).create_web_app(),
+        base_url="http://127.0.0.1:8000",
+    )
+    assert live_client.get("/digests/2026-12-09").status_code == 404
     assert not (ws_live / "output" / "2026-12-09.html").exists()
 
     # Subsequent real Day 2 run still sees 2612.92001 as unseen and publishes it officially
@@ -913,12 +920,10 @@ def test_cli_dry_run_renders_preview_html_while_leaving_sqlite_ledger_and_histor
     ]
     day2_digest = store.load_digest(dry_run_time.date())
     assert [entry.paper.paper_id for entry in day2_digest.papers] == ["2612.92001"]
-    assert "Cryogenic Kerr Microcomb for Quantum Interconnects" in (
-        ws_live / "output" / "2026-12-09.html"
-    ).read_text(encoding="utf-8")
-    assert "Cryogenic Kerr Microcomb for Quantum Interconnects" in index_html_path.read_text(
-        encoding="utf-8"
+    assert "Cryogenic Kerr Microcomb for Quantum Interconnects" in fetch_live_html(
+        ws_live, "/digests/2026-12-09"
     )
+    assert "Cryogenic Kerr Microcomb for Quantum Interconnects" in fetch_live_html(ws_live, "/")
 
 
 def test_triage_recovers_from_compound_batch_errors_and_resolves_journal_doi_aliases_for_arxiv_papers(

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any, Literal
 
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.usage import UsageLimits
@@ -14,6 +16,8 @@ from daily_reading_list.domain import (
     ABSTRACT_ONLY_BASIS,
     FULL_TEXT_BASIS,
     DigestPaper,
+    Feedback,
+    FeedbackSentiment,
     Paper,
     PaperSynthesis,
     PaperTriageAssessment,
@@ -28,15 +32,21 @@ from daily_reading_list.full_text import (
     SearchPaperResult,
     SectionTocEntry,
 )
-from daily_reading_list.selection import SelectedPaper, select_digest_papers
+from daily_reading_list.selection import (
+    SelectedPaper,
+    select_digest_papers,
+    select_personal_digest_papers,
+)
 from daily_reading_list.sources import normalize_arxiv_base_id, normalize_doi
 
 __all__ = [
     "ABSTRACT_ONLY_SUMMARIZER_INSTRUCTIONS",
     "FULL_TEXT_SUMMARIZER_INSTRUCTIONS",
+    "PERSONAL_TRIAGE_FEEDBACK_INSTRUCTIONS",
     "TOOL_SUMMARIZER_INSTRUCTIONS",
     "TRIAGE_INSTRUCTIONS",
     "SelectedPaper",
+    "select_batch_feedback_examples",
     "summarize_paper",
     "triage_papers",
 ]
@@ -48,6 +58,19 @@ TRIAGE_INSTRUCTIONS = (
     "Paper's candidate_topics (in descending order of relevance), and provide a concise one-line "
     "rationale. Echo each Paper's exact paper_id unchanged, include every candidate Paper once, "
     "and never include Topics in matched_topics that do not appear in that Paper's candidate_topics."
+)
+
+PERSONAL_TRIAGE_FEEDBACK_INSTRUCTIONS = (
+    f"{TRIAGE_INSTRUCTIONS} "
+    "When reader_feedback_examples is provided, use it strictly as a bounded (±1 to ±2 point) "
+    "preference calibrator subordinated to current Topic intents: "
+    "(1) Never emit assessments for items in reader_feedback_examples — return assessments ONLY "
+    "for candidate_papers. "
+    "(2) Anchor baseline 1..10 relevance strictly to Topic.intent first so off-topic candidates "
+    "(baseline <= 4) never cross the relevance threshold via 'up' similarity alone. "
+    "(3) Apply 'down' penalties (-1 to -2 points) ONLY to narrow recurring study designs, traits, "
+    "or framings shared with disliked examples; never suppress an entire parent Topic or penalize "
+    "a candidate that squarely satisfies a distinct clause of Topic.intent."
 )
 
 ABSTRACT_ONLY_SUMMARIZER_INSTRUCTIONS = (
@@ -130,6 +153,115 @@ def _resolve_triage_paper_id(
     return None
 
 
+_FEEDBACK_ABSTRACT_EXCERPT_LIMIT = 400
+_MAX_FEEDBACK_PER_SENTIMENT = 6
+_FALLBACK_UNMATCHED_PER_SENTIMENT = 2
+
+
+def _truncate_abstract_excerpt(abstract: str, *, max_chars: int = _FEEDBACK_ABSTRACT_EXCERPT_LIMIT) -> str:
+    cleaned = " ".join(abstract.split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    ellipsis = "..."
+    usable = max(1, max_chars - len(ellipsis))
+    trimmed = cleaned[:usable].rstrip()
+    last_space = trimmed.rfind(" ")
+    if last_space >= usable // 2:
+        trimmed = trimmed[:last_space].rstrip()
+    return f"{trimmed}{ellipsis}"
+
+
+def select_batch_feedback_examples(
+    *,
+    feedback_items: Sequence[Feedback],
+    batch_topics: Sequence[Topic],
+) -> list[dict[str, Any]]:
+    """Deterministically select <= 12 paper_id-free Feedback examples (<= 6 up, <= 6 down) for a Triage batch."""
+    if not feedback_items or not batch_topics:
+        return []
+
+    ordered_feedback = sorted(
+        feedback_items,
+        key=lambda item: (-item.updated_at.timestamp(), item.paper_id),
+    )
+
+    eligible_rows: list[tuple[Feedback, list[str]]] = []
+    for item in ordered_feedback:
+        snap = item.snapshot
+        combined_text = f"{snap.title}\n{snap.abstract}"
+        if any(topic.excludes_text(combined_text) for topic in batch_topics):
+            continue
+
+        matched_topic_names: list[str] = []
+        origin_lower = (
+            {name.lower() for name in snap.origin_matched_topics}
+            if snap.origin_digest_kind == "personal"
+            else set()
+        )
+        match_probe = f"{snap.title} {snap.abstract}"
+        for topic in batch_topics:
+            if topic.name.lower() in origin_lower or topic.matches_text(match_probe):
+                matched_topic_names.append(topic.name)
+        eligible_rows.append((item, matched_topic_names))
+
+    selected_examples: list[dict[str, Any]] = []
+    for target_sentiment in ("up", "down"):
+        sentiment_typed: FeedbackSentiment = "up" if target_sentiment == "up" else "down"
+        sentiment_rows = [
+            (item, matched)
+            for item, matched in eligible_rows
+            if item.sentiment == sentiment_typed
+        ]
+        if not sentiment_rows:
+            continue
+
+        topic_matched = [(item, matched) for item, matched in sentiment_rows if matched]
+        unmatched = [(item, matched) for item, matched in sentiment_rows if not matched]
+
+        chosen_for_sentiment: list[tuple[Feedback, list[str]]] = []
+        if topic_matched:
+            queues: dict[str, deque[tuple[Feedback, list[str]]]] = {
+                topic.name: deque(
+                    (item, matched)
+                    for item, matched in topic_matched
+                    if topic.name in matched
+                )
+                for topic in batch_topics
+            }
+            chosen_ids: set[str] = set()
+            while len(chosen_for_sentiment) < _MAX_FEEDBACK_PER_SENTIMENT:
+                added_in_pass = False
+                for topic in batch_topics:
+                    q = queues[topic.name]
+                    while q and q[0][0].paper_id in chosen_ids:
+                        q.popleft()
+                    if not q:
+                        continue
+                    picked = q.popleft()
+                    chosen_ids.add(picked[0].paper_id)
+                    chosen_for_sentiment.append(picked)
+                    added_in_pass = True
+                    if len(chosen_for_sentiment) >= _MAX_FEEDBACK_PER_SENTIMENT:
+                        break
+                if not added_in_pass:
+                    break
+        else:
+            chosen_for_sentiment = unmatched[:_FALLBACK_UNMATCHED_PER_SENTIMENT]
+
+        for item, matched in chosen_for_sentiment:
+            selected_examples.append(
+                {
+                    "sentiment": item.sentiment,
+                    "title": item.snapshot.title,
+                    "abstract_excerpt": _truncate_abstract_excerpt(item.snapshot.abstract),
+                    "brief_takeaway": item.snapshot.brief_takeaway,
+                    "matched_profile_topics": matched,
+                }
+            )
+
+    return selected_examples
+
+
 def triage_papers(
     *,
     stage_model: ResolvedStageModel,
@@ -139,6 +271,8 @@ def triage_papers(
     min_relevance_score: int,
     limit: int,
     existing_digest_papers: Sequence[DigestPaper] = (),
+    selection_mode: Literal["shared", "personal"] = "shared",
+    feedback_items: Sequence[Feedback] = (),
 ) -> tuple[list[str], list[SelectedPaper]]:
     """Score unseen candidate Papers in bounded batches and select Digest Papers up to limit."""
     if not candidates or limit <= 0:
@@ -146,12 +280,18 @@ def triage_papers(
 
     topics_by_name = {topic.name: topic for topic in topics}
     assessments_by_id: dict[str, PaperTriageAssessment] = {}
+    active_feedback = feedback_items if selection_mode == "personal" else ()
+    instructions = (
+        PERSONAL_TRIAGE_FEEDBACK_INSTRUCTIONS
+        if active_feedback
+        else TRIAGE_INSTRUCTIONS
+    )
 
     agent: Agent[_TriageBatchDeps, TriageBatchOutput] = Agent(
         stage_model.model,
         output_type=stage_model.output_type(TriageBatchOutput),
         deps_type=_TriageBatchDeps,
-        instructions=TRIAGE_INSTRUCTIONS,
+        instructions=instructions,
         retries=_AGENT_OUTPUT_RETRIES,
     )
 
@@ -233,18 +373,24 @@ def triage_papers(
             for topic_name in paper.candidate_topics
             if topic_name in topics_by_name
         }
-        batch_topics_payload = [
-            topics_by_name[name].to_prompt_dict()
+        batch_topics = [
+            topics_by_name[name]
             for name in topics_by_name
             if name in eligible_topic_names
         ]
-        prompt = json.dumps(
-            {
-                "topics": batch_topics_payload,
-                "candidate_papers": [paper.to_triage_prompt_dict() for paper in batch],
-            },
-            indent=2,
-        )
+        batch_topics_payload = [topic.to_prompt_dict() for topic in batch_topics]
+        prompt_obj: dict[str, Any] = {
+            "topics": batch_topics_payload,
+            "candidate_papers": [paper.to_triage_prompt_dict() for paper in batch],
+        }
+        if active_feedback:
+            batch_examples = select_batch_feedback_examples(
+                feedback_items=active_feedback,
+                batch_topics=batch_topics,
+            )
+            if batch_examples:
+                prompt_obj["reader_feedback_examples"] = batch_examples
+        prompt = json.dumps(prompt_obj, indent=2)
         result = agent.run_sync(
             prompt,
             deps=_TriageBatchDeps(
@@ -277,7 +423,12 @@ def triage_papers(
             )
         )
 
-    selected = select_digest_papers(
+    selector = (
+        select_personal_digest_papers
+        if selection_mode == "personal"
+        else select_digest_papers
+    )
+    selected = selector(
         qualified=qualified,
         topics=topics,
         limit=limit,

@@ -11,6 +11,7 @@ from tests.support import (
     StubModelHarness,
     arxiv_entry,
     build_arxiv_atom_feed,
+    fetch_live_html,
     multi_source_transport,
     run_harness_cli,
     write_workspace_configs,
@@ -404,7 +405,7 @@ def test_daily_run_ingests_openalex_europe_pmc_arxiv_and_rss_sources_with_exclus
     assert rna_paper.abstract == "Models de novo RNA tertiary ensembles with flow matching."
     assert rna_paper.authors == ["Jennifer Doudna"]
 
-    rendered_html = (tmp_path / "output" / "index.html").read_text(encoding="utf-8")
+    rendered_html = fetch_live_html(tmp_path)
     for title in expected_titles:
         assert title in rendered_html
     assert (
@@ -1065,7 +1066,7 @@ def test_cross_run_deduplication_suppresses_journal_publications_of_digested_pre
     assert [entry.paper.title for entry in run2_digest.papers] == [
         "Conformal Uncertainty Calibration for Flow Matching Scaffolds"
     ]
-    rendered_day2 = (tmp_path / "output" / "index.html").read_text(encoding="utf-8")
+    rendered_day2 = fetch_live_html(tmp_path)
     assert "Conformal Uncertainty Calibration for Flow Matching Scaffolds" in rendered_day2
     assert "Equivariant flow matching for de novo protein scaffolds" not in rendered_day2
     assert "Accepted Cell Title" not in rendered_day2

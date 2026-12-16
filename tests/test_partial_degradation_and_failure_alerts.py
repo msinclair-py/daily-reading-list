@@ -20,6 +20,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from daily_reading_list import HarnessRunner
 from daily_reading_list.cli import main
 from daily_reading_list.config import AlcfAuthenticationError, ModelProfile
+from daily_reading_list.digest_store import SqliteDigestStore
 from daily_reading_list.os_hooks import MacOsHooks
 from tests.support import (
     RecordingOsHooks,
@@ -27,6 +28,8 @@ from tests.support import (
     arxiv_entry,
     build_arxiv_atom_feed,
     extract_initial_user_prompt,
+    fetch_live_html,
+    make_authenticated_client,
     multi_source_transport,
     run_harness_cli,
     write_workspace_configs,
@@ -141,22 +144,21 @@ def test_partial_source_outage_publishes_digest_with_degraded_source_notice_and_
         == 0
     )
 
-    output_dir = tmp_path / "output"
-    day1_html = (output_dir / "index.html").read_text(encoding="utf-8")
-    assert day1_html == (output_dir / "2026-12-09.html").read_text(encoding="utf-8")
-    assert "Fault-Tolerant Quantum LDPC Lattice Surgery" in day1_html
-    assert 'class="partial-run-banner"' in day1_html
-    assert "OpenAlex" in day1_html
-    assert "Europe PMC" in day1_html
-    assert "Nature Chemistry" in day1_html
+    public_day1_html = fetch_live_html(tmp_path, "/")
+    assert "Fault-Tolerant Quantum LDPC Lattice Surgery" in public_day1_html
+    assert 'data-shared-warnings="sanitized"' in public_day1_html
+    assert "OpenAlex" not in public_day1_html
 
-    # Zero-token `render` from SQLite preserves the partial-run notice on the 2026-12-09 edition
-    (output_dir / "index.html").unlink()
-    (output_dir / "2026-12-09.html").unlink()
-    offline_runner = HarnessRunner(workspace_dir=tmp_path, env={})
-    assert main(("render",), runner=offline_runner) == 0
-    rerendered_day1_html = (output_dir / "2026-12-09.html").read_text(encoding="utf-8")
-    assert 'class="partial-run-banner"' in rerendered_day1_html
+    authed_client = make_authenticated_client(tmp_path)
+    authed_day1_html = fetch_live_html(tmp_path, "/", client=authed_client)
+    assert 'data-shared-warnings="full"' in authed_day1_html
+    assert "OpenAlex" in authed_day1_html
+    assert "Europe PMC" in authed_day1_html
+    assert "Nature Chemistry" in authed_day1_html
+
+    # Zero-token live web serving from SQLite preserves the partial-run notice on `/digests/2026-12-09`
+    rerendered_day1_html = fetch_live_html(tmp_path, "/digests/2026-12-09", client=authed_client)
+    assert 'data-shared-warnings="full"' in rerendered_day1_html
     assert "OpenAlex" in rerendered_day1_html
     assert "Europe PMC" in rerendered_day1_html
     assert "Nature Chemistry" in rerendered_day1_html
@@ -179,10 +181,10 @@ def test_partial_source_outage_publishes_digest_with_degraded_source_notice_and_
         ["2612.91001"],
         ["doi:10.1038/s41563-026-91002-1"],
     ]
-    day2_html = (output_dir / "index.html").read_text(encoding="utf-8")
-    assert day2_html == (output_dir / "2026-12-10.html").read_text(encoding="utf-8")
+    day2_html = fetch_live_html(tmp_path, "/", client=authed_client)
     assert "Missed Day-One Perovskite Diffusion Study" in day2_html
-    assert 'class="partial-run-banner"' not in day2_html
+    assert "data-shared-warnings" not in day2_html
+    assert "data-shared-warnings" not in fetch_live_html(tmp_path, "/digests/2026-12-10")
 
 
 def test_failed_paper_summarization_publishes_healthy_siblings_and_leaves_failed_paper_unseen_for_next_run(
@@ -339,13 +341,16 @@ def test_failed_paper_summarization_publishes_healthy_siblings_and_leaves_failed
     )
     assert summarizer_attempts.count("2612.92002") >= 2
 
-    output_dir = tmp_path / "output"
-    day1_html = (output_dir / "index.html").read_text(encoding="utf-8")
-    assert day1_html == (output_dir / "2026-12-09.html").read_text(encoding="utf-8")
-    assert f'<h2 class="paper-title">{healthy_title}</h2>' in day1_html
-    assert f'<h2 class="paper-title">{failing_title}</h2>' not in day1_html
-    assert 'class="partial-run-banner"' in day1_html
-    assert failing_title in day1_html
+    public_day1_html = fetch_live_html(tmp_path, "/")
+    assert f'<h3 class="paper-title">{healthy_title}</h3>' in public_day1_html
+    assert f'<h3 class="paper-title">{failing_title}</h3>' not in public_day1_html
+    assert 'data-shared-warnings="sanitized"' in public_day1_html
+    assert failing_title not in public_day1_html
+
+    authed_client = make_authenticated_client(tmp_path)
+    authed_day1_html = fetch_live_html(tmp_path, "/", client=authed_client)
+    assert 'data-shared-warnings="full"' in authed_day1_html
+    assert failing_title in authed_day1_html
 
     # Day 2: Model recovers; 2612.92001 (healthy) and 2612.92003 (below floor) stay marked seen,
     # while 2612.92002 remained unseen across all identity keys and is retried & published cleanly.
@@ -365,11 +370,10 @@ def test_failed_paper_summarization_publishes_healthy_siblings_and_leaves_failed
         ["2612.92001", "2612.92002", "2612.92003"],
         ["2612.92002"],
     ]
-    day2_html = (output_dir / "index.html").read_text(encoding="utf-8")
-    assert day2_html == (output_dir / "2026-12-10.html").read_text(encoding="utf-8")
-    assert f'<h2 class="paper-title">{failing_title}</h2>' in day2_html
-    assert f'<h2 class="paper-title">{healthy_title}</h2>' not in day2_html
-    assert 'class="partial-run-banner"' not in day2_html
+    day2_html = fetch_live_html(tmp_path, "/", client=authed_client)
+    assert f'<h3 class="paper-title">{failing_title}</h3>' in day2_html
+    assert f'<h3 class="paper-title">{healthy_title}</h3>' not in day2_html
+    assert "data-shared-warnings" not in day2_html
 
 
 def test_expired_alcf_globus_auth_preserves_prior_digest_injects_banner_emits_alert_and_clears_on_recovery(
@@ -468,11 +472,12 @@ def test_expired_alcf_globus_auth_preserves_prior_digest_injects_banner_emits_al
     assert main(("run",), runner=runner) == 0
     assert os_hooks.notifications == []
 
-    output_dir = tmp_path / "output"
-    sqlite_path = tmp_path / "data" / "digests.sqlite3"
-    sqlite_bytes_before_failure = sqlite_path.read_bytes()
-    day1_archive_bytes = (output_dir / "2026-12-08.html").read_bytes()
-    day2_archive_bytes = (output_dir / "2026-12-09.html").read_bytes()
+    store = SqliteDigestStore(tmp_path / "data" / "digests.sqlite3")
+    authed_client = make_authenticated_client(tmp_path, runner=runner)
+    digests_before_failure = store.list_digests()
+    seen_before_failure = store.get_seen_identity()
+    day1_archive_before = fetch_live_html(tmp_path, "/digests/2026-12-08", runner=runner)
+    day2_archive_before = fetch_live_html(tmp_path, "/digests/2026-12-09", runner=runner)
 
     # Day 3 (07:00 UTC): 30-day ALCF Globus session expires during unattended run
     state["phase"] = 3
@@ -482,24 +487,31 @@ def test_expired_alcf_globus_auth_preserves_prior_digest_injects_banner_emits_al
     with pytest.raises(AlcfAuthenticationError, match="alcf-tokens login inference"):
         main(("run",), runner=runner)
 
-    # SQLite and all dated Digest archive pages remain byte-for-byte untouched
-    assert sqlite_path.read_bytes() == sqlite_bytes_before_failure
-    assert (output_dir / "2026-12-08.html").read_bytes() == day1_archive_bytes
-    assert (output_dir / "2026-12-09.html").read_bytes() == day2_archive_bytes
-    assert not (output_dir / "2026-12-10.html").exists()
+    # Persisted Shared Digests, seen-Paper ledger, and dated archive routes remain untouched
+    assert store.list_digests() == digests_before_failure
+    assert store.get_seen_identity() == seen_before_failure
+    assert fetch_live_html(tmp_path, "/digests/2026-12-08", runner=runner) == day1_archive_before
+    assert fetch_live_html(tmp_path, "/digests/2026-12-09", runner=runner) == day2_archive_before
 
-    # Main entry page preserves Day 2's Digest intact while rendering a prominent diagnostic banner
-    failed_index_html = (output_dir / "index.html").read_text(encoding="utf-8")
-    assert 'class="failure-banner"' in failed_index_html
+    # Unauthenticated public GET / serves Day 2's Digest with a sanitized status notice (zero CLI leak)
+    public_failed_html = fetch_live_html(tmp_path, "/", runner=runner)
+    assert 'data-run-diagnostic="sanitized"' in public_failed_html
+    assert "2026-12-10 07:00 UTC" in public_failed_html
+    assert "alcf-tokens login inference" not in public_failed_html
+    assert "Day-Two Sophia Materials Foundation Model" in public_failed_html
+
+    # Signed-in Profile GET / renders the full operator diagnostic banner above the Digest cards
+    failed_index_html = fetch_live_html(tmp_path, "/", client=authed_client)
+    assert 'data-run-diagnostic="full"' in failed_index_html
     assert 'role="alert"' in failed_index_html
     assert "2026-12-10 07:00 UTC" in failed_index_html
     assert "alcf-tokens login inference" in failed_index_html
-    assert failed_index_html.index('class="failure-banner"') < failed_index_html.index(
-        '<header class="digest-header">'
+    assert failed_index_html.index('data-run-diagnostic="full"') < failed_index_html.index(
+        'id="digest-cards-stage"'
     )
     assert "Day-Two Sophia Materials Foundation Model" in failed_index_html
-    assert 'href="2026-12-09.html"' in failed_index_html
-    assert 'href="2026-12-08.html"' in failed_index_html
+    assert 'href="/digests/2026-12-09"' in failed_index_html
+    assert 'href="/digests/2026-12-08"' in failed_index_html
     assert 'data-topic-filter="Leadership Computing Foundation Models"' in failed_index_html
 
     # Native macOS desktop notification emitted via OsHooks summarizing failure and remediation
@@ -508,17 +520,21 @@ def test_expired_alcf_globus_auth_preserves_prior_digest_injects_banner_emits_al
     assert "Daily Reading List" in notif_title
     assert "alcf-tokens login inference" in notif_message
 
-    # Subsequent healthy run after re-authentication clears the failure banner from index.html
+    # Subsequent healthy run after re-authentication clears `run_diagnostics` from GET /
     state["token_expired"] = False
     state["now"] = datetime(2026, 12, 10, 8, 15, tzinfo=UTC)
     assert main(("run",), runner=runner) == 0
     assert len(os_hooks.notifications) == 1
 
-    recovered_index_html = (output_dir / "index.html").read_text(encoding="utf-8")
-    assert recovered_index_html == (output_dir / "2026-12-10.html").read_text(encoding="utf-8")
-    assert "Day-Three Post-Login Sophia Synthesis" in recovered_index_html
-    assert 'class="failure-banner"' not in recovered_index_html
-    assert "alcf-tokens login inference" not in recovered_index_html
+    recovered_public_html = fetch_live_html(tmp_path, "/", runner=runner)
+    recovered_authed_html = fetch_live_html(tmp_path, "/", client=authed_client)
+    assert "Day-Three Post-Login Sophia Synthesis" in recovered_public_html
+    assert "Day-Three Post-Login Sophia Synthesis" in fetch_live_html(
+        tmp_path, "/digests/2026-12-10", runner=runner
+    )
+    assert "data-run-diagnostic" not in recovered_public_html
+    assert "data-run-diagnostic" not in recovered_authed_html
+    assert "alcf-tokens login inference" not in recovered_authed_html
 
 
 def test_total_source_outage_and_split_stage_auth_errors_drive_launchctl_osascript_alerts_safely(
@@ -601,9 +617,18 @@ def test_total_source_outage_and_split_stage_auth_errors_drive_launchctl_osascri
     with pytest.raises(RuntimeError, match="All configured Sources failed"):
         main(("run",), runner=fresh_runner)
 
-    assert not (ws_fresh / "data" / "digests.sqlite3").exists()
-    fresh_index_html = (ws_fresh / "output" / "index.html").read_text(encoding="utf-8")
-    assert 'class="failure-banner"' in fresh_index_html
+    fresh_store = SqliteDigestStore(ws_fresh / "data" / "digests.sqlite3")
+    assert fresh_store.list_digests() == []
+    assert fresh_store.get_run_diagnostic() is not None
+
+    fresh_public_html = fetch_live_html(ws_fresh, "/", runner=fresh_runner)
+    assert 'data-run-diagnostic="sanitized"' in fresh_public_html
+    assert "data-pending-initial-digest" in fresh_public_html
+    assert "Physics Feed" not in fresh_public_html
+
+    fresh_authed_client = make_authenticated_client(ws_fresh, runner=fresh_runner)
+    fresh_index_html = fetch_live_html(ws_fresh, "/", client=fresh_authed_client)
+    assert 'data-run-diagnostic="full"' in fresh_index_html
     assert "2026-12-09 07:00 UTC" in fresh_index_html
     assert "arXiv" in fresh_index_html
     assert "OpenAlex" in fresh_index_html
@@ -719,8 +744,11 @@ def test_total_source_outage_and_split_stage_auth_errors_drive_launchctl_osascri
     )
 
     assert main(("run",), runner=existing_runner) == 0
-    day1_archive_bytes = (ws_existing / "output" / "2026-12-08.html").read_bytes()
-    sqlite_bytes = (ws_existing / "data" / "digests.sqlite3").read_bytes()
+    existing_store = SqliteDigestStore(ws_existing / "data" / "digests.sqlite3")
+    existing_authed_client = make_authenticated_client(ws_existing, runner=existing_runner)
+    day1_digests_before = existing_store.list_digests()
+    day1_seen_before = existing_store.get_seen_identity()
+    day1_archive_html = fetch_live_html(ws_existing, "/digests/2026-12-08", runner=existing_runner)
 
     # Failure A (07:00 UTC): All Sources return 503
     mode.now = datetime(2026, 12, 9, 7, 0, tzinfo=UTC)
@@ -728,10 +756,14 @@ def test_total_source_outage_and_split_stage_auth_errors_drive_launchctl_osascri
     with pytest.raises(RuntimeError, match="All configured Sources failed"):
         main(("run",), runner=existing_runner)
 
-    assert (ws_existing / "output" / "2026-12-08.html").read_bytes() == day1_archive_bytes
-    assert (ws_existing / "data" / "digests.sqlite3").read_bytes() == sqlite_bytes
-    first_fail_html = (ws_existing / "output" / "index.html").read_text(encoding="utf-8")
-    assert first_fail_html.count('class="failure-banner"') == 1
+    assert existing_store.list_digests() == day1_digests_before
+    assert existing_store.get_seen_identity() == day1_seen_before
+    assert (
+        fetch_live_html(ws_existing, "/digests/2026-12-08", runner=existing_runner)
+        == day1_archive_html
+    )
+    first_fail_html = fetch_live_html(ws_existing, "/", client=existing_authed_client)
+    assert first_fail_html.count('data-run-diagnostic="full"') == 1
     assert "2026-12-09 07:00 UTC" in first_fail_html
     assert "Day-One Fermionic Tensor Network Contraction" in first_fail_html
 
@@ -746,10 +778,18 @@ def test_total_source_outage_and_split_stage_auth_errors_drive_launchctl_osascri
         main(("run",), runner=existing_runner)
     assert http_exc.value.status_code == 401
 
-    assert (ws_existing / "output" / "2026-12-08.html").read_bytes() == day1_archive_bytes
-    assert (ws_existing / "data" / "digests.sqlite3").read_bytes() == sqlite_bytes
-    second_fail_html = (ws_existing / "output" / "index.html").read_text(encoding="utf-8")
-    assert second_fail_html.count('class="failure-banner"') == 1
+    assert existing_store.list_digests() == day1_digests_before
+    assert existing_store.get_seen_identity() == day1_seen_before
+    assert (
+        fetch_live_html(ws_existing, "/digests/2026-12-08", runner=existing_runner)
+        == day1_archive_html
+    )
+    second_public_html = fetch_live_html(ws_existing, "/", runner=existing_runner)
+    assert 'data-run-diagnostic="sanitized"' in second_public_html
+    assert "alcf-tokens login inference" not in second_public_html
+
+    second_fail_html = fetch_live_html(ws_existing, "/", client=existing_authed_client)
+    assert second_fail_html.count('data-run-diagnostic="full"') == 1
     assert "2026-12-09 09:00 UTC" in second_fail_html
     assert "2026-12-09 07:00 UTC" not in second_fail_html
     assert "alcf-tokens login inference" in second_fail_html
@@ -793,7 +833,9 @@ def test_total_source_outage_and_split_stage_auth_errors_drive_launchctl_osascri
     assert "display notification" in recorded_subproc_args[1]
     assert recorded_subproc_args[2] == "--"
     assert "OPENAI_API_KEY" in recorded_subproc_args[4]
-    assert "OPENAI_API_KEY" in (ws_subproc / "output" / "index.html").read_text(encoding="utf-8")
+    assert "OPENAI_API_KEY" not in fetch_live_html(ws_subproc, "/", runner=subproc_runner)
+    subproc_authed_client = make_authenticated_client(ws_subproc, runner=subproc_runner)
+    assert "OPENAI_API_KEY" in fetch_live_html(ws_subproc, "/", client=subproc_authed_client)
 
 
 def test_same_day_reruns_with_zero_new_papers_update_and_clear_partial_run_warnings_and_watermark(
@@ -831,7 +873,6 @@ def test_same_day_reruns_with_zero_new_papers_update_and_clear_partial_run_warni
         openalex=handle_openalex,
     )
     stub_model = StubModelHarness()
-    output_dir = tmp_path / "output"
 
     # 1. Healthy morning run publishes 1 Paper with no partial-run banner
     assert (
@@ -843,9 +884,8 @@ def test_same_day_reruns_with_zero_new_papers_update_and_clear_partial_run_warni
         )
         == 0
     )
-    assert 'class="partial-run-banner"' not in (output_dir / "index.html").read_text(
-        encoding="utf-8"
-    )
+    authed_client = make_authenticated_client(tmp_path)
+    assert "data-shared-warnings" not in fetch_live_html(tmp_path, "/", client=authed_client)
 
     # 2. Noon same-day re-run hits an OpenAlex 503 outage with zero new Papers; warning banner appears
     degrade_openalex["down"] = True
@@ -858,8 +898,8 @@ def test_same_day_reruns_with_zero_new_papers_update_and_clear_partial_run_warni
         )
         == 0
     )
-    noon_html = (output_dir / "index.html").read_text(encoding="utf-8")
-    assert 'class="partial-run-banner"' in noon_html
+    noon_html = fetch_live_html(tmp_path, "/", client=authed_client)
+    assert 'data-shared-warnings="full"' in noon_html
     assert "OpenAlex" in noon_html
     assert "Morning Single-Atom Catalysis on Oxide Supports" in noon_html
 
@@ -874,8 +914,8 @@ def test_same_day_reruns_with_zero_new_papers_update_and_clear_partial_run_warni
         )
         == 0
     )
-    afternoon_html = (output_dir / "index.html").read_text(encoding="utf-8")
-    assert 'class="partial-run-banner"' not in afternoon_html
+    afternoon_html = fetch_live_html(tmp_path, "/", client=authed_client)
+    assert "data-shared-warnings" not in afternoon_html
     assert "Morning Single-Atom Catalysis on Oxide Supports" in afternoon_html
 
     # 4. Next-day partial-Source outage where healthy Sources return zero qualifying Papers renders
@@ -891,11 +931,11 @@ def test_same_day_reruns_with_zero_new_papers_update_and_clear_partial_run_warni
         )
         == 0
     )
-    empty_partial_html = (output_dir / "index.html").read_text(encoding="utf-8")
-    assert empty_partial_html == (output_dir / "2026-12-10.html").read_text(encoding="utf-8")
-    assert 'class="partial-run-banner"' in empty_partial_html
+    empty_partial_html = fetch_live_html(tmp_path, "/", client=authed_client)
+    assert "2026-12-10" in fetch_live_html(tmp_path, "/digests/2026-12-10", client=authed_client)
+    assert 'data-shared-warnings="full"' in empty_partial_html
     assert "OpenAlex" in empty_partial_html
-    assert 'class="empty-digest"' in empty_partial_html
+    assert "data-empty-shared-digest" in empty_partial_html
     assert "succeeded cleanly" not in empty_partial_html.lower()
 
 
@@ -1030,6 +1070,8 @@ def test_headless_failure_alert_webhook_delivers_ntfy_slack_discord_and_generic_
         webhook_behavior["fail_mode"] = fail_mode
         with pytest.raises(AlcfAuthenticationError, match="alcf-tokens login inference"):
             run_with_webhook(target_url)
-    assert 'class="failure-banner"' in (tmp_path / "output" / "index.html").read_text(
-        encoding="utf-8"
+    assert 'data-run-diagnostic="sanitized"' in fetch_live_html(tmp_path, "/")
+    webhook_authed_client = make_authenticated_client(tmp_path)
+    assert 'data-run-diagnostic="full"' in fetch_live_html(
+        tmp_path, "/", client=webhook_authed_client
     )

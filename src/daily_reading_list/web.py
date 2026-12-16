@@ -1,0 +1,890 @@
+"""FastAPI ASGI web service for Daily Reading List."""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final
+from urllib.parse import parse_qs, urlsplit
+
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from pydantic import ValidationError
+
+from daily_reading_list.config import load_topics_config
+from daily_reading_list.digest_store import SESSION_SLIDING_TTL, SqliteDigestStore
+from daily_reading_list.domain import (
+    Feedback,
+    FeedbackSentiment,
+    LayoutPreference,
+    PersonalDigest,
+    Profile,
+    ProfileSession,
+)
+from daily_reading_list.pdf_cache import PdfCache
+from daily_reading_list.profiles import (
+    ProfileTopicsConfig,
+    ProfileTopicsReadResult,
+    format_validation_errors,
+    generate_session_credentials,
+    hash_password,
+    hash_session_token,
+    load_profile_topics_result,
+    save_profile_topics_config,
+    verify_password,
+)
+from daily_reading_list.renderer import (
+    build_live_pdf_lookup,
+    get_jinja_env,
+    render_digest_page,
+    render_not_found_page,
+    safe_script_json,
+)
+
+if TYPE_CHECKING:
+    from daily_reading_list.harness import HarnessRunner
+
+SESSION_COOKIE_NAME: Final = "drl_session"
+SESSION_MAX_AGE_SECONDS: Final = int(SESSION_SLIDING_TTL.total_seconds())
+_ISO_DATE_RE: Final = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LOCAL_LOOPBACK_HOSTS: Final = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
+
+_LOGIN_THROTTLE_MAX_FAILURES: Final = 5
+_LOGIN_THROTTLE_WINDOW: Final = timedelta(minutes=5)
+_DUMMY_PASSWORD_HASH: Final = hash_password("dummy-constant-time-mitigation-secret")
+
+
+class _LoginThrottleTracker:
+    """In-memory sliding-window failed-login rate limiter driven by HarnessRunner.clock()."""
+
+    def __init__(self) -> None:
+        self._failures_by_key: dict[str, list[datetime]] = {}
+
+    def _prune(self, key: str, now: datetime) -> list[datetime]:
+        cutoff = now - _LOGIN_THROTTLE_WINDOW
+        recent = [ts for ts in self._failures_by_key.get(key, ()) if ts > cutoff]
+        if recent:
+            self._failures_by_key[key] = recent
+        else:
+            self._failures_by_key.pop(key, None)
+        return recent
+
+    def retry_after_seconds(self, *, client_ip: str, handle: str, now: datetime) -> int | None:
+        for key in (f"ip:{client_ip}", f"acct:{client_ip}:{handle}"):
+            recent = self._prune(key, now)
+            if len(recent) >= _LOGIN_THROTTLE_MAX_FAILURES:
+                oldest = recent[0]
+                remaining = int((oldest + _LOGIN_THROTTLE_WINDOW - now).total_seconds())
+                return max(1, remaining)
+        return None
+
+    def record_failure(self, *, client_ip: str, handle: str, now: datetime) -> None:
+        for key in (f"ip:{client_ip}", f"acct:{client_ip}:{handle}"):
+            recent = self._prune(key, now)
+            recent.append(now)
+            self._failures_by_key[key] = recent
+
+    def clear_success(self, *, client_ip: str, handle: str) -> None:
+        self._failures_by_key.pop(f"acct:{client_ip}:{handle}", None)
+
+
+def _sanitize_next_path(raw_next: str | None) -> str:
+    if not raw_next:
+        return "/"
+    candidate = raw_next.strip()
+    if not candidate.startswith("/") or candidate.startswith(("//", "/\\")):
+        return "/"
+    parsed = urlsplit(candidate)
+    if parsed.scheme or parsed.netloc:
+        return "/"
+    return candidate
+
+
+def _effective_scheme(request: Request) -> str:
+    forwarded_proto = request.headers.get("x-forwarded-proto", "")
+    if forwarded_proto:
+        first_proto = forwarded_proto.split(",", maxsplit=1)[0].strip().lower()
+        if first_proto in {"https", "http"}:
+            return first_proto
+    return request.url.scheme.lower()
+
+
+def _effective_host(request: Request) -> str:
+    forwarded_host = request.headers.get("x-forwarded-host", "")
+    if forwarded_host:
+        return forwarded_host.split(",", maxsplit=1)[0].strip().lower()
+    host_hdr = request.headers.get("host", "")
+    if host_hdr:
+        return host_hdr.strip().lower()
+    return request.url.netloc.lower()
+
+
+def _should_use_secure_cookie(request: Request) -> bool:
+    if _effective_scheme(request) == "https":
+        return True
+    hostname = (request.url.hostname or "").lower()
+    return hostname not in _LOCAL_LOOPBACK_HOSTS
+
+
+def _client_ip(request: Request) -> str:
+    forwarded_for = request.headers.get("x-forwarded-for", "")
+    if forwarded_for:
+        first_ip = forwarded_for.split(",", maxsplit=1)[0].strip()
+        if first_ip:
+            return first_ip
+    if request.client is not None and request.client.host:
+        return request.client.host
+    return "local"
+
+
+def _validate_same_origin(request: Request) -> bool:
+    sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+    if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
+        return False
+
+    expected_scheme = _effective_scheme(request)
+    expected_host = _effective_host(request)
+
+    origin_hdr = request.headers.get("origin", "").strip()
+    if origin_hdr:
+        if origin_hdr.lower() == "null":
+            return False
+        parsed_origin = urlsplit(origin_hdr)
+        return (
+            parsed_origin.scheme.lower() == expected_scheme
+            and parsed_origin.netloc.lower() == expected_host
+        )
+
+    referer_hdr = request.headers.get("referer", "").strip()
+    if referer_hdr:
+        parsed_ref = urlsplit(referer_hdr)
+        if (
+            parsed_ref.scheme.lower() != expected_scheme
+            or parsed_ref.netloc.lower() != expected_host
+        ):
+            return False
+    return True
+
+
+async def _parse_urlencoded_form(request: Request) -> dict[str, list[str]]:
+    body_bytes = await request.body()
+    if not body_bytes:
+        return {}
+    return parse_qs(body_bytes.decode("utf-8", errors="replace"), keep_blank_values=True)
+
+
+def _first_form_value(form_data: dict[str, list[str]], key: str, default: str = "") -> str:
+    values = form_data.get(key)
+    return values[0] if values else default
+
+
+def _parse_strict_iso_date(raw: str) -> date | None:
+    if not _ISO_DATE_RE.fullmatch(raw):
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _desert_404_response(heading: str, detail: str) -> HTMLResponse:
+    return HTMLResponse(
+        content=render_not_found_page(heading=heading, detail=detail),
+        status_code=404,
+    )
+
+
+@dataclass(frozen=True)
+class _TopicCardDraft:
+    name: str
+    intent: str
+    keywords: str
+    exclude_keywords: str
+    max_papers: str
+
+
+def _split_form_keywords(raw: str) -> list[str]:
+    return [part.strip() for part in re.split(r"[,\n]+", raw) if part.strip()]
+
+
+def _load_clonable_shared_topics(workspace_dir: Path) -> list[dict[str, Any]]:
+    topics_file = workspace_dir / "topics.json"
+    if not topics_file.is_file():
+        return []
+    try:
+        global_cfg = load_topics_config(topics_file)
+    except (OSError, ValidationError, ValueError):
+        return []
+    clonable: list[dict[str, Any]] = []
+    for topic in global_cfg.topics:
+        item: dict[str, Any] = {
+            "name": topic.name[:80],
+            "intent": topic.intent[:600],
+            "keywords": list(topic.keywords[:12]),
+            "exclude_keywords": list(topic.exclude_keywords[:12]),
+        }
+        if topic.max_papers is not None:
+            item["max_papers"] = min(3, max(1, topic.max_papers))
+        clonable.append(item)
+    return clonable
+
+
+def _drafts_from_config(cfg: ProfileTopicsConfig) -> list[_TopicCardDraft]:
+    return [
+        _TopicCardDraft(
+            name=t.name,
+            intent=t.intent,
+            keywords=", ".join(t.keywords),
+            exclude_keywords=", ".join(t.exclude_keywords),
+            max_papers=str(t.max_papers) if t.max_papers is not None else "",
+        )
+        for t in cfg.topics
+    ]
+
+
+def _render_profile_topics_html(
+    *,
+    runner: HarnessRunner,
+    profile: Profile,
+    csrf_token: str,
+    editor_mode: str,
+    card_drafts: list[_TopicCardDraft],
+    raw_json_text: str,
+    recovery_error: str | None = None,
+    validation_errors: list[str] | None = None,
+    saved_notice: bool = False,
+    status_code: int = 200,
+) -> HTMLResponse:
+    store = _open_store_for_request(runner, writable=False)
+    feedback_items = store.list_feedback(profile.profile_id)
+    shared_topics = _load_clonable_shared_topics(runner.workspace_dir)
+    template = get_jinja_env().get_template("profile_topics.html")
+    content = template.render(
+        profile=profile,
+        csrf_token=csrf_token,
+        editor_mode=editor_mode,
+        card_drafts=card_drafts,
+        raw_json_text=raw_json_text,
+        recovery_error=recovery_error,
+        validation_errors=validation_errors or [],
+        saved_notice=saved_notice,
+        shared_topics=shared_topics,
+        shared_topics_json=safe_script_json(shared_topics),
+        feedback_items=feedback_items,
+    )
+    return HTMLResponse(content=content, status_code=status_code)
+
+
+def _render_login_html(
+    *,
+    next_url: str,
+    prefill_handle: str = "",
+    error_message: str | None = None,
+    status_code: int = 200,
+    headers: dict[str, str] | None = None,
+) -> HTMLResponse:
+    template = get_jinja_env().get_template("login.html")
+    content = template.render(
+        next_url=next_url,
+        prefill_handle=prefill_handle,
+        error_message=error_message,
+    )
+    return HTMLResponse(content=content, status_code=status_code, headers=headers)
+
+
+def _open_store_for_request(runner: HarnessRunner, *, writable: bool) -> SqliteDigestStore:
+    db_path = runner.workspace_dir / "data" / "digests.sqlite3"
+    read_only = (not writable) or (not db_path.is_file())
+    return SqliteDigestStore(db_path, read_only=read_only)
+
+
+def _resolve_authenticated_session(
+    request: Request,
+    runner: HarnessRunner,
+) -> tuple[Profile, ProfileSession] | None:
+    raw_cookie = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
+    if not raw_cookie:
+        return None
+    db_path = runner.workspace_dir / "data" / "digests.sqlite3"
+    if not db_path.is_file():
+        return None
+    store = SqliteDigestStore(db_path, read_only=False)
+    return store.authenticate_session(
+        session_token_hash=hash_session_token(raw_cookie),
+        now=runner.clock(),
+    )
+
+
+def _verify_csrf_and_origin(
+    request: Request,
+    session: ProfileSession,
+    *,
+    form_csrf_token: str | None = None,
+) -> bool:
+    if not _validate_same_origin(request):
+        return False
+    submitted = (request.headers.get("x-csrf-token") or form_csrf_token or "").strip()
+    if not submitted:
+        return False
+    return secrets.compare_digest(submitted, session.csrf_token)
+
+
+def _render_edition_response(
+    *,
+    request: Request,
+    runner: HarnessRunner,
+    target_date: date | None,
+    is_home_route: bool,
+) -> HTMLResponse:
+    auth_pair = _resolve_authenticated_session(request, runner)
+    profile = auth_pair[0] if auth_pair is not None else None
+    csrf_token = auth_pair[1].csrf_token if auth_pair is not None else None
+
+    store = _open_store_for_request(runner, writable=False)
+    archive_dates = store.list_digest_dates()
+
+    if is_home_route:
+        digest = store.find_digest(archive_dates[0]) if archive_dates else None
+    else:
+        assert target_date is not None
+        digest = store.find_digest(target_date)
+        if digest is None:
+            return _desert_404_response(
+                heading=f"No Digest Published for {target_date.isoformat()}",
+                detail=(
+                    f"No Shared Digest edition exists for {target_date.isoformat()}. "
+                    "Return to the latest edition or choose a published archive date."
+                ),
+            )
+
+    personal_digest: PersonalDigest | None = None
+    topics_result: ProfileTopicsReadResult | None = None
+    feedback_items: list[Feedback] = []
+    if profile is not None:
+        topics_result = load_profile_topics_result(runner.workspace_dir, profile.handle)
+        feedback_items = store.list_feedback(profile.profile_id)
+        if digest is not None:
+            personal_digest = store.find_personal_digest(profile.profile_id, digest.digest_date)
+
+    run_diagnostic = store.get_run_diagnostic() if is_home_route else None
+    pdf_cache = PdfCache(runner.workspace_dir / "output" / "pdfs")
+    html_body = render_digest_page(
+        digest=digest,
+        archive_dates=archive_dates,
+        profile=profile,
+        csrf_token=csrf_token,
+        personal_digest=personal_digest,
+        topics_result=topics_result,
+        feedback_items=feedback_items,
+        run_diagnostic=run_diagnostic,
+        is_home_route=is_home_route,
+        dry_run=False,
+        local_pdf_href_for=build_live_pdf_lookup(pdf_cache),
+    )
+    return HTMLResponse(content=html_body, status_code=200)
+
+
+def build_web_app(runner: HarnessRunner) -> FastAPI:
+    """Create the production FastAPI ASGI application bound to a HarnessRunner workspace."""
+    app = FastAPI(
+        title="Daily Reading List",
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+    )
+    app.state.runner = runner
+    login_throttler = _LoginThrottleTracker()
+
+    @app.get("/", response_class=HTMLResponse)
+    def get_latest_digest(request: Request) -> HTMLResponse:
+        return _render_edition_response(
+            request=request,
+            runner=runner,
+            target_date=None,
+            is_home_route=True,
+        )
+
+    @app.get("/index.html")
+    def redirect_legacy_index() -> RedirectResponse:
+        return RedirectResponse(url="/", status_code=301)
+
+    @app.get("/login")
+    def get_login_page(request: Request, next: str | None = None) -> Response:
+        safe_next = _sanitize_next_path(next)
+        if _resolve_authenticated_session(request, runner) is not None:
+            return RedirectResponse(url=safe_next, status_code=303)
+        return _render_login_html(next_url=safe_next)
+
+    @app.post("/login")
+    async def post_login(request: Request) -> Response:
+        if not _validate_same_origin(request):
+            return _render_login_html(
+                next_url="/",
+                error_message="Cross-origin sign-in request was rejected.",
+                status_code=403,
+            )
+
+        form_data = await _parse_urlencoded_form(request)
+        raw_handle = _first_form_value(form_data, "handle").strip().lower()
+        password = _first_form_value(form_data, "password")
+        safe_next = _sanitize_next_path(_first_form_value(form_data, "next", "/"))
+
+        now = runner.clock()
+        ip_addr = _client_ip(request)
+        retry_after = login_throttler.retry_after_seconds(
+            client_ip=ip_addr,
+            handle=raw_handle,
+            now=now,
+        )
+        if retry_after is not None:
+            return _render_login_html(
+                next_url=safe_next,
+                prefill_handle=raw_handle,
+                error_message=(
+                    f"Too many failed sign-in attempts. Please wait {retry_after} seconds and try again."
+                ),
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        store = _open_store_for_request(runner, writable=False)
+        profile = store.find_profile_by_handle(raw_handle) if raw_handle else None
+        if profile is None or profile.status != "active":
+            verify_password(password, _DUMMY_PASSWORD_HASH)
+            login_throttler.record_failure(client_ip=ip_addr, handle=raw_handle, now=now)
+            return _render_login_html(
+                next_url=safe_next,
+                prefill_handle=raw_handle,
+                error_message="Invalid Profile handle or password.",
+                status_code=401,
+            )
+
+        if not verify_password(password, profile.password_hash):
+            login_throttler.record_failure(client_ip=ip_addr, handle=raw_handle, now=now)
+            return _render_login_html(
+                next_url=safe_next,
+                prefill_handle=raw_handle,
+                error_message="Invalid Profile handle or password.",
+                status_code=401,
+            )
+
+        login_throttler.clear_success(client_ip=ip_addr, handle=raw_handle)
+        raw_token, token_hash, csrf_token = generate_session_credentials()
+        write_store = SqliteDigestStore(
+            runner.workspace_dir / "data" / "digests.sqlite3",
+            read_only=False,
+        )
+        write_store.create_session(
+            profile_id=profile.profile_id,
+            session_token_hash=token_hash,
+            csrf_token=csrf_token,
+            now=now,
+        )
+
+        redirect = RedirectResponse(url=safe_next, status_code=303)
+        redirect.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=raw_token,
+            max_age=SESSION_MAX_AGE_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=_should_use_secure_cookie(request),
+            path="/",
+        )
+        return redirect
+
+    @app.post("/logout")
+    async def post_logout(request: Request) -> Response:
+        auth_pair = _resolve_authenticated_session(request, runner)
+        if auth_pair is None:
+            return Response(content="Authentication required.", status_code=403)
+        _, session = auth_pair
+        form_data = await _parse_urlencoded_form(request)
+        form_csrf = _first_form_value(form_data, "csrf_token")
+        if not _verify_csrf_and_origin(request, session, form_csrf_token=form_csrf):
+            return Response(content="CSRF or origin validation failed.", status_code=403)
+
+        write_store = SqliteDigestStore(
+            runner.workspace_dir / "data" / "digests.sqlite3",
+            read_only=False,
+        )
+        write_store.delete_session(session_token_hash=session.session_token_hash)
+        redirect = RedirectResponse(url="/", status_code=303)
+        redirect.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+        return redirect
+
+    @app.post("/profile/preferences")
+    async def post_profile_preferences(request: Request) -> JSONResponse:
+        auth_pair = _resolve_authenticated_session(request, runner)
+        if auth_pair is None:
+            return JSONResponse({"detail": "Authentication required."}, status_code=401)
+        profile, session = auth_pair
+        if not _verify_csrf_and_origin(request, session):
+            return JSONResponse({"detail": "CSRF or origin validation failed."}, status_code=403)
+
+        try:
+            payload: Any = await request.json()
+        except (json.JSONDecodeError, ValueError):
+            return JSONResponse({"detail": "Invalid JSON request body."}, status_code=422)
+
+        if not isinstance(payload, dict):
+            return JSONResponse({"detail": "Expected JSON object."}, status_code=422)
+        raw_layout = payload.get("default_layout")
+        if raw_layout not in {"workbench", "field_grid"}:
+            return JSONResponse(
+                {"detail": "default_layout must be 'workbench' or 'field_grid'."},
+                status_code=422,
+            )
+        chosen_layout: LayoutPreference = "field_grid" if raw_layout == "field_grid" else "workbench"
+        write_store = SqliteDigestStore(
+            runner.workspace_dir / "data" / "digests.sqlite3",
+            read_only=False,
+        )
+        updated = write_store.update_profile_default_layout(
+            profile_id=profile.profile_id,
+            default_layout=chosen_layout,
+        )
+        return JSONResponse({"default_layout": updated.default_layout}, status_code=200)
+
+    @app.get("/profile/topics")
+    def get_profile_topics(request: Request, saved: str | None = None) -> Response:
+        auth_pair = _resolve_authenticated_session(request, runner)
+        if auth_pair is None:
+            return RedirectResponse(url="/login?next=/profile/topics", status_code=303)
+        profile, session = auth_pair
+        topics_res = load_profile_topics_result(runner.workspace_dir, profile.handle)
+        if topics_res.config is None:
+            return _render_profile_topics_html(
+                runner=runner,
+                profile=profile,
+                csrf_token=session.csrf_token,
+                editor_mode="raw",
+                card_drafts=[],
+                raw_json_text=topics_res.raw_text,
+                recovery_error=topics_res.error,
+                saved_notice=False,
+            )
+        return _render_profile_topics_html(
+            runner=runner,
+            profile=profile,
+            csrf_token=session.csrf_token,
+            editor_mode="cards",
+            card_drafts=_drafts_from_config(topics_res.config),
+            raw_json_text=topics_res.config.to_pretty_json(),
+            saved_notice=(saved == "1"),
+        )
+
+    @app.get("/profile/topics.json")
+    def get_profile_topics_json(request: Request) -> Response:
+        auth_pair = _resolve_authenticated_session(request, runner)
+        if auth_pair is None:
+            return JSONResponse({"detail": "Authentication required."}, status_code=401)
+        profile, _ = auth_pair
+        topics_res = load_profile_topics_result(runner.workspace_dir, profile.handle)
+        if topics_res.config is None:
+            return JSONResponse(
+                {"detail": f"On-disk topics.json is malformed: {topics_res.error}"},
+                status_code=422,
+            )
+        return Response(
+            content=topics_res.config.to_pretty_json(),
+            media_type="application/json",
+            headers={
+                "Content-Disposition": f'attachment; filename="{profile.handle}-topics.json"'
+            },
+        )
+
+    @app.post("/profile/topics")
+    async def post_profile_topics(request: Request) -> Response:
+        auth_pair = _resolve_authenticated_session(request, runner)
+        if auth_pair is None:
+            return RedirectResponse(url="/login?next=/profile/topics", status_code=303)
+        profile, session = auth_pair
+
+        content_type = request.headers.get("content-type", "").lower()
+        is_json_req = "application/json" in content_type
+
+        if is_json_req:
+            if not _verify_csrf_and_origin(request, session):
+                return JSONResponse(
+                    {"detail": "CSRF or origin validation failed."},
+                    status_code=403,
+                )
+            raw_body_text = (await request.body()).decode("utf-8", errors="replace")
+            try:
+                parsed_doc = json.loads(raw_body_text)
+                validated_cfg = ProfileTopicsConfig.model_validate(parsed_doc)
+            except json.JSONDecodeError as exc:
+                return JSONResponse(
+                    {"errors": [f"Malformed JSON syntax at line {exc.lineno}: {exc.msg}."]},
+                    status_code=422,
+                )
+            except ValidationError as exc:
+                return JSONResponse(
+                    {"errors": format_validation_errors(exc)},
+                    status_code=422,
+                )
+            save_profile_topics_config(runner.workspace_dir, profile.handle, validated_cfg)
+            SqliteDigestStore(
+                runner.workspace_dir / "data" / "digests.sqlite3",
+                read_only=False,
+            ).clear_profile_config_curation_error(profile_id=profile.profile_id)
+            return JSONResponse(
+                validated_cfg.model_dump(mode="json", exclude_none=True),
+                status_code=200,
+            )
+
+        form_data = await _parse_urlencoded_form(request)
+        form_csrf = _first_form_value(form_data, "csrf_token")
+        if not _verify_csrf_and_origin(request, session, form_csrf_token=form_csrf):
+            return Response(content="CSRF or origin validation failed.", status_code=403)
+
+        action = _first_form_value(form_data, "action").strip()
+        if action == "reset_empty":
+            empty_cfg = ProfileTopicsConfig(topics=[])
+            save_profile_topics_config(runner.workspace_dir, profile.handle, empty_cfg)
+            SqliteDigestStore(
+                runner.workspace_dir / "data" / "digests.sqlite3",
+                read_only=False,
+            ).clear_profile_config_curation_error(profile_id=profile.profile_id)
+            return RedirectResponse(url="/profile/topics?saved=1", status_code=303)
+
+        editor_mode = _first_form_value(form_data, "editor_mode", "cards").strip()
+        if editor_mode not in {"cards", "raw"}:
+            editor_mode = "cards"
+
+        if editor_mode == "raw":
+            raw_json_text = _first_form_value(form_data, "raw_json")
+            try:
+                parsed_doc = json.loads(raw_json_text)
+            except json.JSONDecodeError as exc:
+                return _render_profile_topics_html(
+                    runner=runner,
+                    profile=profile,
+                    csrf_token=session.csrf_token,
+                    editor_mode="raw",
+                    card_drafts=[],
+                    raw_json_text=raw_json_text,
+                    validation_errors=[
+                        f"Malformed JSON syntax at line {exc.lineno}, column {exc.colno}: {exc.msg}."
+                    ],
+                    status_code=422,
+                )
+            try:
+                validated_cfg = ProfileTopicsConfig.model_validate(parsed_doc)
+            except ValidationError as exc:
+                return _render_profile_topics_html(
+                    runner=runner,
+                    profile=profile,
+                    csrf_token=session.csrf_token,
+                    editor_mode="raw",
+                    card_drafts=[],
+                    raw_json_text=raw_json_text,
+                    validation_errors=format_validation_errors(exc),
+                    status_code=422,
+                )
+        else:
+            names = form_data.get("topic_name", [])
+            intents = form_data.get("topic_intent", [])
+            kw_strs = form_data.get("topic_keywords", [])
+            excl_strs = form_data.get("topic_exclude_keywords", [])
+            max_strs = form_data.get("topic_max_papers", [])
+            count = max(
+                len(names),
+                len(intents),
+                len(kw_strs),
+                len(excl_strs),
+                len(max_strs),
+            )
+            drafts: list[_TopicCardDraft] = []
+            candidate_topics: list[dict[str, Any]] = []
+            for idx in range(count):
+                n_val = names[idx] if idx < len(names) else ""
+                i_val = intents[idx] if idx < len(intents) else ""
+                k_val = kw_strs[idx] if idx < len(kw_strs) else ""
+                e_val = excl_strs[idx] if idx < len(excl_strs) else ""
+                m_val = max_strs[idx] if idx < len(max_strs) else ""
+                drafts.append(
+                    _TopicCardDraft(
+                        name=n_val,
+                        intent=i_val,
+                        keywords=k_val,
+                        exclude_keywords=e_val,
+                        max_papers=m_val,
+                    )
+                )
+                topic_entry: dict[str, Any] = {
+                    "name": n_val,
+                    "intent": i_val,
+                    "keywords": _split_form_keywords(k_val),
+                    "exclude_keywords": _split_form_keywords(e_val),
+                }
+                if m_val.strip():
+                    topic_entry["max_papers"] = m_val.strip()
+                candidate_topics.append(topic_entry)
+
+            candidate_doc = {"topics": candidate_topics}
+            try:
+                validated_cfg = ProfileTopicsConfig.model_validate(candidate_doc)
+            except ValidationError as exc:
+                return _render_profile_topics_html(
+                    runner=runner,
+                    profile=profile,
+                    csrf_token=session.csrf_token,
+                    editor_mode="cards",
+                    card_drafts=drafts,
+                    raw_json_text=json.dumps(candidate_doc, indent=2, ensure_ascii=False) + "\n",
+                    validation_errors=format_validation_errors(exc),
+                    status_code=422,
+                )
+
+        save_profile_topics_config(runner.workspace_dir, profile.handle, validated_cfg)
+        SqliteDigestStore(
+            runner.workspace_dir / "data" / "digests.sqlite3",
+            read_only=False,
+        ).clear_profile_config_curation_error(profile_id=profile.profile_id)
+        return RedirectResponse(url="/profile/topics?saved=1", status_code=303)
+
+    @app.post("/profile/feedback")
+    async def post_profile_feedback(request: Request) -> JSONResponse:
+        auth_pair = _resolve_authenticated_session(request, runner)
+        if auth_pair is None:
+            return JSONResponse({"detail": "Authentication required."}, status_code=401)
+        profile, session = auth_pair
+        if not _verify_csrf_and_origin(request, session):
+            return JSONResponse({"detail": "CSRF or origin validation failed."}, status_code=403)
+
+        try:
+            payload: Any = await request.json()
+        except (json.JSONDecodeError, ValueError):
+            return JSONResponse({"detail": "Invalid JSON request body."}, status_code=422)
+
+        if not isinstance(payload, dict):
+            return JSONResponse({"detail": "Expected JSON object."}, status_code=422)
+
+        raw_paper_id = payload.get("paper_id")
+        if not isinstance(raw_paper_id, str) or not raw_paper_id.strip():
+            return JSONResponse({"detail": "Non-empty paper_id is required."}, status_code=422)
+        paper_id = raw_paper_id.strip()
+
+        if "sentiment" not in payload:
+            return JSONResponse({"detail": "sentiment is required."}, status_code=422)
+        raw_sentiment = payload["sentiment"]
+        if raw_sentiment is not None and raw_sentiment not in {"up", "down"}:
+            return JSONResponse(
+                {"detail": "sentiment must be 'up', 'down', or null."},
+                status_code=422,
+            )
+        sentiment: FeedbackSentiment | None = (
+            "up" if raw_sentiment == "up" else ("down" if raw_sentiment == "down" else None)
+        )
+
+        digest_date_hint: date | None = None
+        raw_hint = payload.get("digest_date")
+        if raw_hint is not None:
+            if not isinstance(raw_hint, str):
+                return JSONResponse(
+                    {"detail": "digest_date must be an ISO YYYY-MM-DD string."},
+                    status_code=422,
+                )
+            stripped_hint = raw_hint.strip()
+            if stripped_hint:
+                digest_date_hint = _parse_strict_iso_date(stripped_hint)
+                if digest_date_hint is None:
+                    return JSONResponse(
+                        {"detail": "digest_date must be a valid ISO YYYY-MM-DD date."},
+                        status_code=422,
+                    )
+
+        now = runner.clock()
+        write_store = SqliteDigestStore(
+            runner.workspace_dir / "data" / "digests.sqlite3",
+            read_only=False,
+        )
+        try:
+            resolved_sentiment, updated_at = write_store.set_feedback(
+                profile_id=profile.profile_id,
+                paper_id=paper_id,
+                sentiment=sentiment,
+                now=now,
+                digest_date_hint=digest_date_hint,
+            )
+        except KeyError:
+            return JSONResponse(
+                {"detail": f"Curated Paper '{paper_id}' was not found."},
+                status_code=404,
+            )
+
+        return JSONResponse(
+            {
+                "paper_id": paper_id,
+                "sentiment": resolved_sentiment,
+                "updated_at": updated_at.isoformat(),
+            },
+            status_code=200,
+        )
+
+    @app.get("/digests/{date_slug}.html")
+    def redirect_legacy_subpath_digest(date_slug: str) -> Response:
+        if _ISO_DATE_RE.fullmatch(date_slug):
+            return RedirectResponse(url=f"/digests/{date_slug}", status_code=301)
+        return _desert_404_response(
+            heading="Invalid Archive Edition URL",
+            detail="Archive edition URLs use ISO YYYY-MM-DD format.",
+        )
+
+    @app.get("/digests/{digest_date_raw}", response_class=HTMLResponse)
+    def get_dated_digest(digest_date_raw: str, request: Request) -> HTMLResponse:
+        parsed_date = _parse_strict_iso_date(digest_date_raw)
+        if parsed_date is None:
+            return _desert_404_response(
+                heading="Invalid Digest Date",
+                detail=f"'{digest_date_raw}' is not a valid ISO YYYY-MM-DD calendar date.",
+            )
+        return _render_edition_response(
+            request=request,
+            runner=runner,
+            target_date=parsed_date,
+            is_home_route=False,
+        )
+
+    @app.get("/pdfs/{filename}")
+    def get_cached_pdf(filename: str) -> Response:
+        if (
+            not filename
+            or filename.startswith(".")
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or not filename.lower().endswith(".pdf")
+        ):
+            return Response(status_code=404)
+        pdfs_root = (runner.workspace_dir / "output" / "pdfs").resolve()
+        candidate = (pdfs_root / filename).resolve()
+        try:
+            candidate.relative_to(pdfs_root)
+        except ValueError:
+            return Response(status_code=404)
+        if not candidate.is_file():
+            return Response(status_code=404)
+        return FileResponse(
+            Path(candidate),
+            media_type="application/pdf",
+            filename=candidate.name,
+            content_disposition_type="inline",
+        )
+
+    @app.get("/{root_slug}.html")
+    def redirect_legacy_root_digest(root_slug: str) -> Response:
+        if _ISO_DATE_RE.fullmatch(root_slug):
+            return RedirectResponse(url=f"/digests/{root_slug}", status_code=301)
+        return _desert_404_response(
+            heading="Page Not Found",
+            detail=f"No legacy Digest page matches '/{root_slug}.html'.",
+        )
+
+    return app

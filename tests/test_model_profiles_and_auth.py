@@ -40,6 +40,7 @@ from tests.support import (
     build_arxiv_atom_feed,
     empty_scholarly_source_response,
     extract_initial_user_prompt,
+    fetch_live_html,
     single_paper_arxiv_transport,
     write_workspace_configs,
 )
@@ -354,7 +355,7 @@ def test_starter_models_json_and_active_profile_switching_across_all_providers(
             ("triage", expected_call.provider, expected_call.model),
             ("summarizer", expected_call.provider, expected_call.model),
         ]
-        rendered_html = (ws / "output" / "index.html").read_text(encoding="utf-8")
+        rendered_html = fetch_live_html(ws, runner=runner)
         assert f"Synthesized Provider Portability Benchmark {active_name}" in rendered_html
         assert f"{expected_call.provider}:{expected_call.model}" in rendered_html
 
@@ -416,7 +417,7 @@ def test_per_stage_profile_overrides_route_triage_and_summarizer_with_active_pro
         ("triage", "google-gla", "gemini-3.5-flash"),
         ("summarizer", "anthropic", "claude-sonnet-5-5"),
     ]
-    both_html = (ws_both / "output" / "index.html").read_text(encoding="utf-8")
+    both_html = fetch_live_html(ws_both, runner=both_runner)
     assert "Synthesized Split-Stage Scientific Synthesis via anthropic:claude-sonnet-5-5" in both_html
 
     # Case 2: Only summarizer_profile overridden -> Triage falls back cleanly to active_profile
@@ -549,9 +550,7 @@ def test_alcf_globus_auth_resolves_python_interface_cli_fallback_rotation_and_ex
         "globus-bearer-hour-00",
         "globus-bearer-hour-49-rotated",
     ]
-    assert "ALCF Sophia Study #2" in (ws_python / "output" / "index.html").read_text(
-        encoding="utf-8"
-    )
+    assert "ALCF Sophia Study #2" in fetch_live_html(ws_python, runner=py_runner)
 
     # 30-day Globus session_policy GAREs & general expired grants classify as session_expired=True,
     # whereas transient ConnectionError / TimeoutError inside refresh_token.py classify as False.
@@ -862,7 +861,7 @@ def test_structured_output_modes_and_disabled_tool_calling_validate_triage_and_s
             ("triage", case.expected),
             ("summarizer", case.expected),
         ]
-        rendered_html = (ws / "output" / "index.html").read_text(encoding="utf-8")
+        rendered_html = fetch_live_html(ws, runner=runner)
         assert (
             f"Synthesized Structured Mode Trial {case.name} via "
             f"openai_compatible:Qwen/Qwen2.5-72B-Instruct ({case.expected.output_mode})."
