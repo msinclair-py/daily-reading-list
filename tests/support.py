@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -26,8 +27,8 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from daily_reading_list import HarnessRunner
 from daily_reading_list.cli import main
 from daily_reading_list.config import ModelProfile, ModelResolver
-from daily_reading_list.digest_store import SqliteDigestStore
 from daily_reading_list.os_hooks import OsHooks
+from daily_reading_list.profile_store import SqliteProfileStore
 
 FIXED_NOW = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)
 
@@ -39,6 +40,27 @@ def extract_initial_user_prompt(messages: list[ModelMessage]) -> str:
                 if isinstance(part, UserPromptPart) and isinstance(part.content, str):
                     return part.content
     return ""
+
+
+def extract_printed_password(stdout: str) -> str:
+    for line in stdout.splitlines():
+        if "password" in line.lower() and ":" in line:
+            candidate = line.split(":", maxsplit=1)[1].strip()
+            if candidate:
+                return candidate
+    msg = f"No printed password found in CLI stdout:\n{stdout}"
+    raise AssertionError(msg)
+
+
+def extract_csrf_token(html_text: str) -> str:
+    data_match = re.search(r'data-csrf-token="([^"]+)"', html_text)
+    if data_match is not None:
+        return data_match.group(1)
+    input_match = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_text)
+    if input_match is not None:
+        return input_match.group(1)
+    msg = "CSRF token not found in rendered HTML."
+    raise AssertionError(msg)
 
 
 def extract_brief_card_html(rendered_html: str, title: str) -> str:
@@ -85,7 +107,7 @@ def make_authenticated_client(
         if runner is not None
         else HarnessRunner(workspace_dir=workspace_dir, env={})
     )
-    store = SqliteDigestStore(workspace_dir / "data" / "digests.sqlite3")
+    store = SqliteProfileStore(workspace_dir / "data" / "digests.sqlite3")
     if store.find_profile_by_handle(handle) is None:
         _, password = active_runner.create_profile(handle)
     else:

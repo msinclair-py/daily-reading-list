@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,24 +18,9 @@ from tests.support import (
     multi_source_transport,
     write_workspace_configs,
 )
+from tests.support import extract_csrf_token as _extract_csrf
+from tests.support import extract_printed_password as _extract_password
 from tests.test_web_reader_and_layouts import _FlipCardDomInspector
-
-
-def _extract_password(stdout: str) -> str:
-    for line in stdout.splitlines():
-        if "password" in line.lower() and ":" in line:
-            return line.split(":", maxsplit=1)[1].strip()
-    raise AssertionError(f"Password not found in stdout:\n{stdout}")
-
-
-def _extract_csrf(html_text: str) -> str:
-    m = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_text)
-    if m:
-        return m.group(1)
-    m2 = re.search(r'data-csrf-token="([^"]+)"', html_text)
-    if m2:
-        return m2.group(1)
-    raise AssertionError("CSRF token not found in HTML.")
 
 
 def test_dual_mode_profile_topics_editor_validation_cloning_and_malformed_json_recovery(
@@ -320,8 +304,13 @@ def test_three_state_feedback_api_reconciles_across_paper_identity_and_renders_h
     # of the same scholarly Paper (distinct paper_id `doi:10.1021/acs.jctc.6c44001`, matching title+author)
     from daily_reading_list.digest_store import SqliteDigestStore
     from daily_reading_list.domain import Brief, DigestPaper, ExtendedSummary, Paper
+    from daily_reading_list.personal_digest_store import SqlitePersonalDigestStore
+    from daily_reading_list.profile_store import SqliteProfileStore
 
-    store = SqliteDigestStore(tmp_path / "data" / "digests.sqlite3")
+    db_path = tmp_path / "data" / "digests.sqlite3"
+    store = SqliteDigestStore(db_path)
+    profile_store = SqliteProfileStore(db_path)
+    personal_store = SqlitePersonalDigestStore(db_path)
     journal_entry = DigestPaper(
         paper=Paper(
             paper_id="doi:10.1021/acs.jctc.6c44001",
@@ -403,9 +392,9 @@ def test_three_state_feedback_api_reconciles_across_paper_identity_and_renders_h
     assert up_resp.status_code == 200
     assert up_resp.json()["sentiment"] == "up"
 
-    lindqvist_prof = store.find_profile_by_handle("lindqvist")
+    lindqvist_prof = profile_store.find_profile_by_handle("lindqvist")
     assert lindqvist_prof is not None
-    fb_rows = store.list_feedback(lindqvist_prof.profile_id)
+    fb_rows = personal_store.list_feedback(lindqvist_prof.profile_id)
     assert len(fb_rows) == 1
     assert fb_rows[0].snapshot.title == "Chameleonic Hydrogen Bonding in Macrocyclic Peptide Bilayers"
     assert fb_rows[0].snapshot.origin_digest_kind == "shared"
@@ -442,7 +431,7 @@ def test_three_state_feedback_api_reconciles_across_paper_identity_and_renders_h
     assert down_resp.status_code == 200
     assert down_resp.json()["sentiment"] == "down"
 
-    fb_rows_after_flip = store.list_feedback(lindqvist_prof.profile_id)
+    fb_rows_after_flip = personal_store.list_feedback(lindqvist_prof.profile_id)
     assert len(fb_rows_after_flip) == 1
     assert fb_rows_after_flip[0].sentiment == "down"
     assert fb_rows_after_flip[0].created_at == created_ts
@@ -465,5 +454,5 @@ def test_three_state_feedback_api_reconciles_across_paper_identity_and_renders_h
     )
     assert clear_resp.status_code == 200
     assert clear_resp.json()["sentiment"] is None
-    assert store.list_feedback(lindqvist_prof.profile_id) == []
+    assert personal_store.list_feedback(lindqvist_prof.profile_id) == []
     assert 'data-feedback="down"' not in client.get("/digests/2026-12-15").text

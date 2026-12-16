@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from pydantic import ValidationError
 
 from daily_reading_list.config import load_topics_config
-from daily_reading_list.digest_store import SESSION_SLIDING_TTL, SqliteDigestStore
+from daily_reading_list.digest_store import SqliteDigestStore
 from daily_reading_list.domain import (
     Feedback,
     FeedbackSentiment,
@@ -27,6 +27,8 @@ from daily_reading_list.domain import (
     ProfileSession,
 )
 from daily_reading_list.pdf_cache import PdfCache
+from daily_reading_list.personal_digest_store import SqlitePersonalDigestStore
+from daily_reading_list.profile_store import SESSION_SLIDING_TTL, SqliteProfileStore
 from daily_reading_list.profiles import (
     ProfileTopicsConfig,
     ProfileTopicsReadResult,
@@ -260,8 +262,8 @@ def _render_profile_topics_html(
     saved_notice: bool = False,
     status_code: int = 200,
 ) -> HTMLResponse:
-    store = _open_store_for_request(runner, writable=False)
-    feedback_items = store.list_feedback(profile.profile_id)
+    personal_store = _open_personal_store_for_request(runner, writable=False)
+    feedback_items = personal_store.list_feedback(profile.profile_id)
     shared_topics = _load_clonable_shared_topics(runner.workspace_dir)
     template = get_jinja_env().get_template("profile_topics.html")
     content = template.render(
@@ -297,10 +299,29 @@ def _render_login_html(
     return HTMLResponse(content=content, status_code=status_code, headers=headers)
 
 
-def _open_store_for_request(runner: HarnessRunner, *, writable: bool) -> SqliteDigestStore:
+def _db_path_and_mode(runner: HarnessRunner, *, writable: bool) -> tuple[Path, bool]:
     db_path = runner.workspace_dir / "data" / "digests.sqlite3"
     read_only = (not writable) or (not db_path.is_file())
+    return db_path, read_only
+
+
+def _open_digest_store_for_request(runner: HarnessRunner, *, writable: bool) -> SqliteDigestStore:
+    db_path, read_only = _db_path_and_mode(runner, writable=writable)
     return SqliteDigestStore(db_path, read_only=read_only)
+
+
+def _open_profile_store_for_request(runner: HarnessRunner, *, writable: bool) -> SqliteProfileStore:
+    db_path, read_only = _db_path_and_mode(runner, writable=writable)
+    return SqliteProfileStore(db_path, read_only=read_only)
+
+
+def _open_personal_store_for_request(
+    runner: HarnessRunner,
+    *,
+    writable: bool,
+) -> SqlitePersonalDigestStore:
+    db_path, read_only = _db_path_and_mode(runner, writable=writable)
+    return SqlitePersonalDigestStore(db_path, read_only=read_only)
 
 
 def _resolve_authenticated_session(
@@ -313,7 +334,7 @@ def _resolve_authenticated_session(
     db_path = runner.workspace_dir / "data" / "digests.sqlite3"
     if not db_path.is_file():
         return None
-    store = SqliteDigestStore(db_path, read_only=False)
+    store = SqliteProfileStore(db_path, read_only=False)
     auth_pair = store.authenticate_session(
         session_token_hash=hash_session_token(raw_cookie),
         now=runner.clock(),
@@ -348,14 +369,14 @@ def _render_edition_response(
     profile = auth_pair[0] if auth_pair is not None else None
     csrf_token = auth_pair[1].csrf_token if auth_pair is not None else None
 
-    store = _open_store_for_request(runner, writable=False)
-    archive_dates = store.list_digest_dates()
+    digest_store = _open_digest_store_for_request(runner, writable=False)
+    archive_dates = digest_store.list_digest_dates()
 
     if is_home_route:
-        digest = store.find_digest(archive_dates[0]) if archive_dates else None
+        digest = digest_store.find_digest(archive_dates[0]) if archive_dates else None
     else:
         assert target_date is not None
-        digest = store.find_digest(target_date)
+        digest = digest_store.find_digest(target_date)
         if digest is None:
             return _desert_404_response(
                 heading=f"No Digest Published for {target_date.isoformat()}",
@@ -369,12 +390,16 @@ def _render_edition_response(
     topics_result: ProfileTopicsReadResult | None = None
     feedback_items: list[Feedback] = []
     if profile is not None:
+        personal_store = _open_personal_store_for_request(runner, writable=False)
         topics_result = load_profile_topics_result(runner.workspace_dir, profile.handle)
-        feedback_items = store.list_feedback(profile.profile_id)
+        feedback_items = personal_store.list_feedback(profile.profile_id)
         if digest is not None:
-            personal_digest = store.find_personal_digest(profile.profile_id, digest.digest_date)
+            personal_digest = personal_store.find_personal_digest(
+                profile.profile_id,
+                digest.digest_date,
+            )
 
-    run_diagnostic = store.get_run_diagnostic() if is_home_route else None
+    run_diagnostic = digest_store.get_run_diagnostic() if is_home_route else None
     pdf_cache = PdfCache(runner.workspace_dir / "output" / "pdfs")
     html_body = render_digest_page(
         digest=digest,
@@ -476,8 +501,8 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
                 headers={"Retry-After": str(retry_after)},
             )
 
-        store = _open_store_for_request(runner, writable=False)
-        profile = store.find_profile_by_handle(raw_handle) if raw_handle else None
+        profile_store = _open_profile_store_for_request(runner, writable=False)
+        profile = profile_store.find_profile_by_handle(raw_handle) if raw_handle else None
         if profile is None or profile.status != "active":
             verify_password(password, _DUMMY_PASSWORD_HASH)
             login_throttler.record_failure(client_ip=ip_addr, handle=raw_handle, now=now)
@@ -499,7 +524,7 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
 
         login_throttler.clear_success(client_ip=ip_addr, handle=raw_handle)
         raw_token, token_hash, csrf_token = generate_session_credentials()
-        write_store = SqliteDigestStore(
+        write_store = SqliteProfileStore(
             runner.workspace_dir / "data" / "digests.sqlite3",
             read_only=False,
         )
@@ -533,7 +558,7 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
         if not _verify_csrf_and_origin(request, session, form_csrf_token=form_csrf):
             return Response(content="CSRF or origin validation failed.", status_code=403)
 
-        write_store = SqliteDigestStore(
+        write_store = SqliteProfileStore(
             runner.workspace_dir / "data" / "digests.sqlite3",
             read_only=False,
         )
@@ -566,7 +591,7 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
                 status_code=422,
             )
         chosen_layout: LayoutPreference = "field_grid" if raw_layout == "field_grid" else "workbench"
-        write_store = SqliteDigestStore(
+        write_store = SqliteProfileStore(
             runner.workspace_dir / "data" / "digests.sqlite3",
             read_only=False,
         )
@@ -640,7 +665,7 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
         if action == "reset_empty":
             empty_cfg = ProfileTopicsConfig(topics=[])
             save_profile_topics_config(runner.workspace_dir, profile.handle, empty_cfg)
-            SqliteDigestStore(
+            SqliteProfileStore(
                 runner.workspace_dir / "data" / "digests.sqlite3",
                 read_only=False,
             ).clear_profile_config_curation_error(profile_id=profile.profile_id)
@@ -736,7 +761,7 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
                 )
 
         save_profile_topics_config(runner.workspace_dir, profile.handle, validated_cfg)
-        SqliteDigestStore(
+        SqliteProfileStore(
             runner.workspace_dir / "data" / "digests.sqlite3",
             read_only=False,
         ).clear_profile_config_curation_error(profile_id=profile.profile_id)
@@ -794,7 +819,7 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
                     )
 
         now = runner.clock()
-        write_store = SqliteDigestStore(
+        write_store = SqlitePersonalDigestStore(
             runner.workspace_dir / "data" / "digests.sqlite3",
             read_only=False,
         )

@@ -10,10 +10,11 @@ import httpx
 
 from daily_reading_list.domain import DateWindow, Paper, Topic
 from daily_reading_list.sources._common import (
+    SourceDiscoveryCache,
     clean_scholarly_text,
     collapse_whitespace,
     compute_fetch_page_size,
-    discover_across_topics,
+    discover_cached_topic_papers,
     extract_arxiv_id,
     extract_pmcid,
     format_or_keyword_query,
@@ -108,14 +109,22 @@ class OpenAlexSource:
         topics: Sequence[Topic],
         window: DateWindow,
         candidate_limit: int,
+        cache: SourceDiscoveryCache | None = None,
     ) -> list[Paper]:
-        return discover_across_topics(
-            topics,
-            lambda topic: self.fetch_topic_candidates(
-                topic=topic,
-                window=window,
-                candidate_limit=candidate_limit,
-            ),
+        return discover_cached_topic_papers(
+            source_name=self.name,
+            topics=topics,
+            window=window,
+            candidate_limit=candidate_limit,
+            cache=cache,
+            fetch_with_timestamps=lambda topic, eff_win, lim: [
+                (paper, None)
+                for paper in self.fetch_topic_candidates(
+                    topic=topic,
+                    window=eff_win,
+                    candidate_limit=lim,
+                )
+            ],
         )
 
     def fetch_topic_candidates(

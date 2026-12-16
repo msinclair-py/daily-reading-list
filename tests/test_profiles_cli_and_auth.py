@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 import stat
 from datetime import UTC, datetime, timedelta
@@ -13,18 +12,10 @@ from fastapi.testclient import TestClient
 
 from daily_reading_list import HarnessRunner
 from daily_reading_list.cli import main
+from tests.support import extract_csrf_token as _extract_csrf_token
+from tests.support import extract_printed_password as _extract_printed_password
 
 FIXED_TIME = datetime(2026, 12, 16, 14, 0, tzinfo=UTC)
-
-
-def _extract_printed_password(stdout: str) -> str:
-    for line in stdout.splitlines():
-        if "password" in line.lower() and ":" in line:
-            candidate = line.split(":", maxsplit=1)[1].strip()
-            if candidate:
-                return candidate
-    msg = f"No printed password found in CLI stdout:\n{stdout}"
-    raise AssertionError(msg)
 
 
 def test_profile_cli_lifecycle_manages_credentials_topic_files_status_and_serve_pruning(
@@ -168,17 +159,6 @@ def test_profile_cli_lifecycle_manages_credentials_topic_files_status_and_serve_
         remaining = conn.execute("SELECT COUNT(*) FROM profiles").fetchone()[0]
         assert remaining == 0
     assert main(("profile", "delete", "alice_1"), runner=runner) != 0
-
-
-def _extract_csrf_token(html_text: str) -> str:
-    match = re.search(r'data-csrf-token="([^"]+)"', html_text)
-    if match:
-        return match.group(1)
-    input_match = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_text)
-    if input_match:
-        return input_match.group(1)
-    msg = "CSRF token not found in rendered HTML."
-    raise AssertionError(msg)
 
 
 def test_browser_sessions_login_throttling_csrf_origin_revocation_and_layout_preferences(

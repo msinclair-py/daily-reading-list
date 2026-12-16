@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -18,6 +17,8 @@ from daily_reading_list import HarnessRunner
 from daily_reading_list.cli import main
 from daily_reading_list.config import AlcfAuthenticationError, ModelProfile
 from daily_reading_list.digest_store import SqliteDigestStore
+from daily_reading_list.personal_digest_store import SqlitePersonalDigestStore
+from daily_reading_list.profile_store import SqliteProfileStore
 from daily_reading_list.profiles import ProfileTopicsConfig, save_profile_topics_config
 from tests.support import (
     RecordingOsHooks,
@@ -28,23 +29,8 @@ from tests.support import (
     multi_source_transport,
     write_workspace_configs,
 )
-
-
-def _extract_password(stdout: str) -> str:
-    for line in stdout.splitlines():
-        if "password" in line.lower() and ":" in line:
-            return line.split(":", maxsplit=1)[1].strip()
-    raise AssertionError(f"Password not found in stdout:\n{stdout}")
-
-
-def _extract_csrf(html_text: str) -> str:
-    m = re.search(r'data-csrf-token="([^"]+)"', html_text)
-    if m:
-        return m.group(1)
-    m2 = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_text)
-    if m2:
-        return m2.group(1)
-    raise AssertionError("CSRF token not found.")
+from tests.support import extract_csrf_token as _extract_csrf
+from tests.support import extract_printed_password as _extract_password
 
 
 def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invalidation_and_fault_isolation(
@@ -362,7 +348,10 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
     # Execute full daily run
     assert main(("run",), runner=runner) == 0
 
-    store = SqliteDigestStore(tmp_path / "data" / "digests.sqlite3")
+    db_path = tmp_path / "data" / "digests.sqlite3"
+    store = SqliteDigestStore(db_path)
+    profile_store = SqliteProfileStore(db_path)
+    personal_store = SqlitePersonalDigestStore(db_path)
     shared_digest = store.load_digest(now.date())
     assert [p.paper.paper_id for p in shared_digest.papers] == ["2612.51001", "2612.51002"]
 
@@ -381,20 +370,20 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
     # - Includes Shared Triage reject 51003!
     # - Strictly enforces max_papers=1 on "Membrane Biophysics" (rejecting 10/10 51004 & 51005 so 8/10
     #   Kinase 52001 and 7/10 Cryo 53001 take slots 2 & 3!)
-    alice_prof = store.find_profile_by_handle("alice")
-    bob_prof = store.find_profile_by_handle("bob")
-    carol_prof = store.find_profile_by_handle("carol")
-    zero_prof = store.find_profile_by_handle("zero_topics")
-    mal_prof = store.find_profile_by_handle("malformed_prof")
-    err_prof = store.find_profile_by_handle("model_err_prof")
-    dis_prof = store.find_profile_by_handle("disabled_prof")
+    alice_prof = profile_store.find_profile_by_handle("alice")
+    bob_prof = profile_store.find_profile_by_handle("bob")
+    carol_prof = profile_store.find_profile_by_handle("carol")
+    zero_prof = profile_store.find_profile_by_handle("zero_topics")
+    mal_prof = profile_store.find_profile_by_handle("malformed_prof")
+    err_prof = profile_store.find_profile_by_handle("model_err_prof")
+    dis_prof = profile_store.find_profile_by_handle("disabled_prof")
     assert all(
         p is not None
         for p in (alice_prof, bob_prof, carol_prof, zero_prof, mal_prof, err_prof, dis_prof)
     )
     assert alice_prof and bob_prof and carol_prof and zero_prof and mal_prof and err_prof and dis_prof
 
-    alice_pd = store.find_personal_digest(alice_prof.profile_id, now.date())
+    alice_pd = personal_store.find_personal_digest(alice_prof.profile_id, now.date())
     assert alice_pd is not None
     assert [p.paper.paper_id for p in alice_pd.papers] == [
         "2612.51003",
@@ -403,12 +392,12 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
     ]
 
     # @bob (max_papers=1 on Membrane Biophysics, only 1 Topic configured -> strictly 1 Paper, not 3!)
-    bob_pd = store.find_personal_digest(bob_prof.profile_id, now.date())
+    bob_pd = personal_store.find_personal_digest(bob_prof.profile_id, now.date())
     assert bob_pd is not None
     assert [p.paper.paper_id for p in bob_pd.papers] == ["2612.51003"]
 
     # @carol gets 2612.51003 synthesized specifically for her private Topic without leaking to/from @alice/@bob
-    carol_pd = store.find_personal_digest(carol_prof.profile_id, now.date())
+    carol_pd = personal_store.find_personal_digest(carol_prof.profile_id, now.date())
     assert carol_pd is not None
     assert [p.paper.paper_id for p in carol_pd.papers] == ["2612.51003"]
     assert "Private Peptide Membranes" in carol_pd.papers[0].brief.takeaway
@@ -423,14 +412,14 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
     assert len(calls_for_51003) == 2
 
     # Fault isolation invariants:
-    assert store.find_personal_digest(zero_prof.profile_id, now.date()) is None
+    assert personal_store.find_personal_digest(zero_prof.profile_id, now.date()) is None
     assert zero_prof.last_curation_status == "skipped_empty_topics"
-    assert store.find_personal_digest(mal_prof.profile_id, now.date()) is None
+    assert personal_store.find_personal_digest(mal_prof.profile_id, now.date()) is None
     assert mal_prof.last_curation_status == "config_error"
     assert mal_prof.last_curation_error is not None
-    assert store.find_personal_digest(err_prof.profile_id, now.date()) is None
+    assert personal_store.find_personal_digest(err_prof.profile_id, now.date()) is None
     assert err_prof.last_curation_status == "error"
-    assert store.find_personal_digest(dis_prof.profile_id, now.date()) is None
+    assert personal_store.find_personal_digest(dis_prof.profile_id, now.date()) is None
     assert store.get_run_diagnostic() is None
 
     # Topic-fingerprint seen-cache invalidation vs permanent delivered exclusion:
@@ -450,7 +439,7 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
     )
     # Publish Day 2 Shared Digest first (0 new papers), then check @bob's Triage calls
     assert main(("run",), runner=day2_runner) == 0
-    bob_day2_pd = store.find_personal_digest(bob_prof.profile_id, day2_now.date())
+    bob_day2_pd = personal_store.find_personal_digest(bob_prof.profile_id, day2_now.date())
     assert bob_day2_pd is not None
     assert bob_day2_pd.papers == []  # 0-Paper quiet day row persisted!
 
@@ -485,7 +474,7 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
         clock=lambda: day3_now,
     )
     assert main(("run", "--days", "3"), runner=day3_runner) == 0
-    bob_day3_pd = store.find_personal_digest(bob_prof.profile_id, day3_now.date())
+    bob_day3_pd = personal_store.find_personal_digest(bob_prof.profile_id, day3_now.date())
     assert bob_day3_pd is not None
     assert [p.paper.paper_id for p in bob_day3_pd.papers] == ["2612.51004", "2612.51005"]
 

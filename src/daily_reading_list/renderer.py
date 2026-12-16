@@ -13,7 +13,6 @@ from urllib.parse import quote
 
 from jinja2 import Environment, PackageLoader, select_autoescape
 
-from daily_reading_list.digest_store import feedback_sentiment_for_paper
 from daily_reading_list.domain import (
     DiagnosticFailureBanner,
     Digest,
@@ -28,6 +27,7 @@ from daily_reading_list.domain import (
 )
 from daily_reading_list.identity import PaperIdentity
 from daily_reading_list.pdf_cache import PdfCache
+from daily_reading_list.personal_digest_store import feedback_sentiment_for_paper
 from daily_reading_list.profiles import ProfileTopicsReadResult
 
 

@@ -14,6 +14,7 @@ import httpx
 from daily_reading_list.config import RssFeedConfig
 from daily_reading_list.domain import DateWindow, Paper, Topic
 from daily_reading_list.sources._common import (
+    SourceDiscoveryCache,
     clean_author_display_name,
     clean_scholarly_text,
     discover_across_topics,
@@ -225,8 +226,13 @@ class RssSource:
         topics: Sequence[Topic],
         window: DateWindow,
         candidate_limit: int,
+        cache: SourceDiscoveryCache | None = None,
     ) -> list[Paper]:
-        entries = self.fetch_parsed_entries()
+        entries = (
+            self.fetch_parsed_entries()
+            if cache is None
+            else cache.resolve_feed(feed_key=self.name, fetcher=self.fetch_parsed_entries)
+        )
         return self.discover_from_entries(
             entries=entries,
             topics=topics,

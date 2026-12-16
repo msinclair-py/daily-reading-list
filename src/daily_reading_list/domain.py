@@ -13,7 +13,7 @@ FULL_TEXT_BASIS: Final = "Full Text"
 SynthesisBasis = Literal["Full Text", "Abstract Only"]
 LayoutPreference = Literal["workbench", "field_grid"]
 ProfileStatus = Literal["active", "disabled"]
-ProfileCurationStatus = Literal["ok", "skipped_empty_topics", "config_error", "error"]
+ProfileCurationStatus = Literal["ok", "degraded", "skipped_empty_topics", "config_error", "error"]
 FeedbackSentiment = Literal["up", "down"]
 OriginDigestKind = Literal["personal", "shared"]
 

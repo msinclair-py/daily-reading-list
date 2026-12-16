@@ -64,6 +64,8 @@ from daily_reading_list.identity import (
 )
 from daily_reading_list.os_hooks import MacOsHooks, OsHooks
 from daily_reading_list.pdf_cache import PdfCache
+from daily_reading_list.personal_digest_store import SqlitePersonalDigestStore
+from daily_reading_list.profile_store import SqliteProfileStore
 from daily_reading_list.profiles import (
     ProfileCliError,
     ProfileTopicsReadResult,
@@ -80,12 +82,7 @@ from daily_reading_list.renderer import (
     write_profile_dry_run_preview_html,
 )
 from daily_reading_list.scheduler import LaunchdScheduler
-from daily_reading_list.sources import build_sources
-from daily_reading_list.sources._common import discover_across_topics
-from daily_reading_list.sources.arxiv import ArxivSource
-from daily_reading_list.sources.europe_pmc import EuropePmcSource
-from daily_reading_list.sources.openalex import OpenAlexSource
-from daily_reading_list.sources.rss import RssSource, _ParsedFeedEntry
+from daily_reading_list.sources import SourceDiscoveryCache, build_sources
 from daily_reading_list.web import build_web_app
 
 ServerRunner = Callable[[FastAPI, str, int], None]
@@ -111,33 +108,24 @@ class _CuratedPassOutcome:
     watermark_at: datetime
 
 
-def _topic_query_key(topic: Topic) -> tuple[frozenset[str], frozenset[str]]:
-    inc = frozenset(kw.strip().lower() for kw in topic.keywords if kw.strip())
-    exc = frozenset(kw.strip().lower() for kw in topic.exclude_keywords if kw.strip())
-    return inc, exc
-
-
 @dataclass
 class _RunCurationCache:
-    """3-layer per-run cache: unified Source discovery, ExtractedFullText, and privacy-safe synthesis."""
+    """3-layer per-run cache: polymorphic Source discovery, ExtractedFullText, and synthesis."""
 
     unified_start: datetime
     now: datetime
-    _arxiv_cache: dict[
-        tuple[frozenset[str], frozenset[str]],
-        tuple[DateWindow, list[tuple[Paper, datetime]]],
-    ] = field(default_factory=dict)
-    _dated_source_cache: dict[
-        tuple[str, frozenset[str], frozenset[str]],
-        tuple[DateWindow, list[Paper]],
-    ] = field(default_factory=dict)
-    _rss_cache: dict[str, list[_ParsedFeedEntry] | Exception] = field(default_factory=dict)
+    _source_cache: SourceDiscoveryCache = field(init=False)
     _full_text_cache: list[tuple[PaperIdentity, ExtractedFullText | None]] = field(
         default_factory=list
     )
     _synthesis_cache: list[
         tuple[PaperIdentity, tuple[tuple[str, str], ...], tuple[SynthesisBasis, PaperSynthesis]]
     ] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self._source_cache = SourceDiscoveryCache(
+            unified_window=DateWindow(start=self.unified_start, end=self.now)
+        )
 
     def discover_for_consumer(
         self,
@@ -152,8 +140,6 @@ class _RunCurationCache:
         warnings: list[str] = []
         succeeded_sources = 0
         limit = settings.per_source_candidate_limit
-        fetch_start = min(self.unified_start, window.start)
-        fetch_window = DateWindow(start=fetch_start, end=self.now)
 
         for source in build_sources(
             client=http_client,
@@ -161,44 +147,12 @@ class _RunCurationCache:
             rss_feeds=settings.rss_feeds,
         ):
             try:
-                if isinstance(source, RssSource):
-                    feed_key = source.name
-                    if feed_key not in self._rss_cache:
-                        try:
-                            self._rss_cache[feed_key] = source.fetch_parsed_entries()
-                        except (httpx.HTTPError, ET.ParseError, ValueError) as exc:
-                            self._rss_cache[feed_key] = exc
-                    cached_rss = self._rss_cache[feed_key]
-                    if isinstance(cached_rss, Exception):
-                        raise cached_rss
-                    source_papers = source.discover_from_entries(
-                        entries=cached_rss,
-                        topics=topics,
-                        window=window,
-                        candidate_limit=limit,
-                    )
-                elif isinstance(source, ArxivSource):
-                    source_papers = self._discover_arxiv(
-                        source=source,
-                        topics=topics,
-                        consumer_window=window,
-                        fetch_window=fetch_window,
-                        candidate_limit=limit,
-                    )
-                elif isinstance(source, (OpenAlexSource, EuropePmcSource)):
-                    source_papers = self._discover_dated_source(
-                        source=source,
-                        topics=topics,
-                        consumer_window=window,
-                        fetch_window=fetch_window,
-                        candidate_limit=limit,
-                    )
-                else:
-                    source_papers = source.discover_papers(
-                        topics=topics,
-                        window=window,
-                        candidate_limit=limit,
-                    )
+                source_papers = source.discover_papers(
+                    topics=topics,
+                    window=window,
+                    candidate_limit=limit,
+                    cache=self._source_cache,
+                )
             except (httpx.HTTPError, ET.ParseError, ValueError) as exc:
                 warnings.append(
                     f"Source {source.name} was unavailable ({summarize_source_failure(exc)}) and was skipped."
@@ -211,90 +165,6 @@ class _RunCurationCache:
             msg = "All configured Sources failed during discovery: " + "; ".join(warnings)
             raise TotalSourceOutageError(msg)
         return discovered, warnings
-
-    def _discover_arxiv(
-        self,
-        *,
-        source: ArxivSource,
-        topics: Sequence[Topic],
-        consumer_window: DateWindow,
-        fetch_window: DateWindow,
-        candidate_limit: int,
-    ) -> list[Paper]:
-        def _for_topic(topic: Topic) -> list[Paper]:
-            q_key = _topic_query_key(topic)
-            cached = self._arxiv_cache.get(q_key)
-            if cached is None or cached[0].start > consumer_window.start:
-                effective_win = (
-                    fetch_window
-                    if fetch_window.start <= consumer_window.start
-                    else DateWindow(start=consumer_window.start, end=self.now)
-                )
-                fetched = source.fetch_topic_candidates_with_timestamps(
-                    topic=topic,
-                    window=effective_win,
-                    candidate_limit=candidate_limit,
-                )
-                stripped = [
-                    (p.model_copy(update={"candidate_topics": []}), pub_dt)
-                    for p, pub_dt in fetched
-                ]
-                self._arxiv_cache[q_key] = (effective_win, stripped)
-                raw_list = stripped
-            else:
-                raw_list = cached[1]
-
-            matched: list[Paper] = []
-            for base_paper, pub_dt in raw_list:
-                if not consumer_window.contains_datetime(pub_dt):
-                    continue
-                matched.append(base_paper.model_copy(update={"candidate_topics": [topic.name]}))
-                if len(matched) >= candidate_limit:
-                    break
-            return matched
-
-        return discover_across_topics(topics, _for_topic)
-
-    def _discover_dated_source(
-        self,
-        *,
-        source: OpenAlexSource | EuropePmcSource,
-        topics: Sequence[Topic],
-        consumer_window: DateWindow,
-        fetch_window: DateWindow,
-        candidate_limit: int,
-    ) -> list[Paper]:
-        def _for_topic(topic: Topic) -> list[Paper]:
-            inc, exc = _topic_query_key(topic)
-            q_key = (source.name, inc, exc)
-            cached = self._dated_source_cache.get(q_key)
-            if cached is None or cached[0].start > consumer_window.start:
-                effective_win = (
-                    fetch_window
-                    if fetch_window.start <= consumer_window.start
-                    else DateWindow(start=consumer_window.start, end=self.now)
-                )
-                fetched = source.fetch_topic_candidates(
-                    topic=topic,
-                    window=effective_win,
-                    candidate_limit=candidate_limit,
-                )
-                stripped = [p.model_copy(update={"candidate_topics": []}) for p in fetched]
-                self._dated_source_cache[q_key] = (effective_win, stripped)
-                raw_list = stripped
-            else:
-                raw_list = cached[1]
-
-            matched: list[Paper] = []
-            for base_paper in raw_list:
-                if not consumer_window.contains_date(base_paper.published_date):
-                    continue
-                matched.append(base_paper.model_copy(update={"candidate_topics": [topic.name]}))
-                if len(matched) >= candidate_limit:
-                    break
-            return matched
-
-        return discover_across_topics(topics, _for_topic)
 
     def resolve_full_text(
         self,
@@ -390,11 +260,18 @@ class HarnessRunner:
     def _pdf_cache(self) -> PdfCache:
         return PdfCache(self._output_dir / "pdfs")
 
-    def _open_store(self, *, read_only: bool = False) -> SqliteDigestStore:
-        return SqliteDigestStore(
-            self._workspace_dir / "data" / "digests.sqlite3",
-            read_only=read_only,
-        )
+    @property
+    def _db_path(self) -> Path:
+        return self._workspace_dir / "data" / "digests.sqlite3"
+
+    def _open_digest_store(self, *, read_only: bool = False) -> SqliteDigestStore:
+        return SqliteDigestStore(self._db_path, read_only=read_only)
+
+    def _open_profile_store(self, *, read_only: bool = False) -> SqliteProfileStore:
+        return SqliteProfileStore(self._db_path, read_only=read_only)
+
+    def _open_personal_store(self, *, read_only: bool = False) -> SqlitePersonalDigestStore:
+        return SqlitePersonalDigestStore(self._db_path, read_only=read_only)
 
     def _open_http_client(self) -> httpx.Client:
         return httpx.Client(
@@ -417,7 +294,7 @@ class HarnessRunner:
             models_config=models_config,
             failing_profile=failing_profile,
         )
-        self._open_store(read_only=False).record_run_diagnostic(alert.banner)
+        self._open_digest_store(read_only=False).record_run_diagnostic(alert.banner)
         self._os_hooks.notify_failure(
             title=alert.notification_title,
             message=alert.notification_message,
@@ -623,7 +500,8 @@ class HarnessRunner:
     def _compute_unified_fetch_start(
         self,
         *,
-        read_store: SqliteDigestStore,
+        profile_store: SqliteProfileStore,
+        personal_store: SqlitePersonalDigestStore,
         settings: CurationSettings,
         now: datetime,
         days: int | None,
@@ -631,14 +509,14 @@ class HarnessRunner:
     ) -> datetime:
         unified_start = base_start
         digest_date = now.date()
-        for prof in read_store.list_profiles(active_only=True):
+        for prof in profile_store.list_profiles(active_only=True):
             topics_res = load_profile_topics_result(self._workspace_dir, prof.handle)
             if topics_res.config is None or not topics_res.config.topics:
                 continue
-            existing_pd = read_store.find_personal_digest(prof.profile_id, digest_date)
+            existing_pd = personal_store.find_personal_digest(prof.profile_id, digest_date)
             if existing_pd is not None and len(existing_pd.papers) >= _PERSONAL_DIGEST_CAP:
                 continue
-            last_ts = read_store.get_latest_personal_digest_timestamp(prof.profile_id)
+            last_ts = personal_store.get_latest_personal_digest_timestamp(prof.profile_id)
             prof_win = settings.compute_lookback_window(
                 now=now,
                 days_override=days,
@@ -662,8 +540,8 @@ class HarnessRunner:
             alcf_token_resolver=self._alcf_token_resolver,
         )
         settings = topics_config.settings
-        read_store = self._open_store(read_only=True)
-        last_digest_timestamp = read_store.get_latest_digest_timestamp()
+        read_digest_store = self._open_digest_store(read_only=True)
+        last_digest_timestamp = read_digest_store.get_latest_digest_timestamp()
         shared_window = settings.compute_lookback_window(
             now=now,
             days_override=days,
@@ -673,7 +551,8 @@ class HarnessRunner:
             shared_window.start
             if dry_run
             else self._compute_unified_fetch_start(
-                read_store=read_store,
+                profile_store=self._open_profile_store(read_only=True),
+                personal_store=self._open_personal_store(read_only=True),
                 settings=settings,
                 now=now,
                 days=days,
@@ -683,7 +562,7 @@ class HarnessRunner:
         cache = _RunCurationCache(unified_start=unified_start, now=now)
 
         digest_date = now.date()
-        existing_shared = None if dry_run else read_store.find_digest(digest_date)
+        existing_shared = None if dry_run else read_digest_store.find_digest(digest_date)
         existing_shared_papers = existing_shared.papers if existing_shared is not None else []
         shared_outcome = self._curate_digest_pass(
             cache=cache,
@@ -693,7 +572,7 @@ class HarnessRunner:
             topics=topics_config.topics,
             window=shared_window,
             last_watermark_timestamp=last_digest_timestamp,
-            excluded_identity=read_store.get_seen_identity(),
+            excluded_identity=read_digest_store.get_seen_identity(),
             existing_papers=existing_shared_papers,
             max_slots=settings.max_papers_per_digest,
             selection_mode="shared",
@@ -715,8 +594,8 @@ class HarnessRunner:
             )
 
         # 1. Commit the public 12-Paper Shared Digest in its own SQLite transaction first
-        write_store = self._open_store(read_only=False)
-        write_store.persist_digest_run(
+        write_digest_store = self._open_digest_store(read_only=False)
+        write_digest_store.persist_digest_run(
             digest_date=digest_date,
             generated_at=now,
             seen_candidates=[
@@ -729,10 +608,13 @@ class HarnessRunner:
         )
 
         # 2. Iterate independently through active Profiles with fault isolation
-        published_shared_identity = write_store.get_published_shared_digest_identity()
-        for prof in write_store.list_profiles(active_only=True):
+        write_profile_store = self._open_profile_store(read_only=False)
+        write_personal_store = self._open_personal_store(read_only=False)
+        published_shared_identity = write_digest_store.get_published_shared_digest_identity()
+        for prof in write_profile_store.list_profiles(active_only=True):
             self._run_isolated_profile_pass(
-                write_store=write_store,
+                profile_store=write_profile_store,
+                personal_store=write_personal_store,
                 cache=cache,
                 profile=prof,
                 digest_date=digest_date,
@@ -749,12 +631,13 @@ class HarnessRunner:
             retention_days=settings.pdf_retention_days,
         )
         prune_legacy_static_html(self._output_dir)
-        return write_store.db_path
+        return write_digest_store.db_path
 
     def _run_isolated_profile_pass(
         self,
         *,
-        write_store: SqliteDigestStore,
+        profile_store: SqliteProfileStore,
+        personal_store: SqlitePersonalDigestStore,
         cache: _RunCurationCache,
         profile: Profile,
         digest_date: date,
@@ -770,7 +653,7 @@ class HarnessRunner:
             profile.handle,
         )
         if topics_res.config is None:
-            write_store.update_profile_curation_status(
+            profile_store.update_profile_curation_status(
                 profile_id=profile.profile_id,
                 status="config_error",
                 error=f"Malformed Personal Topics file (topics.json): {topics_res.error}",
@@ -780,7 +663,7 @@ class HarnessRunner:
 
         prof_topics = topics_res.config.to_domain_topics()
         if not prof_topics:
-            write_store.update_profile_curation_status(
+            profile_store.update_profile_curation_status(
                 profile_id=profile.profile_id,
                 status="skipped_empty_topics",
                 error=None,
@@ -788,28 +671,30 @@ class HarnessRunner:
             )
             return
 
-        existing_pd = write_store.find_personal_digest(profile.profile_id, digest_date)
+        existing_pd = personal_store.find_personal_digest(profile.profile_id, digest_date)
         existing_papers = existing_pd.papers if existing_pd is not None else []
         if len(existing_papers) >= _PERSONAL_DIGEST_CAP:
             return
 
         fingerprint = topics_res.config.canonical_fingerprint()
-        last_ts = write_store.get_latest_personal_digest_timestamp(profile.profile_id)
+        last_ts = personal_store.get_latest_personal_digest_timestamp(profile.profile_id)
         prof_window = settings.compute_lookback_window(
             now=now,
             days_override=days,
             last_digest_timestamp=last_ts,
         )
 
-        delivered_identity = write_store.get_delivered_personal_digest_identity(profile.profile_id)
-        scoped_seen_identity = write_store.get_profile_seen_identity(
+        delivered_identity = personal_store.get_delivered_personal_digest_identity(
+            profile.profile_id
+        )
+        scoped_seen_identity = personal_store.get_profile_seen_identity(
             profile_id=profile.profile_id,
             topics_fingerprint=fingerprint,
         )
         excluded_for_triage = published_shared_identity.union(delivered_identity).union(
             scoped_seen_identity
         )
-        feedback_items = write_store.list_feedback(profile.profile_id)
+        feedback_items = personal_store.list_feedback(profile.profile_id)
 
         try:
             outcome = self._curate_digest_pass(
@@ -842,7 +727,7 @@ class HarnessRunner:
         ) as exc:
             if is_model_authentication_error(exc):
                 raise
-            write_store.update_profile_curation_status(
+            profile_store.update_profile_curation_status(
                 profile_id=profile.profile_id,
                 status="error",
                 error=f"Personal Digest curation failed ({summarize_failure_detail(exc)}).",
@@ -850,9 +735,7 @@ class HarnessRunner:
             )
             return
 
-        # Persist evaluated candidates (excluding published Shared Digest hits that were never part
-        # of this Profile's own evaluated cache, or safely caching non-failed evaluated candidates)
-        write_store.persist_personal_digest_run(
+        personal_store.persist_personal_digest_run(
             profile_id=profile.profile_id,
             digest_date=digest_date,
             generated_at=now,
@@ -872,8 +755,8 @@ class HarnessRunner:
         now: datetime,
         days: int | None,
     ) -> Path:
-        read_store = self._open_store(read_only=True)
-        prof = read_store.find_profile_by_handle(handle)
+        read_profile_store = self._open_profile_store(read_only=True)
+        prof = read_profile_store.find_profile_by_handle(handle)
         if prof is None:
             msg = f"Profile '{handle}' was not found."
             raise ProfileCliError(msg)
@@ -896,8 +779,9 @@ class HarnessRunner:
             )
             raise ProfileCliError(msg)
 
+        read_digest_store = self._open_digest_store(read_only=True)
         digest_date = now.date()
-        if read_store.find_digest(digest_date) is None:
+        if read_digest_store.find_digest(digest_date) is None:
             msg = (
                 f"Today's Shared Digest ({digest_date.isoformat()}) does not exist yet. "
                 "Run 'daily-reading-list run' first, or preview with "
@@ -911,14 +795,15 @@ class HarnessRunner:
             alcf_token_resolver=self._alcf_token_resolver,
         )
         settings = topics_config.settings
-        existing_pd = read_store.find_personal_digest(prof.profile_id, digest_date)
+        read_personal_store = self._open_personal_store(read_only=True)
+        existing_pd = read_personal_store.find_personal_digest(prof.profile_id, digest_date)
         existing_papers = existing_pd.papers if existing_pd is not None else []
         if len(existing_papers) >= _PERSONAL_DIGEST_CAP:
             prune_legacy_static_html(self._output_dir)
-            return read_store.db_path
+            return read_digest_store.db_path
 
         fingerprint = topics_res.config.canonical_fingerprint()
-        last_ts = read_store.get_latest_personal_digest_timestamp(prof.profile_id)
+        last_ts = read_personal_store.get_latest_personal_digest_timestamp(prof.profile_id)
         prof_window = settings.compute_lookback_window(
             now=now,
             days_override=days,
@@ -926,17 +811,18 @@ class HarnessRunner:
         )
         cache = _RunCurationCache(unified_start=prof_window.start, now=now)
         excluded = (
-            read_store.get_published_shared_digest_identity()
-            .union(read_store.get_delivered_personal_digest_identity(prof.profile_id))
+            read_digest_store.get_published_shared_digest_identity()
+            .union(read_personal_store.get_delivered_personal_digest_identity(prof.profile_id))
             .union(
-                read_store.get_profile_seen_identity(
+                read_personal_store.get_profile_seen_identity(
                     profile_id=prof.profile_id,
                     topics_fingerprint=fingerprint,
                 )
             )
         )
-        feedback_items = read_store.list_feedback(prof.profile_id)
-        write_store = self._open_store(read_only=False)
+        feedback_items = read_personal_store.list_feedback(prof.profile_id)
+        write_profile_store = self._open_profile_store(read_only=False)
+        write_personal_store = self._open_personal_store(read_only=False)
         try:
             outcome = self._curate_digest_pass(
                 cache=cache,
@@ -963,7 +849,7 @@ class HarnessRunner:
             TimeoutError,
             ConnectionError,
         ) as exc:
-            write_store.update_profile_curation_status(
+            write_profile_store.update_profile_curation_status(
                 profile_id=prof.profile_id,
                 status="error",
                 error=f"Personal Digest curation failed ({summarize_failure_detail(exc)}).",
@@ -973,7 +859,7 @@ class HarnessRunner:
                 f"Personal Digest curation failed for '{handle}': {summarize_failure_detail(exc)}"
             ) from exc
 
-        write_store.persist_personal_digest_run(
+        write_personal_store.persist_personal_digest_run(
             profile_id=prof.profile_id,
             digest_date=digest_date,
             generated_at=now,
@@ -984,7 +870,7 @@ class HarnessRunner:
             watermark_at=outcome.watermark_at,
         )
         prune_legacy_static_html(self._output_dir)
-        return write_store.db_path
+        return write_personal_store.db_path
 
     def _execute_profile_dry_run(
         self,
@@ -995,8 +881,8 @@ class HarnessRunner:
         now: datetime,
         days: int | None,
     ) -> Path:
-        read_store = self._open_store(read_only=True)
-        prof = read_store.find_profile_by_handle(handle)
+        read_profile_store = self._open_profile_store(read_only=True)
+        prof = read_profile_store.find_profile_by_handle(handle)
         if prof is None:
             msg = f"Profile '{handle}' was not found."
             raise ProfileCliError(msg)
@@ -1006,13 +892,15 @@ class HarnessRunner:
             msg = f"Profile '{handle}' has malformed topics.json: {topics_res.error}"
             raise ProfileCliError(msg)
 
+        read_digest_store = self._open_digest_store(read_only=True)
+        read_personal_store = self._open_personal_store(read_only=True)
         settings = topics_config.settings
         digest_date = now.date()
-        persisted_today_shared = read_store.find_digest(digest_date)
+        persisted_today_shared = read_digest_store.find_digest(digest_date)
         prof_topics = topics_res.config.to_domain_topics()
-        feedback_items = read_store.list_feedback(prof.profile_id)
+        feedback_items = read_personal_store.list_feedback(prof.profile_id)
 
-        last_prof_ts = read_store.get_latest_personal_digest_timestamp(prof.profile_id)
+        last_prof_ts = read_personal_store.get_latest_personal_digest_timestamp(prof.profile_id)
         prof_window = settings.compute_lookback_window(
             now=now,
             days_override=days,
@@ -1029,7 +917,7 @@ class HarnessRunner:
                 alcf_token_resolver=self._alcf_token_resolver,
             )
 
-        last_shared_ts = read_store.get_latest_digest_timestamp()
+        last_shared_ts = read_digest_store.get_latest_digest_timestamp()
         shared_window = settings.compute_lookback_window(
             now=now,
             days_override=days,
@@ -1045,7 +933,7 @@ class HarnessRunner:
         if persisted_today_shared is not None:
             shared_digest = persisted_today_shared
             reused_persisted_shared = True
-            shared_exclusion = read_store.get_published_shared_digest_identity()
+            shared_exclusion = read_digest_store.get_published_shared_digest_identity()
         else:
             assert triage_stage is not None and summarizer_stage is not None
             shared_outcome = self._curate_digest_pass(
@@ -1056,7 +944,7 @@ class HarnessRunner:
                 topics=topics_config.topics,
                 window=shared_window,
                 last_watermark_timestamp=last_shared_ts,
-                excluded_identity=read_store.get_seen_identity(),
+                excluded_identity=read_digest_store.get_seen_identity(),
                 existing_papers=(),
                 max_slots=settings.max_papers_per_digest,
                 selection_mode="shared",
@@ -1073,7 +961,7 @@ class HarnessRunner:
             ephemeral_keys: set[str] = set()
             for entry in shared_digest.papers:
                 ephemeral_keys.update(PaperIdentity.from_paper(entry.paper).keys)
-            shared_exclusion = read_store.get_published_shared_digest_identity().union(
+            shared_exclusion = read_digest_store.get_published_shared_digest_identity().union(
                 PaperIdentity(frozenset(ephemeral_keys))
             )
 
@@ -1082,9 +970,9 @@ class HarnessRunner:
             assert triage_stage is not None and summarizer_stage is not None
             fingerprint = topics_res.config.canonical_fingerprint()
             excluded = shared_exclusion.union(
-                read_store.get_delivered_personal_digest_identity(prof.profile_id)
+                read_personal_store.get_delivered_personal_digest_identity(prof.profile_id)
             ).union(
-                read_store.get_profile_seen_identity(
+                read_personal_store.get_profile_seen_identity(
                     profile_id=prof.profile_id,
                     topics_fingerprint=fingerprint,
                 )
@@ -1134,9 +1022,8 @@ class HarnessRunner:
         if not (1 <= port <= 65535):
             msg = f"Invalid port {port}: must be between 1 and 65535."
             raise ProfileCliError(msg)
-        db_path = self._workspace_dir / "data" / "digests.sqlite3"
-        if db_path.is_file():
-            self._open_store(read_only=False)
+        if self._db_path.is_file():
+            self._open_digest_store(read_only=False)
         prune_legacy_static_html(self._output_dir)
         app = self.create_web_app()
         self._server_runner(app, host, port)
@@ -1154,7 +1041,7 @@ class HarnessRunner:
             else clean_handle
         )
         initial_password = generate_one_time_password()
-        store = self._open_store(read_only=False)
+        store = self._open_profile_store(read_only=False)
         try:
             profile = store.create_profile(
                 handle=clean_handle,
@@ -1168,7 +1055,7 @@ class HarnessRunner:
         return profile, initial_password
 
     def list_profiles(self) -> list[ProfileSummaryItem]:
-        profiles = self._open_store(read_only=True).list_profiles()
+        profiles = self._open_profile_store(read_only=True).list_profiles()
         summaries: list[ProfileSummaryItem] = []
         for profile in profiles:
             topics_res = load_profile_topics_result(self._workspace_dir, profile.handle)
@@ -1183,7 +1070,7 @@ class HarnessRunner:
     def reset_profile_password(self, handle: str) -> tuple[Profile, str]:
         clean_handle = validate_profile_handle(handle)
         new_password = generate_one_time_password()
-        store = self._open_store(read_only=False)
+        store = self._open_profile_store(read_only=False)
         try:
             profile = store.reset_profile_password(
                 handle=clean_handle,
@@ -1196,7 +1083,7 @@ class HarnessRunner:
 
     def set_profile_status(self, handle: str, *, status: ProfileStatus) -> Profile:
         clean_handle = validate_profile_handle(handle)
-        store = self._open_store(read_only=False)
+        store = self._open_profile_store(read_only=False)
         try:
             return store.set_profile_status(handle=clean_handle, status=status)
         except KeyError as exc:
@@ -1205,7 +1092,7 @@ class HarnessRunner:
 
     def delete_profile(self, handle: str) -> None:
         clean_handle = validate_profile_handle(handle)
-        store = self._open_store(read_only=False)
+        store = self._open_profile_store(read_only=False)
         try:
             store.delete_profile(handle=clean_handle)
         except KeyError as exc:
