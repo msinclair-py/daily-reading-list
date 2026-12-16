@@ -123,6 +123,23 @@ class SqlitePersonalDigestStore(_SqliteStoreBase):
 
         return self._read_snapshot(_read, default=PaperIdentity())
 
+    def build_triage_exclusion_identity(
+        self,
+        *,
+        profile_id: str,
+        topics_fingerprint: str,
+        shared_identity: PaperIdentity,
+    ) -> PaperIdentity:
+        """Assemble the 3-way Triage exclusion set (published Shared + delivered Personal + Topic-scoped seen)."""
+        return (
+            shared_identity.union(self.get_delivered_personal_digest_identity(profile_id)).union(
+                self.get_profile_seen_identity(
+                    profile_id=profile_id,
+                    topics_fingerprint=topics_fingerprint,
+                )
+            )
+        )
+
     def get_latest_personal_digest_timestamp(self, profile_id: str) -> datetime | None:
         def _read(conn: sqlite3.Connection, tables: set[str]) -> datetime | None:
             if "personal_digests" not in tables:
@@ -314,71 +331,34 @@ class SqlitePersonalDigestStore(_SqliteStoreBase):
         digest_date_hint: date | None,
     ) -> tuple[DigestPaper, OriginDigestKind, date] | None:
         hint_iso = digest_date_hint.isoformat() if digest_date_hint is not None else None
-        if hint_iso is not None:
-            pers_row = conn.execute(
-                """
-                SELECT digest_date, payload_json
-                FROM personal_digest_papers
-                WHERE profile_id = ? AND paper_id = ? AND digest_date = ?
-                """,
-                (profile_id, paper_id, hint_iso),
+        lookup_sources: tuple[tuple[OriginDigestKind, str, str, tuple[str, ...]], ...] = (
+            ("personal", "personal_digest_papers", "profile_id = ? AND paper_id = ?", (profile_id, paper_id)),
+            ("shared", "digest_papers", "paper_id = ?", (paper_id,)),
+        )
+        for origin_kind, table_name, where_clause, base_params in lookup_sources:
+            if hint_iso is not None:
+                hint_row = conn.execute(
+                    f"SELECT digest_date, payload_json FROM {table_name} "
+                    f"WHERE {where_clause} AND digest_date = ?",
+                    (*base_params, hint_iso),
+                ).fetchone()
+                if hint_row is not None:
+                    return (
+                        DigestPaper.model_validate_json(str(hint_row["payload_json"])),
+                        origin_kind,
+                        date.fromisoformat(str(hint_row["digest_date"])),
+                    )
+            latest_row = conn.execute(
+                f"SELECT digest_date, payload_json FROM {table_name} "
+                f"WHERE {where_clause} ORDER BY digest_date DESC LIMIT 1",
+                base_params,
             ).fetchone()
-            if pers_row is not None:
+            if latest_row is not None:
                 return (
-                    DigestPaper.model_validate_json(str(pers_row["payload_json"])),
-                    "personal",
-                    date.fromisoformat(str(pers_row["digest_date"])),
+                    DigestPaper.model_validate_json(str(latest_row["payload_json"])),
+                    origin_kind,
+                    date.fromisoformat(str(latest_row["digest_date"])),
                 )
-
-        pers_latest = conn.execute(
-            """
-            SELECT digest_date, payload_json
-            FROM personal_digest_papers
-            WHERE profile_id = ? AND paper_id = ?
-            ORDER BY digest_date DESC
-            LIMIT 1
-            """,
-            (profile_id, paper_id),
-        ).fetchone()
-        if pers_latest is not None:
-            return (
-                DigestPaper.model_validate_json(str(pers_latest["payload_json"])),
-                "personal",
-                date.fromisoformat(str(pers_latest["digest_date"])),
-            )
-
-        if hint_iso is not None:
-            shared_row = conn.execute(
-                """
-                SELECT digest_date, payload_json
-                FROM digest_papers
-                WHERE paper_id = ? AND digest_date = ?
-                """,
-                (paper_id, hint_iso),
-            ).fetchone()
-            if shared_row is not None:
-                return (
-                    DigestPaper.model_validate_json(str(shared_row["payload_json"])),
-                    "shared",
-                    date.fromisoformat(str(shared_row["digest_date"])),
-                )
-
-        shared_latest = conn.execute(
-            """
-            SELECT digest_date, payload_json
-            FROM digest_papers
-            WHERE paper_id = ?
-            ORDER BY digest_date DESC
-            LIMIT 1
-            """,
-            (paper_id,),
-        ).fetchone()
-        if shared_latest is not None:
-            return (
-                DigestPaper.model_validate_json(str(shared_latest["payload_json"])),
-                "shared",
-                date.fromisoformat(str(shared_latest["digest_date"])),
-            )
         return None
 
     def set_feedback(

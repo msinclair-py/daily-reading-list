@@ -30,6 +30,7 @@ from daily_reading_list.pdf_cache import PdfCache
 from daily_reading_list.personal_digest_store import SqlitePersonalDigestStore
 from daily_reading_list.profile_store import SESSION_SLIDING_TTL, SqliteProfileStore
 from daily_reading_list.profiles import (
+    ProfileTopic,
     ProfileTopicsConfig,
     ProfileTopicsReadResult,
     format_validation_errors,
@@ -222,18 +223,10 @@ def _load_clonable_shared_topics(workspace_dir: Path) -> list[dict[str, Any]]:
         global_cfg = load_topics_config(topics_file)
     except (OSError, ValidationError, ValueError):
         return []
-    clonable: list[dict[str, Any]] = []
-    for topic in global_cfg.topics:
-        item: dict[str, Any] = {
-            "name": topic.name[:80],
-            "intent": topic.intent[:600],
-            "keywords": list(topic.keywords[:12]),
-            "exclude_keywords": list(topic.exclude_keywords[:12]),
-        }
-        if topic.max_papers is not None:
-            item["max_papers"] = min(3, max(1, topic.max_papers))
-        clonable.append(item)
-    return clonable
+    return [
+        ProfileTopic.from_shared_topic(topic).model_dump(mode="json", exclude_none=True)
+        for topic in global_cfg.topics
+    ]
 
 
 def _drafts_from_config(cfg: ProfileTopicsConfig) -> list[_TopicCardDraft]:
@@ -262,7 +255,7 @@ def _render_profile_topics_html(
     saved_notice: bool = False,
     status_code: int = 200,
 ) -> HTMLResponse:
-    personal_store = _open_personal_store_for_request(runner, writable=False)
+    personal_store = _open_readonly_personal_store(runner)
     feedback_items = personal_store.list_feedback(profile.profile_id)
     shared_topics = _load_clonable_shared_topics(runner.workspace_dir)
     template = get_jinja_env().get_template("profile_topics.html")
@@ -299,29 +292,28 @@ def _render_login_html(
     return HTMLResponse(content=content, status_code=status_code, headers=headers)
 
 
-def _db_path_and_mode(runner: HarnessRunner, *, writable: bool) -> tuple[Path, bool]:
-    db_path = runner.workspace_dir / "data" / "digests.sqlite3"
-    read_only = (not writable) or (not db_path.is_file())
-    return db_path, read_only
+def _db_path(runner: HarnessRunner) -> Path:
+    return runner.workspace_dir / "data" / "digests.sqlite3"
 
 
-def _open_digest_store_for_request(runner: HarnessRunner, *, writable: bool) -> SqliteDigestStore:
-    db_path, read_only = _db_path_and_mode(runner, writable=writable)
-    return SqliteDigestStore(db_path, read_only=read_only)
+def _open_readonly_digest_store(runner: HarnessRunner) -> SqliteDigestStore:
+    return SqliteDigestStore(_db_path(runner), read_only=True)
 
 
-def _open_profile_store_for_request(runner: HarnessRunner, *, writable: bool) -> SqliteProfileStore:
-    db_path, read_only = _db_path_and_mode(runner, writable=writable)
-    return SqliteProfileStore(db_path, read_only=read_only)
+def _open_readonly_profile_store(runner: HarnessRunner) -> SqliteProfileStore:
+    return SqliteProfileStore(_db_path(runner), read_only=True)
 
 
-def _open_personal_store_for_request(
-    runner: HarnessRunner,
-    *,
-    writable: bool,
-) -> SqlitePersonalDigestStore:
-    db_path, read_only = _db_path_and_mode(runner, writable=writable)
-    return SqlitePersonalDigestStore(db_path, read_only=read_only)
+def _open_readonly_personal_store(runner: HarnessRunner) -> SqlitePersonalDigestStore:
+    return SqlitePersonalDigestStore(_db_path(runner), read_only=True)
+
+
+def _open_writable_profile_store(runner: HarnessRunner) -> SqliteProfileStore:
+    return SqliteProfileStore(_db_path(runner), read_only=False)
+
+
+def _open_writable_personal_store(runner: HarnessRunner) -> SqlitePersonalDigestStore:
+    return SqlitePersonalDigestStore(_db_path(runner), read_only=False)
 
 
 def _resolve_authenticated_session(
@@ -331,11 +323,9 @@ def _resolve_authenticated_session(
     raw_cookie = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
     if not raw_cookie:
         return None
-    db_path = runner.workspace_dir / "data" / "digests.sqlite3"
-    if not db_path.is_file():
+    if not _db_path(runner).is_file():
         return None
-    store = SqliteProfileStore(db_path, read_only=False)
-    auth_pair = store.authenticate_session(
+    auth_pair = _open_writable_profile_store(runner).authenticate_session(
         session_token_hash=hash_session_token(raw_cookie),
         now=runner.clock(),
     )
@@ -369,7 +359,7 @@ def _render_edition_response(
     profile = auth_pair[0] if auth_pair is not None else None
     csrf_token = auth_pair[1].csrf_token if auth_pair is not None else None
 
-    digest_store = _open_digest_store_for_request(runner, writable=False)
+    digest_store = _open_readonly_digest_store(runner)
     archive_dates = digest_store.list_digest_dates()
 
     if is_home_route:
@@ -390,7 +380,7 @@ def _render_edition_response(
     topics_result: ProfileTopicsReadResult | None = None
     feedback_items: list[Feedback] = []
     if profile is not None:
-        personal_store = _open_personal_store_for_request(runner, writable=False)
+        personal_store = _open_readonly_personal_store(runner)
         topics_result = load_profile_topics_result(runner.workspace_dir, profile.handle)
         feedback_items = personal_store.list_feedback(profile.profile_id)
         if digest is not None:
@@ -501,7 +491,7 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
                 headers={"Retry-After": str(retry_after)},
             )
 
-        profile_store = _open_profile_store_for_request(runner, writable=False)
+        profile_store = _open_readonly_profile_store(runner)
         profile = profile_store.find_profile_by_handle(raw_handle) if raw_handle else None
         if profile is None or profile.status != "active":
             verify_password(password, _DUMMY_PASSWORD_HASH)
@@ -524,11 +514,7 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
 
         login_throttler.clear_success(client_ip=ip_addr, handle=raw_handle)
         raw_token, token_hash, csrf_token = generate_session_credentials()
-        write_store = SqliteProfileStore(
-            runner.workspace_dir / "data" / "digests.sqlite3",
-            read_only=False,
-        )
-        write_store.create_session(
+        _open_writable_profile_store(runner).create_session(
             profile_id=profile.profile_id,
             session_token_hash=token_hash,
             csrf_token=csrf_token,
@@ -558,11 +544,9 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
         if not _verify_csrf_and_origin(request, session, form_csrf_token=form_csrf):
             return Response(content="CSRF or origin validation failed.", status_code=403)
 
-        write_store = SqliteProfileStore(
-            runner.workspace_dir / "data" / "digests.sqlite3",
-            read_only=False,
+        _open_writable_profile_store(runner).delete_session(
+            session_token_hash=session.session_token_hash
         )
-        write_store.delete_session(session_token_hash=session.session_token_hash)
         request.state.sliding_session_token = None
         redirect = RedirectResponse(url="/", status_code=303)
         redirect.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
@@ -591,11 +575,7 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
                 status_code=422,
             )
         chosen_layout: LayoutPreference = "field_grid" if raw_layout == "field_grid" else "workbench"
-        write_store = SqliteProfileStore(
-            runner.workspace_dir / "data" / "digests.sqlite3",
-            read_only=False,
-        )
-        updated = write_store.update_profile_default_layout(
+        updated = _open_writable_profile_store(runner).update_profile_default_layout(
             profile_id=profile.profile_id,
             default_layout=chosen_layout,
         )
@@ -665,10 +645,9 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
         if action == "reset_empty":
             empty_cfg = ProfileTopicsConfig(topics=[])
             save_profile_topics_config(runner.workspace_dir, profile.handle, empty_cfg)
-            SqliteProfileStore(
-                runner.workspace_dir / "data" / "digests.sqlite3",
-                read_only=False,
-            ).clear_profile_config_curation_error(profile_id=profile.profile_id)
+            _open_writable_profile_store(runner).clear_profile_config_curation_error(
+                profile_id=profile.profile_id
+            )
             return RedirectResponse(url="/profile/topics?saved=1", status_code=303)
 
         editor_mode = _first_form_value(form_data, "editor_mode", "cards").strip()
@@ -761,10 +740,9 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
                 )
 
         save_profile_topics_config(runner.workspace_dir, profile.handle, validated_cfg)
-        SqliteProfileStore(
-            runner.workspace_dir / "data" / "digests.sqlite3",
-            read_only=False,
-        ).clear_profile_config_curation_error(profile_id=profile.profile_id)
+        _open_writable_profile_store(runner).clear_profile_config_curation_error(
+            profile_id=profile.profile_id
+        )
         return RedirectResponse(url="/profile/topics?saved=1", status_code=303)
 
     @app.post("/profile/feedback")
@@ -819,10 +797,7 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
                     )
 
         now = runner.clock()
-        write_store = SqlitePersonalDigestStore(
-            runner.workspace_dir / "data" / "digests.sqlite3",
-            read_only=False,
-        )
+        write_store = _open_writable_personal_store(runner)
         try:
             resolved_sentiment, updated_at = write_store.set_feedback(
                 profile_id=profile.profile_id,

@@ -217,6 +217,27 @@ class ProfileTopic(BaseModel):
             raise ValueError(msg)
         return self
 
+    @classmethod
+    def from_shared_topic(cls, topic: Topic) -> ProfileTopic:
+        """Clamp a global Shared Digest Topic into the per-Profile `ProfileTopic` resource bounds."""
+        include_kws = [kw.strip()[:80] for kw in topic.keywords if kw.strip()][:12]
+        include_lower = {kw.lower() for kw in include_kws}
+        exclude_kws = [
+            kw.strip()[:80]
+            for kw in topic.exclude_keywords
+            if kw.strip() and kw.strip().lower() not in include_lower
+        ][:12]
+        clamped_max = (
+            min(3, max(1, topic.max_papers)) if topic.max_papers is not None else None
+        )
+        return cls(
+            name=topic.name.strip()[:80],
+            intent=topic.intent.strip()[:600],
+            keywords=include_kws,
+            exclude_keywords=exclude_kws,
+            max_papers=clamped_max,
+        )
+
     def to_domain_topic(self) -> Topic:
         return Topic(
             name=self.name,

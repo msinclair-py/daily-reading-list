@@ -277,10 +277,6 @@ class SqliteDigestStore(_SqliteStoreBase):
                 ),
             )
 
-    def clear_run_diagnostic(self) -> None:
-        with self._write_tx() as conn:
-            conn.execute("DELETE FROM run_diagnostics")
-
     def get_run_diagnostic(self) -> DiagnosticFailureBanner | None:
         def _read(conn: sqlite3.Connection, tables: set[str]) -> DiagnosticFailureBanner | None:
             if "run_diagnostics" not in tables:

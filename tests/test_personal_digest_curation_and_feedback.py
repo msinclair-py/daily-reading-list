@@ -38,12 +38,13 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     rss_url = "https://feeds.example.org/biophysics.rss"
+    second_same_host_rss_url = "https://feeds.example.org/structural-biology.rss"
     write_workspace_configs(
         tmp_path,
         settings={
             "max_papers_per_digest": 2,
             "min_relevance_score": 7,
-            "rss_feeds": [rss_url],
+            "rss_feeds": [rss_url, second_same_host_rss_url],
         },
         topics=[
             {
@@ -112,8 +113,8 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
             return httpx.Response(200, text=cryo_feed)
         return httpx.Response(200, text=build_arxiv_atom_feed([]))
 
-    def handle_rss(_req: httpx.Request) -> httpx.Response:
-        rss_fetches.append(rss_url)
+    def handle_rss(req: httpx.Request) -> httpx.Response:
+        rss_fetches.append(str(req.url))
         return httpx.Response(200, text=rss_xml)
 
     def handle_extra(req: httpx.Request) -> httpx.Response:
@@ -220,7 +221,10 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
         env={"OPENAI_API_KEY": "sk-test"},
         http_transport=multi_source_transport(
             arxiv=handle_arxiv,
-            feeds={rss_url: handle_rss},
+            feeds={
+                rss_url: handle_rss,
+                second_same_host_rss_url: handle_rss,
+            },
             extra=handle_extra,
         ),
         model_resolver=model_resolver,
@@ -356,8 +360,8 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
     assert [p.paper.paper_id for p in shared_digest.papers] == ["2612.51001", "2612.51002"]
 
     # Layer 1 cache invariants:
-    # - RSS feed fetched strictly ONCE across Shared Digest + all active Profiles!
-    assert len(rss_fetches) == 1
+    # - Both unnamed same-host RSS feeds fetched strictly ONCE each across Shared Digest + all active Profiles!
+    assert rss_fetches == [rss_url, second_same_host_rss_url]
     # - "lipid bilayer" arXiv query executed strictly ONCE across Shared Digest, @alice, @bob, and @carol!
     lipid_queries = [q for q in arxiv_queries if "lipid bilayer" in q]
     assert len(lipid_queries) == 1
@@ -422,6 +426,19 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
     assert personal_store.find_personal_digest(dis_prof.profile_id, now.date()) is None
     assert store.get_run_diagnostic() is None
 
+    # Latest-date archive permalink (`GET /digests/2026-12-16`) on malformed/errored Profiles must NOT
+    # misclassify as State (a) `zero_topics_onboarding` or State (b) `pending_curation`
+    from tests.support import make_authenticated_client
+
+    for errored_handle in ("malformed_prof", "model_err_prof"):
+        err_client = make_authenticated_client(tmp_path, handle=errored_handle, runner=runner)
+        err_home = err_client.get("/").text
+        assert 'data-personal-state="curation_error_skipped"' in err_home
+        err_permalink = err_client.get("/digests/2026-12-16").text
+        assert 'data-personal-state="historical_uncurated"' in err_permalink
+        assert 'data-personal-state="zero_topics_onboarding"' not in err_permalink
+        assert 'data-personal-state="pending_curation"' not in err_permalink
+
     # Topic-fingerprint seen-cache invalidation vs permanent delivered exclusion:
     # Day 2 for @bob: steady-state rerun without Topic edit skips already-evaluated 51004 & 51005 (0 Triage calls!)
     day2_now = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
@@ -431,7 +448,10 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
         env={"OPENAI_API_KEY": "sk-test"},
         http_transport=multi_source_transport(
             arxiv=handle_arxiv,
-            feeds={rss_url: handle_rss},
+            feeds={
+                rss_url: handle_rss,
+                second_same_host_rss_url: handle_rss,
+            },
             extra=handle_extra,
         ),
         model_resolver=model_resolver,
@@ -467,7 +487,10 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
         env={"OPENAI_API_KEY": "sk-test"},
         http_transport=multi_source_transport(
             arxiv=handle_arxiv,
-            feeds={rss_url: handle_rss},
+            feeds={
+                rss_url: handle_rss,
+                second_same_host_rss_url: handle_rss,
+            },
             extra=handle_extra,
         ),
         model_resolver=model_resolver,

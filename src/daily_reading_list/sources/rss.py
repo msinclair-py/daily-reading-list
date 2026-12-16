@@ -231,7 +231,7 @@ class RssSource:
         entries = (
             self.fetch_parsed_entries()
             if cache is None
-            else cache.resolve_feed(feed_key=self.name, fetcher=self.fetch_parsed_entries)
+            else cache.resolve_feed(feed_key=self._feed.url, fetcher=self.fetch_parsed_entries)
         )
         return self.discover_from_entries(
             entries=entries,

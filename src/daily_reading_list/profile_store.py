@@ -124,18 +124,6 @@ class SqliteProfileStore(_SqliteStoreBase):
 
         return self._read_snapshot(_read, default=None)
 
-    def find_profile_by_id(self, profile_id: str) -> Profile | None:
-        def _read(conn: sqlite3.Connection, tables: set[str]) -> Profile | None:
-            if "profiles" not in tables:
-                return None
-            row = conn.execute(
-                "SELECT * FROM profiles WHERE profile_id = ?",
-                (profile_id,),
-            ).fetchone()
-            return _hydrate_profile(row) if row is not None else None
-
-        return self._read_snapshot(_read, default=None)
-
     def list_profiles(self, *, active_only: bool = False) -> list[Profile]:
         def _read(conn: sqlite3.Connection, tables: set[str]) -> list[Profile]:
             if "profiles" not in tables:

@@ -72,22 +72,6 @@ class ArxivSource:
             ),
         )
 
-    def fetch_topic_candidates(
-        self,
-        *,
-        topic: Topic,
-        window: DateWindow,
-        candidate_limit: int,
-    ) -> list[Paper]:
-        return [
-            paper
-            for paper, _ in self.fetch_topic_candidates_with_timestamps(
-                topic=topic,
-                window=window,
-                candidate_limit=candidate_limit,
-            )
-        ]
-
     def fetch_topic_candidates_with_timestamps(
         self,
         *,

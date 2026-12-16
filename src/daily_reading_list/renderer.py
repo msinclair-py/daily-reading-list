@@ -332,24 +332,24 @@ def _classify_personal_zero_state(
         )
 
     is_latest = latest_date is not None and digest_date == latest_date
-    if is_latest:
-        # Configuration / curation error guard (GET / only)
-        if is_home_route and (
-            (topics_result is not None and not topics_result.is_valid)
-            or profile.last_curation_status in {"config_error", "error"}
-        ):
-            return PersonalZeroStateView(
-                kind="curation_error_skipped",
-                heading="Today's Personal Digest Was Skipped",
-                message=(
-                    "Today's Personal Digest was skipped due to a Personal Topic configuration "
-                    "or curation error. Review your Personal Topics configuration to resume curation."
-                ),
-                is_slim_strip=False,
-                cta_href="/profile/topics",
-                cta_label="Repair Personal Topics",
-            )
+    has_curation_error = (
+        (topics_result is not None and not topics_result.is_valid)
+        or profile.last_curation_status in {"config_error", "error"}
+    )
+    if is_latest and has_curation_error and is_home_route:
+        return PersonalZeroStateView(
+            kind="curation_error_skipped",
+            heading="Today's Personal Digest Was Skipped",
+            message=(
+                "Today's Personal Digest was skipped due to a Personal Topic configuration "
+                "or curation error. Review your Personal Topics configuration to resume curation."
+            ),
+            is_slim_strip=False,
+            cta_href="/profile/topics",
+            cta_label="Repair Personal Topics",
+        )
 
+    if is_latest and not has_curation_error:
         topic_count = (
             len(topics_result.config.topics)
             if (topics_result is not None and topics_result.config is not None)
@@ -370,7 +370,7 @@ def _classify_personal_zero_state(
                 cta_label="Configure Personal Topics",
             )
 
-        # State (b) — Pending scheduled curation (1..8 valid Topics)
+        # State (b) — Pending scheduled curation (1..8 valid Topics, no active curation error)
         noun = "Personal Topic" if topic_count == 1 else "Personal Topics"
         return PersonalZeroStateView(
             kind="pending_curation",
