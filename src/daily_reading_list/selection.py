@@ -41,14 +41,15 @@ class _UnrepresentedTopicChoice:
         return (self.candidate.rank_key(), self.topic_order)
 
 
-def select_digest_papers(
+def _select_with_policy(
     *,
     qualified: Sequence[SelectedPaper],
     topics: Sequence[Topic],
     limit: int,
-    existing_digest_papers: Sequence[DigestPaper] = (),
+    existing_digest_papers: Sequence[DigestPaper],
+    top_guarantee_slots: int,
+    enforce_caps_globally: bool,
 ) -> list[SelectedPaper]:
-    """Select up to limit Papers via Global Top-3 guarantee, Cross-Topic round-robin, and score fill."""
     if not qualified or limit <= 0:
         return []
 
@@ -67,6 +68,16 @@ def select_digest_papers(
             if matched.name in candidates_by_topic:
                 candidates_by_topic[matched.name].append(item)
 
+    def _topic_under_cap(topic: Topic) -> bool:
+        return topic.max_papers is None or topic_counts.get(topic.name, 0) < topic.max_papers
+
+    def _is_eligible(candidate: SelectedPaper) -> bool:
+        if candidate.paper.paper_id in selected_ids:
+            return False
+        if not enforce_caps_globally:
+            return True
+        return all(_topic_under_cap(matched) for matched in candidate.matched_topics)
+
     def _add_paper(item: SelectedPaper) -> None:
         selected.append(item)
         selected_ids.add(item.paper.paper_id)
@@ -77,21 +88,17 @@ def select_digest_papers(
         for candidate in ordered_candidates:
             if len(selected) >= target_total:
                 break
-            if candidate.paper.paper_id not in selected_ids:
+            if _is_eligible(candidate):
                 _add_paper(candidate)
-
-    def _topic_under_cap(topic: Topic) -> bool:
-        return topic.max_papers is None or topic_counts.get(topic.name, 0) < topic.max_papers
 
     def _next_for_topic(topic_name: str) -> SelectedPaper | None:
         for candidate in candidates_by_topic.get(topic_name, ()):
-            if candidate.paper.paper_id not in selected_ids:
+            if _is_eligible(candidate):
                 return candidate
         return None
 
-    # 1. Guarantee Global Top 3 highest-scoring qualifying Papers overall across the dated Digest.
-    remaining_global_top_slots = max(0, min(3 - len(existing_digest_papers), limit))
-    _fill_by_rank(remaining_global_top_slots)
+    # 1. Guarantee top highest-scoring qualifying Paper(s) up to top_guarantee_slots.
+    _fill_by_rank(top_guarantee_slots)
 
     # 2a. Prioritize unrepresented Topics (zero selected Papers so far), honoring per-Topic caps.
     while len(selected) < limit:
@@ -107,18 +114,15 @@ def select_digest_papers(
         winner = min(choices, key=_UnrepresentedTopicChoice.sort_key)
         _add_paper(winner.candidate)
 
-    # 2b. Allocate remaining capacity round-robin across eligible Topics, ordered by current
-    # representation count (so Topics below Global Top-3 winners catch up without double-picking
-    # ahead of equally represented Topics) and best remaining candidate score.
+    # 2b. Allocate remaining capacity round-robin across eligible under-cap Topics, ordered by
+    # current representation count and best remaining candidate score.
     def _ring_order_key(indexed_topic: tuple[int, Topic]) -> tuple[int, tuple[int, int, str], int]:
         idx, topic = indexed_topic
         best_next = _next_for_topic(topic.name)
         best_rank = best_next.rank_key() if best_next is not None else _MAX_RANK_SENTINEL
         return (topic_counts.get(topic.name, 0), best_rank, idx)
 
-    round_robin_ring = [
-        topic for _, topic in sorted(enumerate(topics), key=_ring_order_key)
-    ]
+    round_robin_ring = [topic for _, topic in sorted(enumerate(topics), key=_ring_order_key)]
     while len(selected) < limit:
         progressed = False
         for topic in round_robin_ring:
@@ -139,3 +143,41 @@ def select_digest_papers(
 
     selected.sort(key=SelectedPaper.rank_key)
     return selected
+
+
+def select_digest_papers(
+    *,
+    qualified: Sequence[SelectedPaper],
+    topics: Sequence[Topic],
+    limit: int,
+    existing_digest_papers: Sequence[DigestPaper] = (),
+) -> list[SelectedPaper]:
+    """Select up to limit Papers via Global Top-3 guarantee, Cross-Topic round-robin, and score fill."""
+    top_slots = max(0, min(3 - len(existing_digest_papers), limit))
+    return _select_with_policy(
+        qualified=qualified,
+        topics=topics,
+        limit=limit,
+        existing_digest_papers=existing_digest_papers,
+        top_guarantee_slots=top_slots,
+        enforce_caps_globally=False,
+    )
+
+
+def select_personal_digest_papers(
+    *,
+    qualified: Sequence[SelectedPaper],
+    topics: Sequence[Topic],
+    limit: int,
+    existing_digest_papers: Sequence[DigestPaper] = (),
+) -> list[SelectedPaper]:
+    """Select up to limit (0..3) Personal Digest Papers enforcing topic.max_papers across all steps."""
+    top_slots = 1 if (not existing_digest_papers and limit >= 1) else 0
+    return _select_with_policy(
+        qualified=qualified,
+        topics=topics,
+        limit=limit,
+        existing_digest_papers=existing_digest_papers,
+        top_guarantee_slots=top_slots,
+        enforce_caps_globally=True,
+    )

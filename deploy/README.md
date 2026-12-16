@@ -1,6 +1,6 @@
 # AWS Lightsail Deployment Guide
 
-Deploys Daily Reading List onto an Ubuntu 24.04 LTS AWS Lightsail instance with **Caddy** (automatic Let's Encrypt HTTPS + optional Basic Auth) serving the static `output/` Digest site and a **`systemd` timer** running daily curation at `07:00` local time.
+Deploys Daily Reading List onto an Ubuntu 24.04 LTS AWS Lightsail instance with **Caddy** (automatic Let's Encrypt HTTPS + static `/pdfs/*` delivery + reverse proxy to `127.0.0.1:8000`), a persistent **`daily-reading-list-web.service`** FastAPI reader process, and a **`systemd` timer** (`daily-reading-list.timer`) running daily **Shared Digest** and **Personal Digest** curation at `07:00` local time.
 
 ## 1. Provision AWS Lightsail
 
@@ -28,7 +28,7 @@ uv tool install alcf-tokens
 
 ## 3. Clone & Lock Dependencies
 
-Place the checkout at `/srv/daily-reading-list` so `caddy` can read `/srv/daily-reading-list/output` while `/srv/daily-reading-list/data` (`digests.sqlite3`) stays restricted to `ubuntu`:
+Place the checkout at `/srv/daily-reading-list` so `caddy` can serve cached open-access PDFs under `/srv/daily-reading-list/output/pdfs/` while `/srv/daily-reading-list/data/` (`digests.sqlite3` and owner-only `0700` `data/profiles/<handle>/topics.json`) stays restricted to `ubuntu`:
 
 ```bash
 sudo mkdir -p /srv/daily-reading-list
@@ -37,9 +37,9 @@ git clone https://github.com/msinclair-py/daily-reading-list.git /srv/daily-read
 cd /srv/daily-reading-list
 
 uv sync --locked --no-dev
-mkdir -p /srv/daily-reading-list/data /srv/daily-reading-list/output
+mkdir -p /srv/daily-reading-list/data /srv/daily-reading-list/output/pdfs
 chmod 700 /srv/daily-reading-list/data
-chmod 755 /srv/daily-reading-list /srv/daily-reading-list/output
+chmod 755 /srv/daily-reading-list /srv/daily-reading-list/output /srv/daily-reading-list/output/pdfs
 ```
 
 ## 4. Configure Environment & ALCF Globus Auth
@@ -58,7 +58,7 @@ chmod 755 /srv/daily-reading-list /srv/daily-reading-list/output
    ```
    Tokens cache under `/home/ubuntu/.globus/` and auto-refresh every 48 hours. Re-run `alcf-tokens login inference` over SSH approximately once every 30 days when the Globus refresh grant expires (if `DAILY_READING_LIST_ALERT_WEBHOOK_URL` is configured, you will receive an alert automatically).
 
-## 5. Smoke-Test & Publish Initial Digest
+## 5. Smoke-Test, Publish Initial Digest, & Provision Invite-Only Profiles
 
 ```bash
 set -a && source /etc/daily-reading-list/daily-reading-list.env && set +a
@@ -66,26 +66,36 @@ uv run --no-dev --frozen --directory /srv/daily-reading-list daily-reading-list 
 uv run --no-dev --frozen --directory /srv/daily-reading-list daily-reading-list run
 ```
 
-## 6. Enable Caddy & Daily `systemd` Timer
+Provision invite-only reader **Profiles** over SSH (passwords are generated once on stdout and hashed with `scrypt` in SQLite):
 
-1. Install `/etc/caddy/Caddyfile` (replace `reading.example.com` with your domain, and optionally uncomment `basic_auth` using a hash from `caddy hash-password`):
+```bash
+uv run --no-dev --frozen --directory /srv/daily-reading-list daily-reading-list profile create alice --display-name "Alice"
+uv run --no-dev --frozen --directory /srv/daily-reading-list daily-reading-list profile list
+```
+
+## 6. Enable FastAPI Web Service, Caddy, & Daily `systemd` Timer
+
+1. Install and start `daily-reading-list-web.service` (`daily-reading-list serve --host 127.0.0.1 --port 8000`) plus `daily-reading-list.service` + `daily-reading-list.timer`:
+   ```bash
+   sudo cp /srv/daily-reading-list/deploy/daily-reading-list-web.service /etc/systemd/system/
+   sudo cp /srv/daily-reading-list/deploy/daily-reading-list.service /etc/systemd/system/
+   sudo cp /srv/daily-reading-list/deploy/daily-reading-list.timer /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now daily-reading-list-web.service
+   sudo systemctl enable --now daily-reading-list.timer
+   systemctl list-timers daily-reading-list.timer
+   ```
+2. Install `/etc/caddy/Caddyfile` (replace `reading.example.com` with your domain or export `READING_LIST_DOMAIN`):
    ```bash
    sudo cp /srv/daily-reading-list/deploy/Caddyfile /etc/caddy/Caddyfile
    sudo nano /etc/caddy/Caddyfile
    sudo caddy validate --config /etc/caddy/Caddyfile
    sudo systemctl reload caddy
    ```
-2. Install and enable `daily-reading-list.service` + `daily-reading-list.timer`:
-   ```bash
-   sudo cp /srv/daily-reading-list/deploy/daily-reading-list.service /etc/systemd/system/
-   sudo cp /srv/daily-reading-list/deploy/daily-reading-list.timer /etc/systemd/system/
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now daily-reading-list.timer
-   systemctl list-timers daily-reading-list.timer
-   ```
 
-Inspect run logs at any time with:
+Inspect web and curation logs at any time with:
 
 ```bash
+journalctl -u daily-reading-list-web.service -n 100 --no-pager
 journalctl -u daily-reading-list.service -n 100 --no-pager
 ```

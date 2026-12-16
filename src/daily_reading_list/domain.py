@@ -11,6 +11,21 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 ABSTRACT_ONLY_BASIS: Final = "Abstract Only"
 FULL_TEXT_BASIS: Final = "Full Text"
 SynthesisBasis = Literal["Full Text", "Abstract Only"]
+LayoutPreference = Literal["workbench", "field_grid"]
+ProfileStatus = Literal["active", "disabled"]
+ProfileCurationStatus = Literal["ok", "degraded", "skipped_empty_topics", "config_error", "error"]
+FeedbackSentiment = Literal["up", "down"]
+OriginDigestKind = Literal["personal", "shared"]
+
+
+@dataclass(frozen=True)
+class DiagnosticFailureBanner:
+    """Active scheduled run diagnostic failure state surfaced to signed-in Profiles (and sanitized to public)."""
+
+    failed_at: datetime
+    heading: str
+    summary: str
+    remediation: str
 
 
 @dataclass(frozen=True)
@@ -257,3 +272,79 @@ class Digest(BaseModel):
     generated_at: datetime
     papers: list[DigestPaper]
     warnings: list[str] = Field(default_factory=list)
+
+
+class PersonalDigest(BaseModel):
+    """A Profile-specific dated Digest of up to 3 Papers not featured in the Shared Digest."""
+
+    model_config = ConfigDict(frozen=True)
+
+    profile_id: str
+    digest_date: date
+    generated_at: datetime
+    papers: list[DigestPaper]
+    warnings: list[str] = Field(default_factory=list)
+    topics_fingerprint: str
+    watermark_at: datetime | None = None
+
+
+class Profile(BaseModel):
+    """An invite-only reader identity pairing credentials with Topics, Feedback, and preferences."""
+
+    model_config = ConfigDict(frozen=True)
+
+    profile_id: str
+    handle: str
+    display_name: str
+    password_hash: str
+    status: ProfileStatus = "active"
+    default_layout: LayoutPreference = "workbench"
+    created_at: datetime
+    last_login_at: datetime | None = None
+    last_curation_status: ProfileCurationStatus | None = None
+    last_curation_error: str | None = None
+    last_curated_at: datetime | None = None
+
+
+class ProfileSession(BaseModel):
+    """A revocable browser bearer session authenticated to an active Profile."""
+
+    model_config = ConfigDict(frozen=True)
+
+    session_token_hash: str
+    profile_id: str
+    csrf_token: str
+    created_at: datetime
+    expires_at: datetime
+    last_seen_at: datetime
+
+
+class FeedbackPaperSnapshot(BaseModel):
+    """Server-resolved Paper metadata persisted with a Profile's Feedback judgment."""
+
+    model_config = ConfigDict(frozen=True)
+
+    paper_id: str
+    title: str
+    authors: list[str]
+    published_date: date
+    source: str
+    abstract: str
+    brief_takeaway: str
+    origin_digest_kind: OriginDigestKind
+    origin_digest_date: date
+    origin_matched_topics: list[str]
+
+
+class Feedback(BaseModel):
+    """A Profile's reversible thumbs-up or thumbs-down judgment on a curated Paper."""
+
+    model_config = ConfigDict(frozen=True)
+
+    profile_id: str
+    paper_id: str
+    sentiment: FeedbackSentiment
+    identity_keys: list[str]
+    snapshot: FeedbackPaperSnapshot
+    created_at: datetime
+    updated_at: datetime

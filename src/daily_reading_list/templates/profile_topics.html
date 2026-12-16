@@ -1,0 +1,699 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Personal Topics &amp; Feedback (@{{ profile.handle }}) &mdash; Daily Reading List</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #F1E9DD;
+      color: #251B15;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    }
+    button, input, textarea, select { font: inherit; }
+    [hidden] { display: none !important; }
+    .top-bar {
+      background: #281F1A;
+      color: #F3EAD9;
+      padding: 0.95rem 1.5rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+    }
+    .top-brand {
+      display: flex;
+      align-items: baseline;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+    }
+    .top-brand a {
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.2rem;
+      font-weight: 700;
+      color: #FFF9F0;
+      text-decoration: none;
+    }
+    .top-handle {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.8rem;
+      color: #7EA882;
+    }
+    .top-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.55rem;
+    }
+    .nav-btn {
+      border: 1px solid #5B493D;
+      background: #382C25;
+      color: #F3EAD9;
+      text-decoration: none;
+      font-size: 0.8rem;
+      font-weight: 700;
+      padding: 0.38rem 0.8rem;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .nav-btn:hover { border-color: #7EA882; }
+
+    .page-wrap {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 1.85rem 1.35rem 5rem;
+    }
+    .page-head {
+      margin-bottom: 1.35rem;
+      padding-bottom: 1rem;
+      border-bottom: 1px solid #D5C5B0;
+    }
+    .page-head h1 {
+      margin: 0 0 0.3rem;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.75rem;
+    }
+    .page-head p {
+      margin: 0;
+      color: #6A5749;
+      font-size: 0.92rem;
+      line-height: 1.5;
+    }
+
+    .banner {
+      border-radius: 10px;
+      padding: 0.9rem 1.1rem;
+      margin-bottom: 1.15rem;
+      font-size: 0.89rem;
+      line-height: 1.5;
+    }
+    .banner-error {
+      background: #FDF0EC;
+      border: 1.5px solid #C85A38;
+      color: #5E2110;
+    }
+    .banner-warn {
+      background: #F6ECDA;
+      border: 1.5px solid #CFA86B;
+      color: #5F4215;
+    }
+    .banner-ok {
+      background: #E2ECE1;
+      border: 1px solid #7EA882;
+      color: #26452E;
+    }
+    .banner ul {
+      margin: 0.4rem 0 0;
+      padding-left: 1.2rem;
+    }
+
+    .toolbar-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.8rem;
+      margin-bottom: 1.15rem;
+    }
+    .mode-switch {
+      display: inline-flex;
+      background: #E4D8C5;
+      border: 1px solid #CBB89E;
+      border-radius: 9px;
+      padding: 0.22rem;
+      gap: 0.2rem;
+    }
+    .mode-btn {
+      border: none;
+      background: transparent;
+      color: #6A5749;
+      font-size: 0.82rem;
+      font-weight: 700;
+      padding: 0.38rem 0.85rem;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .mode-btn.is-active {
+      background: #BF5630;
+      color: #FFFDF9;
+    }
+    .clone-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.45rem;
+    }
+    .clone-select {
+      border: 1px solid #CBB9A3;
+      background: #FFFDF9;
+      color: #251B15;
+      border-radius: 7px;
+      padding: 0.4rem 0.65rem;
+      font-size: 0.83rem;
+    }
+    .secondary-btn {
+      border: 1px solid #BFA88B;
+      background: #FFFDF9;
+      color: #251B15;
+      border-radius: 7px;
+      padding: 0.42rem 0.82rem;
+      font-size: 0.82rem;
+      font-weight: 700;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .secondary-btn:hover { border-color: #BF5630; color: #BF5630; }
+    .primary-btn {
+      border: none;
+      background: #281F1A;
+      color: #F3EAD9;
+      border-radius: 8px;
+      padding: 0.62rem 1.25rem;
+      font-size: 0.9rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .primary-btn:hover { background: #382C25; }
+
+    .topic-cards-list {
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+      margin-bottom: 1.15rem;
+    }
+    .topic-editor-card {
+      background: #FFFDF9;
+      border: 1px solid #D5C5B0;
+      border-left: 4px solid #385B43;
+      border-radius: 11px;
+      padding: 1.15rem 1.25rem;
+    }
+    .topic-card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 0.75rem;
+    }
+    .topic-card-num {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.77rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: #385B43;
+    }
+    .field-grid {
+      display: grid;
+      grid-template-columns: 1fr 160px;
+      gap: 0.85rem;
+      margin-bottom: 0.75rem;
+    }
+    @media (max-width: 640px) {
+      .field-grid { grid-template-columns: 1fr; }
+    }
+    .field-block { margin-bottom: 0.75rem; }
+    .field-block:last-child { margin-bottom: 0; }
+    .field-block label, .field-grid label {
+      display: block;
+      font-size: 0.78rem;
+      font-weight: 700;
+      margin-bottom: 0.28rem;
+      color: #251B15;
+    }
+    .field-hint {
+      font-weight: 400;
+      color: #6A5749;
+      font-size: 0.74rem;
+    }
+    input[type="text"],
+    input[type="number"],
+    textarea {
+      width: 100%;
+      border: 1px solid #CBB9A3;
+      background: #FCF9F3;
+      color: #251B15;
+      border-radius: 7px;
+      padding: 0.5rem 0.68rem;
+      font-size: 0.88rem;
+    }
+    textarea.raw-json-area {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.84rem;
+      min-height: 300px;
+      line-height: 1.48;
+    }
+    .empty-topics-hint {
+      background: #FCF9F3;
+      border: 1px dashed #CBB9A3;
+      border-radius: 10px;
+      padding: 1.4rem;
+      text-align: center;
+      color: #6A5749;
+      font-size: 0.9rem;
+    }
+
+    /* Collapsible Recorded Feedback History */
+    details.recorded-feedback-section {
+      margin-top: 2.2rem;
+      background: #FFFDF9;
+      border: 1px solid #D5C5B0;
+      border-radius: 11px;
+      padding: 0.95rem 1.2rem;
+    }
+    details.recorded-feedback-section > summary {
+      cursor: pointer;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.18rem;
+      font-weight: 700;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .feedback-history-list {
+      margin-top: 0.95rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+    .feedback-history-item {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.7rem 0.85rem;
+      background: #F6EBDC;
+      border: 1px solid #DFCEB9;
+      border-radius: 8px;
+    }
+    .fb-pill-up, .fb-pill-down {
+      display: inline-block;
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 0.14rem 0.52rem;
+      border-radius: 999px;
+      margin-right: 0.4rem;
+    }
+    .fb-pill-up { background: #3F644A; color: #FFFDF9; }
+    .fb-pill-down { background: #9E4325; color: #FFFDF9; }
+    .fb-origin-link {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.76rem;
+      color: #BF5630;
+      text-decoration: none;
+      font-weight: 700;
+    }
+  </style>
+</head>
+<body data-csrf-token="{{ csrf_token }}">
+  <header class="top-bar">
+    <div class="top-brand">
+      <a href="/">&larr; Daily Reading List</a>
+      <span class="top-handle">{{ profile.display_name }} (@{{ profile.handle }})</span>
+    </div>
+    <div class="top-actions">
+      <a class="nav-btn" href="/profile/topics.json">Download topics.json</a>
+      <form method="post" action="/logout" style="margin:0;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="nav-btn">Sign Out</button>
+      </form>
+    </div>
+  </header>
+
+  <main class="page-wrap">
+    <div class="page-head">
+      <h1>Personal Topics &amp; Feedback</h1>
+      <p>Configure 0&ndash;8 Personal Topics (up to 3 daily Personal Digest slots total, taking effect on the next scheduled curation run). Leaving 0 Topics pauses Personal Digest curation while keeping Shared Digest browsing and Feedback active.</p>
+    </div>
+
+    {% if saved_notice %}
+    <div class="banner banner-ok" role="status">
+      <strong>Personal Topics Saved</strong> &mdash; Changes were written atomically and take effect on the next scheduled Personal Digest curation run.
+    </div>
+    {% endif %}
+
+    {% if profile.last_curation_error %}
+    <div class="banner banner-error" role="alert" data-profile-curation-error>
+      <strong>Last Personal Digest Run Issue:</strong> {{ profile.last_curation_error }}
+    </div>
+    {% endif %}
+
+    {% if recovery_error %}
+    <div class="banner banner-warn" role="alert" data-recovery-banner>
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.75rem;">
+        <div>
+          <strong>Malformed Topic JSON Recovery</strong> &mdash; Your on-disk <code>topics.json</code> file could not be parsed ({{ recovery_error }}). Repair the raw JSON below and save, or reset to an empty Topic list.
+        </div>
+        <form method="post" action="/profile/topics" style="margin:0;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="action" value="reset_empty">
+          <button type="submit" class="secondary-btn">Reset to Empty (0 Topics)</button>
+        </form>
+      </div>
+    </div>
+    {% endif %}
+
+    {% if validation_errors %}
+    <div class="banner banner-error" role="alert" data-validation-errors>
+      <strong>Unable to Save Personal Topics</strong> &mdash; Your unsaved edits are preserved below; on-disk configuration was not modified:
+      <ul>
+        {% for err in validation_errors %}
+        <li>{{ err }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+
+    <div class="toolbar-row">
+      <div class="mode-switch" role="tablist" aria-label="Topic Editor Mode">
+        <button type="button"
+                class="mode-btn {{ 'is-active' if editor_mode == 'cards' else '' }}"
+                data-mode-btn="cards">Structured Cards</button>
+        <button type="button"
+                class="mode-btn {{ 'is-active' if editor_mode == 'raw' else '' }}"
+                data-mode-btn="raw">Edit Raw JSON</button>
+      </div>
+
+      <div class="clone-bar" aria-label="Clone from Shared Topics">
+        <label for="shared-topic-picker" style="font-size:0.8rem;font-weight:700;color:#6A5749;">Clone from Shared Topics:</label>
+        <select id="shared-topic-picker" class="clone-select">
+          {% if shared_topics %}
+            {% for st in shared_topics %}
+            <option value="{{ loop.index0 }}">{{ st.name }}</option>
+            {% endfor %}
+          {% else %}
+            <option value="">No Shared Topics available</option>
+          {% endif %}
+        </select>
+        <button type="button" class="secondary-btn" id="clone-shared-btn" {% if not shared_topics %}disabled{% endif %}>+ Clone Topic</button>
+        <button type="button" class="secondary-btn" id="add-blank-topic-btn">+ New Topic</button>
+      </div>
+    </div>
+
+    <form method="post" action="/profile/topics" id="topics-editor-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="editor_mode" id="editor-mode-input" value="{{ editor_mode }}">
+
+      <!-- Mode 1: Structured Topic Cards -->
+      <section id="cards-editor-pane" {% if editor_mode != 'cards' %}hidden{% endif %}>
+        <div class="topic-cards-list" id="topic-cards-container">
+          {% for card in card_drafts %}
+          <div class="topic-editor-card" data-topic-card>
+            <div class="topic-card-head">
+              <span class="topic-card-num">Personal Topic #<span data-card-index>{{ loop.index }}</span></span>
+              <button type="button" class="secondary-btn" data-remove-card>Remove</button>
+            </div>
+            <div class="field-grid">
+              <div>
+                <label>Topic Name <span class="field-hint">(1&ndash;80 chars, unique)</span></label>
+                <input type="text" name="topic_name" value="{{ card.name }}" maxlength="80">
+              </div>
+              <div>
+                <label>Max Papers <span class="field-hint">(optional 1&ndash;3)</span></label>
+                <input type="text" name="topic_max_papers" value="{{ card.max_papers }}" placeholder="1-3">
+              </div>
+            </div>
+            <div class="field-block">
+              <label>Natural-Language Intent <span class="field-hint">(1&ndash;600 chars)</span></label>
+              <textarea name="topic_intent" rows="2" maxlength="600">{{ card.intent }}</textarea>
+            </div>
+            <div class="field-block">
+              <label>Search Keywords <span class="field-hint">(1&ndash;12 comma- or newline-separated phrases)</span></label>
+              <input type="text" name="topic_keywords" value="{{ card.keywords }}">
+            </div>
+            <div class="field-block">
+              <label>Exclude Keywords <span class="field-hint">(0&ndash;12 comma- or newline-separated phrases)</span></label>
+              <input type="text" name="topic_exclude_keywords" value="{{ card.exclude_keywords }}">
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+        <div class="empty-topics-hint" id="empty-cards-hint" {% if card_drafts %}hidden{% endif %}>
+          0 Personal Topics configured (Personal Digest curation paused). Add a Topic or clone one from Shared Topics above, then click Save.
+        </div>
+      </section>
+
+      <!-- Mode 2: Synchronized Raw JSON -->
+      <section id="raw-editor-pane" {% if editor_mode != 'raw' %}hidden{% endif %}>
+        <div class="field-block">
+          <label for="raw-json-textarea">Raw Profile <code>topics.json</code> (strictly <code>{"topics": [...]}</code>, 0&ndash;8 Topics)</label>
+          <textarea id="raw-json-textarea" name="raw_json" class="raw-json-area">{{ raw_json_text }}</textarea>
+        </div>
+      </section>
+
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.8rem;margin-top:1.25rem;">
+        <button type="submit" class="primary-btn">Save Personal Topics</button>
+        <span style="font-size:0.81rem;color:#6A5749;" id="sync-status-note"></span>
+      </div>
+    </form>
+
+    <!-- Collapsible Recorded Feedback History -->
+    <details class="recorded-feedback-section" {% if feedback_items %}open{% endif %}>
+      <summary>
+        <span>Recorded Feedback (<span id="fb-history-count">{{ feedback_items|length }}</span>)</span>
+        <span style="font-family:-apple-system,sans-serif;font-size:0.8rem;font-weight:600;color:#6A5749;">Most recent first &middot; Click to expand/collapse</span>
+      </summary>
+      <div class="feedback-history-list" id="feedback-history-list">
+        {% if feedback_items %}
+          {% for fb in feedback_items %}
+          <div class="feedback-history-item" data-fb-row data-paper-id="{{ fb.paper_id }}" data-sentiment="{{ fb.sentiment }}">
+            <div style="min-width:0;flex:1;">
+              <div>
+                <span class="{{ 'fb-pill-up' if fb.sentiment == 'up' else 'fb-pill-down' }}" data-fb-badge>
+                  {{ 'Thumbs Up' if fb.sentiment == 'up' else 'Thumbs Down' }}
+                </span>
+                <a class="fb-origin-link" href="/digests/{{ fb.snapshot.origin_digest_date.isoformat() }}">
+                  {{ fb.snapshot.origin_digest_date.isoformat() }} ({{ 'Personal Digest' if fb.snapshot.origin_digest_kind == 'personal' else 'Shared Digest' }})
+                </a>
+              </div>
+              <div style="font-weight:700;margin-top:0.25rem;font-family:'Iowan Old Style',Palatino,Georgia,serif;">
+                {{ fb.snapshot.title }}
+              </div>
+            </div>
+            <div style="display:flex;gap:0.4rem;">
+              <button type="button"
+                      class="secondary-btn"
+                      data-fb-history-action="flip"
+                      data-paper-id="{{ fb.paper_id }}"
+                      data-digest-date="{{ fb.snapshot.origin_digest_date.isoformat() }}">
+                Flip to {{ 'Down' if fb.sentiment == 'up' else 'Up' }}
+              </button>
+              <button type="button"
+                      class="secondary-btn"
+                      data-fb-history-action="clear"
+                      data-paper-id="{{ fb.paper_id }}"
+                      data-digest-date="{{ fb.snapshot.origin_digest_date.isoformat() }}">
+                Clear
+              </button>
+            </div>
+          </div>
+          {% endfor %}
+        {% else %}
+          <p style="margin:0.25rem 0;color:#6A5749;font-size:0.88rem;">No Feedback judgments recorded yet. Flip any Paper card in a Shared or Personal Digest to record Feedback on its Brief.</p>
+        {% endif %}
+      </div>
+    </details>
+  </main>
+
+  <script id="shared-topics-data" type="application/json">{{ shared_topics_json | safe }}</script>
+  <script>
+    (function () {
+      var csrfToken = document.body.getAttribute("data-csrf-token") || "";
+      var sharedDataEl = document.getElementById("shared-topics-data");
+      var sharedTopics = [];
+      if (sharedDataEl && sharedDataEl.textContent) {
+        try { sharedTopics = JSON.parse(sharedDataEl.textContent); } catch (_e) {}
+      }
+
+      var modeInput = document.getElementById("editor-mode-input");
+      var cardsPane = document.getElementById("cards-editor-pane");
+      var rawPane = document.getElementById("raw-editor-pane");
+      var cardsContainer = document.getElementById("topic-cards-container");
+      var emptyHint = document.getElementById("empty-cards-hint");
+      var rawTextarea = document.getElementById("raw-json-textarea");
+      var syncNote = document.getElementById("sync-status-note");
+
+      function splitKeywords(text) {
+        return String(text || "")
+          .split(/[,\n]+/)
+          .map(function (s) { return s.trim(); })
+          .filter(Boolean);
+      }
+
+      function serializeCardsToObj() {
+        var cardEls = cardsContainer.querySelectorAll("[data-topic-card]");
+        var topics = [];
+        Array.prototype.forEach.call(cardEls, function (el) {
+          var name = (el.querySelector("[name='topic_name']").value || "").trim();
+          var intent = (el.querySelector("[name='topic_intent']").value || "").trim();
+          var kws = splitKeywords(el.querySelector("[name='topic_keywords']").value);
+          var excl = splitKeywords(el.querySelector("[name='topic_exclude_keywords']").value);
+          var maxRaw = (el.querySelector("[name='topic_max_papers']").value || "").trim();
+          var obj = { name: name, intent: intent, keywords: kws, exclude_keywords: excl };
+          if (maxRaw !== "") {
+            var parsed = Number(maxRaw);
+            obj.max_papers = Number.isNaN(parsed) ? maxRaw : parsed;
+          }
+          topics.push(obj);
+        });
+        return { topics: topics };
+      }
+
+      function escAttr(val) {
+        return String(val == null ? "" : val)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function buildCardElement(topicObj) {
+        var wrapper = document.createElement("div");
+        wrapper.className = "topic-editor-card";
+        wrapper.setAttribute("data-topic-card", "");
+        var kws = Array.isArray(topicObj.keywords) ? topicObj.keywords.join(", ") : "";
+        var excl = Array.isArray(topicObj.exclude_keywords) ? topicObj.exclude_keywords.join(", ") : "";
+        var maxP = topicObj.max_papers != null ? String(topicObj.max_papers) : "";
+        wrapper.innerHTML =
+          '<div class="topic-card-head">' +
+            '<span class="topic-card-num">Personal Topic #<span data-card-index></span></span>' +
+            '<button type="button" class="secondary-btn" data-remove-card>Remove</button>' +
+          '</div>' +
+          '<div class="field-grid">' +
+            '<div><label>Topic Name <span class="field-hint">(1\u201380 chars, unique)</span></label>' +
+            '<input type="text" name="topic_name" value="' + escAttr(topicObj.name || "") + '" maxlength="80"></div>' +
+            '<div><label>Max Papers <span class="field-hint">(optional 1\u20133)</span></label>' +
+            '<input type="text" name="topic_max_papers" value="' + escAttr(maxP) + '" placeholder="1-3"></div>' +
+          '</div>' +
+          '<div class="field-block"><label>Natural-Language Intent <span class="field-hint">(1\u2013600 chars)</span></label>' +
+          '<textarea name="topic_intent" rows="2" maxlength="600">' + escAttr(topicObj.intent || "") + '</textarea></div>' +
+          '<div class="field-block"><label>Search Keywords <span class="field-hint">(1\u201312 comma- or newline-separated phrases)</span></label>' +
+          '<input type="text" name="topic_keywords" value="' + escAttr(kws) + '"></div>' +
+          '<div class="field-block"><label>Exclude Keywords <span class="field-hint">(0\u201312 comma- or newline-separated phrases)</span></label>' +
+          '<input type="text" name="topic_exclude_keywords" value="' + escAttr(excl) + '"></div>';
+        return wrapper;
+      }
+
+      function refreshCardIndices() {
+        var cardEls = cardsContainer.querySelectorAll("[data-topic-card]");
+        Array.prototype.forEach.call(cardEls, function (el, idx) {
+          var numEl = el.querySelector("[data-card-index]");
+          if (numEl) numEl.textContent = String(idx + 1);
+        });
+        if (emptyHint) emptyHint.hidden = cardEls.length > 0;
+      }
+
+      function switchMode(targetMode) {
+        if (targetMode === modeInput.value) return;
+        if (targetMode === "raw") {
+          rawTextarea.value = JSON.stringify(serializeCardsToObj(), null, 2) + "\n";
+          syncNote.textContent = "";
+        } else {
+          try {
+            var parsed = JSON.parse(rawTextarea.value || '{"topics":[]}');
+            if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.topics)) {
+              syncNote.textContent = "Raw JSON must contain a top-level 'topics' array before switching to Structured Cards.";
+              return;
+            }
+            cardsContainer.innerHTML = "";
+            parsed.topics.forEach(function (t) {
+              cardsContainer.appendChild(buildCardElement(t || {}));
+            });
+            refreshCardIndices();
+            syncNote.textContent = "";
+          } catch (err) {
+            syncNote.textContent = "Fix JSON syntax errors before switching to Structured Cards (" + err.message + ").";
+            return;
+          }
+        }
+        modeInput.value = targetMode;
+        cardsPane.hidden = targetMode !== "cards";
+        rawPane.hidden = targetMode !== "raw";
+        Array.prototype.forEach.call(document.querySelectorAll("[data-mode-btn]"), function (b) {
+          b.classList.toggle("is-active", b.getAttribute("data-mode-btn") === targetMode);
+        });
+      }
+
+      function addTopicObject(topicObj) {
+        if (modeInput.value === "raw") {
+          try {
+            var doc = JSON.parse(rawTextarea.value || '{"topics":[]}');
+            if (doc && Array.isArray(doc.topics)) {
+              doc.topics.push(topicObj);
+              rawTextarea.value = JSON.stringify(doc, null, 2) + "\n";
+              return;
+            }
+          } catch (_e) {}
+        }
+        if (modeInput.value !== "cards") switchMode("cards");
+        cardsContainer.appendChild(buildCardElement(topicObj));
+        refreshCardIndices();
+      }
+
+      document.addEventListener("click", function (e) {
+        var modeBtn = e.target.closest("[data-mode-btn]");
+        if (modeBtn) {
+          switchMode(modeBtn.getAttribute("data-mode-btn"));
+          return;
+        }
+        var removeBtn = e.target.closest("[data-remove-card]");
+        if (removeBtn) {
+          var card = removeBtn.closest("[data-topic-card]");
+          if (card) card.remove();
+          refreshCardIndices();
+          return;
+        }
+        var fbBtn = e.target.closest("[data-fb-history-action]");
+        if (fbBtn) {
+          var row = fbBtn.closest("[data-fb-row]");
+          var paperId = fbBtn.getAttribute("data-paper-id");
+          var digestDate = fbBtn.getAttribute("data-digest-date");
+          var act = fbBtn.getAttribute("data-fb-history-action");
+          var current = row ? row.getAttribute("data-sentiment") : "up";
+          var nextSentiment = act === "clear" ? null : (current === "up" ? "down" : "up");
+          fetch("/profile/feedback", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+            body: JSON.stringify({ paper_id: paperId, sentiment: nextSentiment, digest_date: digestDate })
+          }).then(function (r) { return r.ok ? r.json() : null; }).then(function (data) {
+            if (!data || !row) return;
+            if (!data.sentiment) {
+              row.remove();
+              var countEl = document.getElementById("fb-history-count");
+              if (countEl) countEl.textContent = String(document.querySelectorAll("[data-fb-row]").length);
+            } else {
+              row.setAttribute("data-sentiment", data.sentiment);
+              var badge = row.querySelector("[data-fb-badge]");
+              if (badge) {
+                badge.className = data.sentiment === "up" ? "fb-pill-up" : "fb-pill-down";
+                badge.textContent = data.sentiment === "up" ? "Thumbs Up" : "Thumbs Down";
+              }
+              fbBtn.textContent = "Flip to " + (data.sentiment === "up" ? "Down" : "Up");
+            }
+          });
+        }
+      });
+
+      var cloneBtn = document.getElementById("clone-shared-btn");
+      if (cloneBtn) {
+        cloneBtn.addEventListener("click", function () {
+          var picker = document.getElementById("shared-topic-picker");
+          var idx = picker ? Number(picker.value) : -1;
+          if (!Number.isNaN(idx) && sharedTopics[idx]) {
+            addTopicObject(sharedTopics[idx]);
+          }
+        });
+      }
+      var addBlankBtn = document.getElementById("add-blank-topic-btn");
+      if (addBlankBtn) {
+        addBlankBtn.addEventListener("click", function () {
+          addTopicObject({ name: "", intent: "", keywords: [], exclude_keywords: [] });
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

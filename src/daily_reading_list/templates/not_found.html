@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Edition Not Found &mdash; Daily Reading List</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2rem 1.25rem;
+      background: #F1E9DD;
+      color: #251B15;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    }
+    .desert-404-card {
+      max-width: 540px;
+      width: 100%;
+      background: #FFFDF9;
+      border: 1px solid #D5C5B0;
+      border-top: 5px solid #BF5630;
+      border-radius: 12px;
+      padding: 2.2rem 2rem;
+      box-shadow: 0 6px 22px rgba(40, 31, 26, 0.08);
+    }
+    .eyebrow {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: #BF5630;
+      margin-bottom: 0.45rem;
+    }
+    h1 {
+      margin: 0 0 0.65rem;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.7rem;
+      line-height: 1.25;
+      color: #251B15;
+    }
+    p {
+      margin: 0 0 1.4rem;
+      color: #6A5749;
+      line-height: 1.55;
+      font-size: 0.96rem;
+    }
+    .back-link {
+      display: inline-block;
+      background: #281F1A;
+      color: #F3EAD9;
+      text-decoration: none;
+      font-weight: 700;
+      font-size: 0.88rem;
+      padding: 0.6rem 1.15rem;
+      border-radius: 8px;
+    }
+    .back-link:hover {
+      background: #382C25;
+    }
+  </style>
+</head>
+<body>
+  <main class="desert-404-card">
+    <div class="eyebrow">404 &middot; Not Found</div>
+    <h1>{{ heading }}</h1>
+    <p>{{ detail }}</p>
+    <a class="back-link" href="/">&larr; Return to Latest Digest</a>
+  </main>
+</body>
+</html>

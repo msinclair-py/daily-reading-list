@@ -10,9 +10,10 @@ import httpx
 
 from daily_reading_list.domain import DateWindow, Paper, Topic
 from daily_reading_list.sources._common import (
+    SourceDiscoveryCache,
     collapse_whitespace,
     compute_fetch_page_size,
-    discover_across_topics,
+    discover_cached_topic_papers,
     format_or_keyword_query,
     infer_full_text_urls,
     normalize_arxiv_base_id,
@@ -54,30 +55,37 @@ class ArxivSource:
         topics: Sequence[Topic],
         window: DateWindow,
         candidate_limit: int,
+        cache: SourceDiscoveryCache | None = None,
     ) -> list[Paper]:
-        return discover_across_topics(
-            topics,
-            lambda topic: self.fetch_topic_candidates(
-                topic=topic,
-                window=window,
-                candidate_limit=candidate_limit,
+        return discover_cached_topic_papers(
+            source_name=self.name,
+            topics=topics,
+            window=window,
+            candidate_limit=candidate_limit,
+            cache=cache,
+            fetch_with_timestamps=lambda topic, eff_win, lim: (
+                self.fetch_topic_candidates_with_timestamps(
+                    topic=topic,
+                    window=eff_win,
+                    candidate_limit=lim,
+                )
             ),
         )
 
-    def fetch_topic_candidates(
+    def fetch_topic_candidates_with_timestamps(
         self,
         *,
         topic: Topic,
         window: DateWindow,
         candidate_limit: int,
-    ) -> list[Paper]:
+    ) -> list[tuple[Paper, datetime]]:
         search_query = build_arxiv_search_query(topic, window)
         page_size = compute_fetch_page_size(
             candidate_limit,
             has_exclusions=topic.has_exclusions,
         )
 
-        collected: list[Paper] = []
+        collected: list[tuple[Paper, datetime]] = []
         seen_entry_ids: set[str] = set()
         seen_in_topic: set[str] = set()
         start_offset = 0
@@ -102,10 +110,10 @@ class ArxivSource:
             new_entry_ids = [eid for eid in entry_base_ids if eid not in seen_entry_ids]
             seen_entry_ids.update(entry_base_ids)
 
-            for paper in page_papers:
+            for paper, pub_dt in page_papers:
                 if paper.paper_id not in seen_in_topic:
                     seen_in_topic.add(paper.paper_id)
-                    collected.append(paper)
+                    collected.append((paper, pub_dt))
                     if len(collected) >= candidate_limit:
                         return collected
 
@@ -121,11 +129,11 @@ class ArxivSource:
         xml_text: str,
         topic: Topic,
         window: DateWindow,
-    ) -> tuple[list[str], list[Paper]]:
+    ) -> tuple[list[str], list[tuple[Paper, datetime]]]:
         root = ET.fromstring(xml_text)
         entries = root.findall("atom:entry", ATOM_NS)
         entry_base_ids: list[str] = []
-        papers: list[Paper] = []
+        papers: list[tuple[Paper, datetime]] = []
 
         for entry in entries:
             raw_id = entry.findtext("atom:id", default="", namespaces=ATOM_NS)
@@ -165,19 +173,22 @@ class ArxivSource:
                 canonical_url=f"https://arxiv.org/abs/{base_id}",
             )
             papers.append(
-                Paper(
-                    paper_id=base_id,
-                    title=title,
-                    authors=authors,
-                    published_date=published_dt.date(),
-                    source="arXiv",
-                    abstract=abstract,
-                    canonical_url=f"https://arxiv.org/abs/{base_id}",
-                    candidate_topics=[topic.name],
-                    doi=doi,
-                    arxiv_id=base_id,
-                    open_access_url=full_text_urls.open_access_url,
-                    structured_url=full_text_urls.structured_url,
+                (
+                    Paper(
+                        paper_id=base_id,
+                        title=title,
+                        authors=authors,
+                        published_date=published_dt.date(),
+                        source="arXiv",
+                        abstract=abstract,
+                        canonical_url=f"https://arxiv.org/abs/{base_id}",
+                        candidate_topics=[topic.name],
+                        doi=doi,
+                        arxiv_id=base_id,
+                        open_access_url=full_text_urls.open_access_url,
+                        structured_url=full_text_urls.structured_url,
+                    ),
+                    published_dt,
                 )
             )
 

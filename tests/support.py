@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -11,10 +12,12 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from fastapi.testclient import TestClient
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    TextPart,
     ToolCallPart,
     UserPromptPart,
 )
@@ -25,6 +28,7 @@ from daily_reading_list import HarnessRunner
 from daily_reading_list.cli import main
 from daily_reading_list.config import ModelProfile, ModelResolver
 from daily_reading_list.os_hooks import OsHooks
+from daily_reading_list.profile_store import SqliteProfileStore
 
 FIXED_NOW = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)
 
@@ -38,11 +42,93 @@ def extract_initial_user_prompt(messages: list[ModelMessage]) -> str:
     return ""
 
 
+def extract_printed_password(stdout: str) -> str:
+    for line in stdout.splitlines():
+        if "password" in line.lower() and ":" in line:
+            candidate = line.split(":", maxsplit=1)[1].strip()
+            if candidate:
+                return candidate
+    msg = f"No printed password found in CLI stdout:\n{stdout}"
+    raise AssertionError(msg)
+
+
+def extract_csrf_token(html_text: str) -> str:
+    data_match = re.search(r'data-csrf-token="([^"]+)"', html_text)
+    if data_match is not None:
+        return data_match.group(1)
+    input_match = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_text)
+    if input_match is not None:
+        return input_match.group(1)
+    msg = "CSRF token not found in rendered HTML."
+    raise AssertionError(msg)
+
+
 def extract_brief_card_html(rendered_html: str, title: str) -> str:
-    before_title, after_title = rendered_html.split(title, maxsplit=1)
-    card_prefix = before_title.rsplit('<details class="brief-card"', maxsplit=1)[1]
-    card_suffix = after_title.split("</details>", maxsplit=1)[0]
-    return f'<details class="brief-card"{card_prefix}{title}{card_suffix}</details>'
+    target = title if title in rendered_html else html.escape(title)
+    before_title, after_title = rendered_html.split(target, maxsplit=1)
+    card_prefix = before_title.rsplit('<article class="paper-card flip-scene"', maxsplit=1)[1]
+    card_suffix = after_title.split("</article>", maxsplit=1)[0]
+    return f'<article class="paper-card flip-scene"{card_prefix}{target}{card_suffix}</article>'
+
+
+def fetch_live_html(
+    workspace_dir: Path,
+    path: str = "/",
+    *,
+    runner: HarnessRunner | None = None,
+    client: TestClient | None = None,
+) -> str:
+    active_client = client
+    if active_client is None:
+        active_runner = (
+            runner
+            if runner is not None
+            else HarnessRunner(workspace_dir=workspace_dir, env={})
+        )
+        active_client = TestClient(
+            active_runner.create_web_app(),
+            base_url="http://127.0.0.1:8000",
+        )
+    response = active_client.get(path)
+    assert response.status_code == 200, (
+        f"Expected HTTP 200 on {path}, received {response.status_code}"
+    )
+    return response.text
+
+
+def make_authenticated_client(
+    workspace_dir: Path,
+    *,
+    handle: str = "test_operator",
+    runner: HarnessRunner | None = None,
+) -> TestClient:
+    active_runner = (
+        runner
+        if runner is not None
+        else HarnessRunner(workspace_dir=workspace_dir, env={})
+    )
+    store = SqliteProfileStore(workspace_dir / "data" / "digests.sqlite3")
+    if store.find_profile_by_handle(handle) is None:
+        _, password = active_runner.create_profile(handle)
+    else:
+        _, password = active_runner.reset_profile_password(handle)
+
+    client = TestClient(
+        active_runner.create_web_app(),
+        base_url="http://127.0.0.1:8000",
+    )
+    login_post = client.post(
+        "/login",
+        data={
+            "handle": handle,
+            "password": password,
+            "next": "/",
+        },
+        headers={"Origin": "http://127.0.0.1:8000"},
+        follow_redirects=False,
+    )
+    assert login_post.status_code == 303
+    return client
 
 
 def _is_openalex_works_request(request: httpx.Request) -> bool:
@@ -160,10 +246,24 @@ class StubModelHarness:
             (profile.provider, profile.model, profile.base_url, api_key)
         )
 
+        def _emit_structured(args: dict[str, Any]) -> ModelResponse:
+            if info_holder["output_tools"]:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name=info_holder["output_tools"][0].name,
+                            args=args,
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart(content=json.dumps(args))])
+
+        info_holder: dict[str, Any] = {"output_tools": []}
+
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             raw_prompt = extract_initial_user_prompt(messages)
             prompt_data = json.loads(raw_prompt)
-            output_tool = info.output_tools[0]
+            info_holder["output_tools"] = list(info.output_tools)
 
             if "candidate_papers" in prompt_data:
                 is_retry = len(messages) > 1
@@ -212,14 +312,7 @@ class StubModelHarness:
                                 "rationale": f"Evaluated {item['paper_id']} against Topic intent.",
                             }
                         )
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart(
-                            tool_name=output_tool.name,
-                            args={"assessments": assessments},
-                        )
-                    ]
-                )
+                return _emit_structured({"assessments": assessments})
 
             paper = prompt_data["paper"]
             basis = str(prompt_data.get("synthesis_basis") or "Abstract Only")
@@ -246,9 +339,7 @@ class StubModelHarness:
                     },
                 }
             )
-            return ModelResponse(
-                parts=[ToolCallPart(tool_name=output_tool.name, args=payload)]
-            )
+            return _emit_structured(payload)
 
         return FunctionModel(respond)
 

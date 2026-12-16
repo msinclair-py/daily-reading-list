@@ -1,5 +1,4 @@
 {$READING_LIST_DOMAIN:reading.example.com} {
-	root * /srv/daily-reading-list/output
 	encode zstd gzip
 
 	header {
@@ -11,10 +10,12 @@
 	@dotfiles path */.* .*
 	respond @dotfiles 404
 
-	# Optional HTTP Basic Auth (generate hash with `caddy hash-password`):
-	# basic_auth {
-	# 	reader $2a$14$REPLACE_WITH_CADDY_BCRYPT_HASH
-	# }
+	handle /pdfs/* {
+		root * /srv/daily-reading-list/output
+		file_server
+	}
 
-	file_server
+	handle {
+		reverse_proxy 127.0.0.1:8000
+	}
 }

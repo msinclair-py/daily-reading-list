@@ -14,6 +14,7 @@ import httpx
 from daily_reading_list.config import RssFeedConfig
 from daily_reading_list.domain import DateWindow, Paper, Topic
 from daily_reading_list.sources._common import (
+    SourceDiscoveryCache,
     clean_author_display_name,
     clean_scholarly_text,
     discover_across_topics,
@@ -194,16 +195,19 @@ class RssSource:
         host = urlparse(self._feed.url).hostname or self._feed.url
         return f"RSS ({host})"
 
-    def discover_papers(
+    def fetch_parsed_entries(self) -> list[_ParsedFeedEntry]:
+        response = self._client.get(self._feed.url)
+        response.raise_for_status()
+        return self._parse_feed(response.text)
+
+    def discover_from_entries(
         self,
         *,
+        entries: Sequence[_ParsedFeedEntry],
         topics: Sequence[Topic],
         window: DateWindow,
         candidate_limit: int,
     ) -> list[Paper]:
-        response = self._client.get(self._feed.url)
-        response.raise_for_status()
-        entries = self._parse_feed(response.text)
         windowed_entries = [entry for entry in entries if entry.within_window(window)]
         windowed_entries.sort(key=_ParsedFeedEntry.sort_key)
 
@@ -214,6 +218,26 @@ class RssSource:
                 topic=topic,
                 candidate_limit=candidate_limit,
             ),
+        )
+
+    def discover_papers(
+        self,
+        *,
+        topics: Sequence[Topic],
+        window: DateWindow,
+        candidate_limit: int,
+        cache: SourceDiscoveryCache | None = None,
+    ) -> list[Paper]:
+        entries = (
+            self.fetch_parsed_entries()
+            if cache is None
+            else cache.resolve_feed(feed_key=self._feed.url, fetcher=self.fetch_parsed_entries)
+        )
+        return self.discover_from_entries(
+            entries=entries,
+            topics=topics,
+            window=window,
+            candidate_limit=candidate_limit,
         )
 
     def _match_topic_entries(

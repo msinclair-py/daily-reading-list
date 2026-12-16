@@ -1,6 +1,6 @@
 # Daily Reading List
 
-Scheduled `pydantic-ai` harness that discovers newly published scholarly **Papers** across open **Sources** (OpenAlex, arXiv, Europe PMC, and configurable RSS/Atom **Sources**), performs semantic **Triage** against user-defined **Topics**, synthesizes concise **Briefs** and structured **Extended Summaries** from open-access full text (or public abstracts when closed-access), and renders immutable dated **Digests** as self-contained static HTML.
+Scheduled `pydantic-ai` harness and FastAPI web reader that discovers newly published scholarly **Papers** across open **Sources** (OpenAlex, arXiv, Europe PMC, and configurable RSS/Atom **Sources**), performs semantic **Triage** against research **Topics** (conditioned on per-**Profile** **Feedback** for **Personal Digests**), synthesizes concise **Briefs** and structured **Extended Summaries** from open-access full text (or public abstracts when closed-access), and serves immutable dated **Shared Digests** and **Personal Digests** from WAL-mode SQLite in a dual-layout desert flip-card UI.
 
 ## Quickstart
 
@@ -30,33 +30,35 @@ Requires Python `>=3.12` and [`uv`](https://docs.astral.sh/uv/).
    OPENALEX_MAILTO="you@example.com" uv run daily-reading-list run --dry-run
    ```
 
-   Open `output/dry-run.html` in your browser to inspect the preview **Digest**.
+   Open the printed `output/dry-run.html` path in your browser to inspect the preview **Shared Digest** (`--dry-run --profile <handle>` writes `output/dry-run-<handle>.html`).
 
-4. **Publish a persisted Digest:**
+4. **Publish a persisted Digest and launch the web reader:**
 
    ```bash
    OPENALEX_MAILTO="you@example.com" uv run daily-reading-list run
+   uv run daily-reading-list serve --host 127.0.0.1 --port 8000
    ```
 
-   Persists seen **Paper** identities and **Digests** in `data/digests.sqlite3`, caches downloaded open-access PDFs under `output/pdfs/` (pruned after `pdf_retention_days`), and writes `output/index.html` plus `output/digests/YYYY-MM-DD.html`.
+   Persists seen **Paper** identities, **Shared Digests**, **Personal Digests**, **Profiles**, and **Feedback** in WAL-mode `data/digests.sqlite3`, caches downloaded open-access PDFs under `output/pdfs/` (pruned after `pdf_retention_days`), and serves the dual-layout desert flip-card UI (**Chihuahuan Split Workbench** and **Sonora Field Grid**) at `http://127.0.0.1:8000/`.
 
 ## CLI Commands
 
 ```text
-daily-reading-list run [--days DAYS] [--dry-run]
-daily-reading-list render
+daily-reading-list run [--days DAYS] [--dry-run] [--profile HANDLE]
+daily-reading-list serve [--host 127.0.0.1] [--port 8000]
+daily-reading-list profile {create,list,reset-password,disable,enable,delete} ...
 daily-reading-list schedule {install [--time HH:MM],status,uninstall}
 ```
 
-- **`run`** — Query configured **Sources**, deduplicate against `data/digests.sqlite3`, run **Triage** and single-**Paper** summarization, prune expired cached PDFs, and render `output/`. Pass `--days` to override the lookback window or `--dry-run` to write `output/dry-run.html` without mutating SQLite.
-- **`render`** — Rebuild `output/index.html` and all archived `output/digests/YYYY-MM-DD.html` pages directly from `data/digests.sqlite3` with zero network or model calls.
-- **`schedule`** — Install, inspect, or remove the user-level macOS `launchd` daily job (defaults to `07:00` local time).
+- **`run`** — Curate the daily **Shared Digest** first, then curate up to 3-card **Personal Digests** for active **Profiles** with 1–8 Personal **Topics** (sharing a per-run **Source**, full-text, and synthesis cache). Pass `--profile HANDLE` to curate or catch up a single active **Profile** without mutating the **Shared Digest** or sibling **Profiles**, `--days` to override the lookback window, or `--dry-run` to render a `file://`-safe preview under `output/dry-run*.html`.
+- **`serve`** — Start the single-worker `uvicorn` FastAPI web application serving public **Shared Digests** (`/`, `/digests/{YYYY-MM-DD}`, `/pdfs/{filename}`) and cookie-authenticated **Profile** routes (`/login`, `/logout`, `/profile/topics`, `/profile/topics.json`, `/profile/preferences`, `/profile/feedback`).
+- **`profile`** — Operator-provisioned invite-only **Profile** management (`create <handle> [--display-name NAME]`, `list`, `reset-password <handle>`, `disable <handle>`, `enable <handle>`, `delete <handle>`). No self-signup route exists.
+- **`schedule`** — Install, inspect, or remove the user-level macOS `launchd` daily curation job (defaults to `07:00` local time).
 
 ## Configuration
 
-Configuration is split across two tracked, secret-free JSON files:
-
-- **[`topics.json`](topics.json)** — Global curation `settings` (`max_papers_per_digest`, `min_relevance_score`, `per_source_candidate_limit`, `triage_batch_size`, `initial_lookback_days`, `max_lookback_days`, `pdf_retention_days`, `mailto`, `rss_feeds`) and research `topics` (`name`, natural-language `intent`, search `keywords`, and `exclude_keywords`).
+- **[`topics.json`](topics.json)** — Global curation `settings` (`max_papers_per_digest`, `min_relevance_score`, `per_source_candidate_limit`, `triage_batch_size`, `initial_lookback_days`, `max_lookback_days`, `pdf_retention_days`, `mailto`, `rss_feeds`) and **Shared Digest** `topics` (`name`, natural-language `intent`, search `keywords`, `exclude_keywords`, optional `max_papers`).
+- **`data/profiles/<handle>/topics.json`** — Untracked, owner-only (`0700`) per-**Profile** Personal **Topics** (`0–8` **Topics**, editable in-browser via structured cards or raw JSON at `/profile/topics`, with optional cloning from **Shared Digest** **Topics**).
 - **[`models.json`](models.json)** — Named model endpoint `profiles` (`openai`, `anthropic`, `google-gla`, `openai_compatible`), `active_profile`, optional per-stage overrides (`triage_profile`, `summarizer_profile`), `structured_output_mode` (`auto`, `native`, `tool`, `prompted`), and runtime `auth` strategies (`alcf_globus` or `env`).
 
 ### Environment Variables
@@ -69,8 +71,8 @@ Configuration is split across two tracked, secret-free JSON files:
 
 ## Deployment
 
-- **Local macOS:** Run `uv run daily-reading-list schedule install --time 07:00` and bookmark `file:///.../output/index.html`.
-- **AWS Lightsail (Ubuntu 24.04 + Caddy + `systemd` timer):** Follow the step-by-step runbook and unit templates in [`deploy/README.md`](deploy/README.md).
+- **Local macOS:** Run `uv run daily-reading-list schedule install --time 07:00` for daily curation and `uv run daily-reading-list serve` to browse `http://127.0.0.1:8000/`.
+- **AWS Lightsail (Ubuntu 24.04 + Caddy + `daily-reading-list-web.service` + `daily-reading-list.timer`):** Follow the step-by-step runbook and unit templates in [`deploy/README.md`](deploy/README.md).
 
 ## Development
 

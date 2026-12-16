@@ -21,6 +21,7 @@ from daily_reading_list.scheduler import (
 from tests.support import (
     RecordingOsHooks,
     StubModelHarness,
+    fetch_live_html,
     single_paper_arxiv_transport,
     write_workspace_configs,
 )
@@ -453,12 +454,12 @@ def test_unattended_run_invocation_executes_cleanly_without_tty_for_launchd_and_
     assert run_exit == 0
     assert "\x1b[" not in stdout_log_path.read_text(encoding="utf-8")
     assert stderr_log_path.read_text(encoding="utf-8") == ""
-    rendered_html = (workspace_dir / "output" / "index.html").read_text(encoding="utf-8")
+    rendered_html = fetch_live_html(workspace_dir, runner=runner)
     assert "Headless Scheduled Scientific Literature Synthesis" in rendered_html
 
     # Detached setsid() subprocess (no controlling /dev/tty, no TERM) executes CLI cleanly
     detached = subprocess.run(
-        [sys.executable, "-m", "daily_reading_list", "render"],
+        [sys.executable, "-m", "daily_reading_list", "profile", "list"],
         cwd=workspace_dir,
         env={
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),

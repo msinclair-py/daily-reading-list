@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 from pydantic_ai.models import Model
 
 from daily_reading_list import HarnessRunner
@@ -20,6 +21,7 @@ from tests.support import (
     StubModelHarness,
     arxiv_entry,
     build_arxiv_atom_feed,
+    fetch_live_html,
     multi_source_transport,
     run_harness_cli,
     write_workspace_configs,
@@ -38,7 +40,7 @@ class _ArchiveNavParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = dict(attrs)
         classes = (attr_map.get("class") or "").split()
-        if tag == "nav" and "archive-nav" in classes:
+        if tag == "nav" and "field-archive-pills" in classes:
             self._in_archive_nav = True
             self._nav_depth = 1
             return
@@ -95,10 +97,14 @@ class _TopicFilterDomParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = dict(attrs)
         classes = (attr_map.get("class") or "").split()
-        if tag == "button" and "data-topic-filter" in attr_map:
+        if (
+            tag == "button"
+            and "data-topic-filter" in attr_map
+            and attr_map.get("data-filter-surface") == "field_grid"
+        ):
             self._current_button_attrs = attr_map
             self._current_button_text = []
-        elif tag == "details" and "brief-card" in classes:
+        elif tag == "article" and "data-paper-card" in attr_map:
             self._in_card = True
             self._card_depth = 1
             raw_topics = attr_map.get("data-topics")
@@ -109,12 +115,12 @@ class _TopicFilterDomParser(HTMLParser):
             )
             self._current_card_title = ""
         elif self._in_card:
-            if tag == "details":
+            if tag == "article":
                 self._card_depth += 1
-            elif tag == "h2" and "paper-title" in classes:
+            elif tag == "h3" and "paper-title" in classes:
                 self._in_paper_title = True
                 self._current_title_parts = []
-        elif tag == "script":
+        elif tag == "script" and attr_map.get("type") != "application/json":
             self._in_script = True
             self._script_parts = []
 
@@ -134,11 +140,11 @@ class _TopicFilterDomParser(HTMLParser):
             self.filter_buttons.append((topic_value, label, aria_pressed))
             self._current_button_attrs = None
             self._current_button_text = []
-        elif tag == "h2" and self._in_paper_title:
+        elif tag == "h3" and self._in_paper_title:
             self._current_card_title = " ".join("".join(self._current_title_parts).split())
             self._in_paper_title = False
             self._current_title_parts = []
-        elif tag == "details" and self._in_card:
+        elif tag == "article" and self._in_card:
             self._card_depth -= 1
             if self._card_depth <= 0:
                 self.cards.append(
@@ -256,50 +262,53 @@ def test_successive_daily_runs_preserve_dated_digests_and_link_all_dates_via_off
     assert [p.paper.paper_id for p in store.load_digest(day3_now.date()).papers] == ["2612.81003"]
 
     output_dir = tmp_path / "output"
-    day1_path = output_dir / "2026-12-08.html"
-    day2_path = output_dir / "2026-12-09.html"
-    day3_path = output_dir / "2026-12-10.html"
-    index_path = output_dir / "index.html"
+    for retired_name in ("index.html", "2026-12-08.html", "2026-12-09.html", "2026-12-10.html"):
+        assert not (output_dir / retired_name).exists()
 
-    for html_path in (day1_path, day2_path, day3_path, index_path):
-        assert html_path.is_file()
-        content = html_path.read_text(encoding="utf-8")
+    day1_html = fetch_live_html(tmp_path, "/digests/2026-12-08")
+    day2_html = fetch_live_html(tmp_path, "/digests/2026-12-09")
+    day3_html = fetch_live_html(tmp_path, "/digests/2026-12-10")
+    index_html = fetch_live_html(tmp_path, "/")
+
+    for content in (day1_html, day2_html, day3_html, index_html):
         assert "fetch(" not in content
         assert "XMLHttpRequest" not in content
 
-    day1_html = day1_path.read_text(encoding="utf-8")
-    day2_html = day2_path.read_text(encoding="utf-8")
-    day3_html = day3_path.read_text(encoding="utf-8")
-    index_html = index_path.read_text(encoding="utf-8")
-
-    # Latest entry page matches Day 3 while Day 1 and Day 2 retain their immutable Digest editions
-    assert index_html == day3_html
+    # Latest entry page serves Day 3 while Day 1 and Day 2 retain their immutable Digest editions
+    assert "Day-Three Single-Shot Quantum LDPC Syndrome Extraction" in index_html
+    assert "Day-One Quantum LDPC Lattice Surgery" not in index_html
     assert "Day-One Quantum LDPC Lattice Surgery" in day1_html
     assert "Day-Three Single-Shot Quantum LDPC Syndrome Extraction" not in day1_html
-    assert 'class="empty-digest"' in day2_html
+    assert "data-empty-shared-digest" in day2_html
     assert "2026-12-09 12:00 UTC" in day2_html
     assert "Day-One Quantum LDPC Lattice Surgery" not in day2_html
     assert "Day-Three Single-Shot Quantum LDPC Syndrome Extraction" in day3_html
     assert "Day-One Quantum LDPC Lattice Surgery" not in day3_html
 
-    # Every Digest page includes direct relative file://-compatible archive links across all dates
+    # Every live Digest route includes archive navigation across `/` and `/digests/{YYYY-MM-DD}`
+    assert _parse_archive_links(index_html) == [
+        ("/", "Latest", "page"),
+        ("/digests/2026-12-10", "2026-12-10", None),
+        ("/digests/2026-12-09", "2026-12-09", None),
+        ("/digests/2026-12-08", "2026-12-08", None),
+    ]
     assert _parse_archive_links(day1_html) == [
-        ("index.html", "Latest", None),
-        ("2026-12-10.html", "2026-12-10", None),
-        ("2026-12-09.html", "2026-12-09", None),
-        ("2026-12-08.html", "2026-12-08", "page"),
+        ("/", "Latest", None),
+        ("/digests/2026-12-10", "2026-12-10", None),
+        ("/digests/2026-12-09", "2026-12-09", None),
+        ("/digests/2026-12-08", "2026-12-08", "page"),
     ]
     assert _parse_archive_links(day2_html) == [
-        ("index.html", "Latest", None),
-        ("2026-12-10.html", "2026-12-10", None),
-        ("2026-12-09.html", "2026-12-09", "page"),
-        ("2026-12-08.html", "2026-12-08", None),
+        ("/", "Latest", None),
+        ("/digests/2026-12-10", "2026-12-10", None),
+        ("/digests/2026-12-09", "2026-12-09", "page"),
+        ("/digests/2026-12-08", "2026-12-08", None),
     ]
     assert _parse_archive_links(day3_html) == [
-        ("index.html", "Latest", None),
-        ("2026-12-10.html", "2026-12-10", "page"),
-        ("2026-12-09.html", "2026-12-09", None),
-        ("2026-12-08.html", "2026-12-08", None),
+        ("/", "Latest", None),
+        ("/digests/2026-12-10", "2026-12-10", "page"),
+        ("/digests/2026-12-09", "2026-12-09", None),
+        ("/digests/2026-12-08", "2026-12-08", None),
     ]
 
 
@@ -416,8 +425,9 @@ def test_digest_pages_render_client_side_topic_filter_controls_matching_multi_to
         == 0
     )
 
-    rendered_html = (tmp_path / "output" / "index.html").read_text(encoding="utf-8")
-    assert rendered_html == (tmp_path / "output" / "2026-12-09.html").read_text(encoding="utf-8")
+    rendered_html = fetch_live_html(tmp_path, "/")
+    dated_html = fetch_live_html(tmp_path, "/digests/2026-12-09")
+    assert cross_topic_title in dated_html
     assert "fetch(" not in rendered_html
     assert "XMLHttpRequest" not in rendered_html
 
@@ -449,29 +459,29 @@ def test_digest_pages_render_client_side_topic_filter_controls_matching_multi_to
     assert len(dom.scripts) == 1
     script_text = dom.scripts[0]
     assert "data-topic-filter" in script_text
-    assert "data-topics" in script_text
+    assert "data-topics-lower" in script_text
     assert "JSON.parse" in script_text
     assert ".hidden" in script_text
     assert "aria-pressed" in script_text
 
 
-def test_cli_render_rebuilds_latest_and_archived_digests_exclusively_from_sqlite_with_zero_network_or_llm(
+def test_live_web_reader_serves_latest_and_archived_digests_exclusively_from_sqlite_with_zero_network_or_llm(
     tmp_path: Path,
 ) -> None:
     def fail_http(request: httpx.Request) -> httpx.Response:
-        msg = f"Unexpected HTTP call during render: {request.url}"
+        msg = f"Unexpected HTTP call during live reader serving: {request.url}"
         raise AssertionError(msg)
 
     def fail_model(profile: ModelProfile, _api_key: str) -> Model:
-        msg = f"Unexpected LLM model resolution during render: {profile.model}"
+        msg = f"Unexpected LLM model resolution during live reader serving: {profile.model}"
         raise AssertionError(msg)
 
     def fail_alcf(service: str) -> str:
-        msg = f"Unexpected ALCF token resolution during render: {service}"
+        msg = f"Unexpected ALCF token resolution during live reader serving: {service}"
         raise AssertionError(msg)
 
-    # Fresh workspace without SQLite database succeeds cleanly as a read-only no-op
-    ws_empty = tmp_path / "empty_render"
+    # Retired `render` CLI subcommand is rejected cleanly while fresh workspace serves read-only pending state
+    ws_empty = tmp_path / "empty_web_reader"
     ws_empty.mkdir()
     empty_runner = HarnessRunner(
         workspace_dir=ws_empty,
@@ -480,12 +490,17 @@ def test_cli_render_rebuilds_latest_and_archived_digests_exclusively_from_sqlite
         model_resolver=fail_model,
         alcf_token_resolver=fail_alcf,
     )
-    assert main(("render",), runner=empty_runner) == 0
+    with pytest.raises(SystemExit) as retired_exc:
+        main(("render",), runner=empty_runner)
+    assert retired_exc.value.code == 2
+
+    empty_home_html = fetch_live_html(ws_empty, "/", runner=empty_runner)
+    assert "data-pending-initial-digest" in empty_home_html
     assert not (ws_empty / "data" / "digests.sqlite3").exists()
     assert not (ws_empty / "output" / "index.html").exists()
 
-    # Multi-day workspace populated via normal runs, then rebuilt offline via `render`
-    ws = tmp_path / "persisted_render"
+    # Multi-day workspace populated via normal runs, then served offline strictly from SQLite
+    ws = tmp_path / "persisted_web_reader"
     topics: list[dict[str, Any]] = [
         {
             "name": "Agentic Scientific Workflows",
@@ -555,19 +570,15 @@ def test_cli_render_rebuilds_latest_and_archived_digests_exclusively_from_sqlite
         == 0
     )
 
-    output_dir = ws / "output"
     sqlite_path = ws / "data" / "digests.sqlite3"
-    expected_index = (output_dir / "index.html").read_text(encoding="utf-8")
-    expected_day1 = (output_dir / "2026-12-08.html").read_text(encoding="utf-8")
-    expected_day2 = (output_dir / "2026-12-10.html").read_text(encoding="utf-8")
-    sqlite_bytes_before = sqlite_path.read_bytes()
+    expected_index = fetch_live_html(ws, "/")
+    expected_day1 = fetch_live_html(ws, "/digests/2026-12-08")
+    expected_day2 = fetch_live_html(ws, "/digests/2026-12-10")
 
-    # Corrupt/remove HTML outputs and remove JSON configs so render relies strictly on SQLite
-    (output_dir / "2026-12-08.html").unlink()
-    (output_dir / "2026-12-10.html").write_text("CORRUPTED", encoding="utf-8")
-    (output_dir / "index.html").write_text("STALE", encoding="utf-8")
+    # Remove JSON configs so live ASGI reader relies strictly on SQLite with zero LLM/HTTP calls
     (ws / "topics.json").unlink()
     (ws / "models.json").unlink()
+    sqlite_bytes_before = sqlite_path.read_bytes()
 
     offline_runner = HarnessRunner(
         workspace_dir=ws,
@@ -576,30 +587,29 @@ def test_cli_render_rebuilds_latest_and_archived_digests_exclusively_from_sqlite
         model_resolver=fail_model,
         alcf_token_resolver=fail_alcf,
     )
-    assert main(("render",), runner=offline_runner) == 0
+    offline_client = TestClient(
+        offline_runner.create_web_app(),
+        base_url="http://127.0.0.1:8000",
+    )
 
+    assert fetch_live_html(ws, "/", client=offline_client) == expected_index
+    assert fetch_live_html(ws, "/digests/2026-12-10", client=offline_client) == expected_day2
+    assert fetch_live_html(ws, "/digests/2026-12-08", client=offline_client) == expected_day1
     assert sqlite_path.read_bytes() == sqlite_bytes_before
-    assert (output_dir / "index.html").read_text(encoding="utf-8") == expected_index
-    assert (output_dir / "2026-12-10.html").read_text(encoding="utf-8") == expected_day2
-    assert (output_dir / "2026-12-08.html").read_text(encoding="utf-8") == expected_day1
 
-    # Operational failures on an existing SQLite database must raise rather than silently
-    # exiting 0 or overwriting archived Digests with empty states.
+    # Operational failures on an existing SQLite database must raise rather than silently serving empty states
     if os.geteuid() != 0:
         sqlite_path.chmod(0)
         try:
             with pytest.raises(sqlite3.OperationalError):
-                main(("render",), runner=offline_runner)
+                offline_client.get("/")
         finally:
             sqlite_path.chmod(0o644)
-        assert (output_dir / "index.html").read_text(encoding="utf-8") == expected_index
 
     with sqlite3.connect(sqlite_path) as conn:
         conn.execute("DROP TABLE digest_papers")
     with pytest.raises(sqlite3.OperationalError):
-        main(("render",), runner=offline_runner)
-    assert (output_dir / "index.html").read_text(encoding="utf-8") == expected_index
-    assert (output_dir / "2026-12-08.html").read_text(encoding="utf-8") == expected_day1
+        offline_client.get("/")
 
 
 

@@ -18,6 +18,7 @@ from tests.support import arxiv_entry as _arxiv_entry
 from tests.support import build_arxiv_atom_feed as _build_arxiv_atom_feed
 from tests.support import empty_scholarly_source_response as _empty_scholarly_source_response
 from tests.support import extract_brief_card_html as _extract_brief_card_html
+from tests.support import fetch_live_html as _fetch_live_html
 from tests.support import recording_arxiv_transport as _recording_transport
 from tests.support import run_harness_cli as _run_cli
 from tests.support import write_workspace_configs as _write_workspace_configs
@@ -136,17 +137,18 @@ def test_cli_run_renders_self_contained_arxiv_abstract_digest_from_root_configs(
 
     index_html_path = tmp_path / "output" / "index.html"
     dated_html_path = tmp_path / "output" / "2026-12-09.html"
-    assert index_html_path.is_file()
-    assert dated_html_path.is_file()
+    assert not index_html_path.exists()
+    assert not dated_html_path.exists()
 
-    rendered_html = index_html_path.read_text(encoding="utf-8")
-    assert rendered_html == dated_html_path.read_text(encoding="utf-8")
+    rendered_html = _fetch_live_html(tmp_path, "/")
+    dated_html = _fetch_live_html(tmp_path, "/digests/2026-12-09")
+    assert "Equivariant Flow Matching for De Novo Protein Scaffolds" in dated_html
 
-    # Zero-server, file://-safe invariants
+    # Public Shared Digest HTML contains zero external CDN scripts or unauthenticated fetch mutations
     assert "fetch(" not in rendered_html
     assert "XMLHttpRequest" not in rendered_html
 
-    # Splash Brief card requirements
+    # Desert flip-card front/back Brief requirements
     assert "Equivariant Flow Matching for De Novo Protein Scaffolds" in rendered_html
     assert "Ada Lovelace et al." in rendered_html
     assert "2026-12-08" in rendered_html
@@ -156,15 +158,16 @@ def test_cli_run_renders_self_contained_arxiv_abstract_digest_from_root_configs(
     assert "9/10" in rendered_html
     assert "40% fewer sampling steps" in rendered_html
 
-    # Expand-on-click Extended Summary requirements
-    assert "<details" in rendered_html
+    # Server-rendered Extended Summary inspector/drawer payload requirements
+    assert 'class="paper-card flip-scene"' in rendered_html
+    assert "data-extended-payload" in rendered_html
     assert "Diffusion-based protein backbone generators require hundreds" in rendered_html
     assert "Formulates straight-path SE(3)-equivariant flow matching" in rendered_html
     assert "Cuts sampling steps by 40% while preserving designability" in rendered_html
     assert "Synthesized from Abstract Only" in rendered_html
     assert "Directly addresses Generative Protein Design" in rendered_html
     assert "Ada Lovelace, Alan Turing, Grace Hopper, Claude Shannon" in rendered_html
-    assert "Visit Full Paper" in rendered_html
+    assert "Visit Canonical Source" in rendered_html
     assert 'href="https://arxiv.org/abs/2612.01001"' in rendered_html
 
 
@@ -215,7 +218,7 @@ def test_cli_run_defaults_to_two_day_window_and_honors_explicit_days_override(
     default_query = default_requests[0].url.params["search_query"]
     assert "submittedDate:[202612071400 TO 202612091400]" in default_query
     assert default_model.triage_batches == [["2612.01010"]]
-    default_html = (ws_default / "output" / "index.html").read_text(encoding="utf-8")
+    default_html = _fetch_live_html(ws_default)
     assert "Recent Surface-to-LDPC Lattice Surgery" in default_html
     assert "Four-Day-Old Single-Shot LDPC Decoder" not in default_html
 
@@ -237,7 +240,7 @@ def test_cli_run_defaults_to_two_day_window_and_honors_explicit_days_override(
     override_query = override_requests[0].url.params["search_query"]
     assert "submittedDate:[202612041400 TO 202612091400]" in override_query
     assert override_model.triage_batches == [["2612.01010", "2612.00500"]]
-    override_html = (ws_override / "output" / "index.html").read_text(encoding="utf-8")
+    override_html = _fetch_live_html(ws_override)
     assert "Recent Surface-to-LDPC Lattice Surgery" in override_html
     assert "Four-Day-Old Single-Shot LDPC Decoder" in override_html
 
@@ -344,7 +347,7 @@ def test_arxiv_source_excludes_keywords_locally_and_enforces_per_topic_candidate
 
     assert stub_model.triage_retries == 1
     assert stub_model.triage_batches == [["2612.02002", "2612.02004", "2612.03001", "2612.03002"]]
-    rendered_html = (tmp_path / "output" / "index.html").read_text(encoding="utf-8")
+    rendered_html = _fetch_live_html(tmp_path)
     assert "CRYPTOCURRENCY" not in rendered_html
     assert "Third Valid Workflow Paper Beyond Per-Topic Cap" not in rendered_html
     assert "Overflow Battery Paper Beyond Per-Topic Cap" not in rendered_html
@@ -450,7 +453,7 @@ def test_root_and_openai_compatible_profiles_resolve_env_auth_and_ensure_abstrac
         )
     ]
 
-    rendered_html = (tmp_path / "output" / "index.html").read_text(encoding="utf-8")
+    rendered_html = _fetch_live_html(tmp_path)
     assert "Anisotropic Eddy Viscosity for Mach &gt; 2 &amp; Re &lt; 10^6" in rendered_html
     assert "Osborne Reynolds, Andrey Kolmogorov" in rendered_html
     assert "Evaluated only on canonical flat-plate geometries." in rendered_html
@@ -539,7 +542,7 @@ def test_subsequent_run_skips_seen_arxiv_papers_across_version_updates_before_tr
     assert stub_model.triage_batches == [["2612.05001", "cs/0601001"], ["2612.05003"]]
     assert [pid for _, pid in stub_model.summarizer_calls] == ["2612.05001", "2612.05003"]
 
-    day2_html = (tmp_path / "output" / "index.html").read_text(encoding="utf-8")
+    day2_html = _fetch_live_html(tmp_path)
     assert "Vector Dialect Superoptimization in MLIR" in day2_html
     assert "E-Graph Equality Saturation for Polyhedral MLIR" not in day2_html
 
@@ -556,9 +559,7 @@ def test_subsequent_run_skips_seen_arxiv_papers_across_version_updates_before_tr
     )
     assert len(stub_model.triage_batches) == 2
     assert len(stub_model.summarizer_calls) == 2
-    assert "Vector Dialect Superoptimization in MLIR" in (
-        tmp_path / "output" / "index.html"
-    ).read_text(encoding="utf-8")
+    assert "Vector Dialect Superoptimization in MLIR" in _fetch_live_html(tmp_path)
 
 
 def test_triage_batches_unseen_candidates_enforces_score_and_digest_cap_and_isolates_summarizer_runs(
@@ -617,7 +618,7 @@ def test_triage_batches_unseen_candidates_enforces_score_and_digest_cap_and_isol
         (1, "2612.06012"),
     ]
 
-    rendered_html = (tmp_path / "output" / "index.html").read_text(encoding="utf-8")
+    rendered_html = _fetch_live_html(tmp_path)
     assert "3 Papers" in rendered_html
     pos_top = rendered_html.index("Dexterous Policy Study #05")
     pos_second = rendered_html.index("Dexterous Policy Study #21")
@@ -649,6 +650,6 @@ def test_triage_batches_unseen_candidates_enforces_score_and_digest_cap_and_isol
         )
         == 0
     )
-    rerun_html = (tmp_path / "output" / "index.html").read_text(encoding="utf-8")
+    rerun_html = _fetch_live_html(tmp_path)
     assert "3 Papers" in rerun_html
     assert "Late Afternoon Policy Study #99" not in rerun_html

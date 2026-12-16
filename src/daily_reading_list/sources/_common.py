@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import html
 import re
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, TypeVar
 
-from daily_reading_list.domain import Paper, Topic
+import httpx
+
+from daily_reading_list.domain import DateWindow, Paper, Topic
+
+_FeedT = TypeVar("_FeedT")
 
 _VERSION_SUFFIX_RE = re.compile(r"v\d+$", flags=re.IGNORECASE)
 _INLINE_MARKUP_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s[^<>]*)?>")
@@ -228,3 +235,98 @@ def discover_across_topics(
             else:
                 discovered_by_id[paper.paper_id] = existing.with_additional_topic(topic.name)
     return list(discovered_by_id.values())
+
+
+@dataclass
+class SourceDiscoveryCache:
+    """Per-run polymorphic Source discovery cache across Shared and Personal Digest passes."""
+
+    unified_window: DateWindow
+    _topic_queries: dict[
+        tuple[str, frozenset[str], frozenset[str]],
+        tuple[DateWindow, list[tuple[Paper, datetime | None]]],
+    ] = field(default_factory=dict)
+    _feeds: dict[str, Any] = field(default_factory=dict)
+
+    def resolve_topic_query(
+        self,
+        *,
+        source_name: str,
+        topic: Topic,
+        consumer_window: DateWindow,
+        candidate_limit: int,
+        fetcher: Callable[[DateWindow], Sequence[tuple[Paper, datetime | None]]],
+    ) -> list[Paper]:
+        inc = frozenset(kw.strip().lower() for kw in topic.keywords if kw.strip())
+        exc = frozenset(kw.strip().lower() for kw in topic.exclude_keywords if kw.strip())
+        query_key = (source_name, inc, exc)
+        cached = self._topic_queries.get(query_key)
+        if cached is None or cached[0].start > consumer_window.start:
+            effective_window = DateWindow(
+                start=min(self.unified_window.start, consumer_window.start),
+                end=self.unified_window.end,
+            )
+            fetched = fetcher(effective_window)
+            stripped = [
+                (paper.model_copy(update={"candidate_topics": []}), pub_dt)
+                for paper, pub_dt in fetched
+            ]
+            self._topic_queries[query_key] = (effective_window, stripped)
+            raw_items = stripped
+        else:
+            raw_items = cached[1]
+
+        matched: list[Paper] = []
+        for base_paper, pub_dt in raw_items:
+            in_window = (
+                consumer_window.contains_datetime(pub_dt)
+                if pub_dt is not None
+                else consumer_window.contains_date(base_paper.published_date)
+            )
+            if not in_window:
+                continue
+            matched.append(base_paper.model_copy(update={"candidate_topics": [topic.name]}))
+            if len(matched) >= candidate_limit:
+                break
+        return matched
+
+    def resolve_feed(
+        self,
+        *,
+        feed_key: str,
+        fetcher: Callable[[], _FeedT],
+    ) -> _FeedT:
+        if feed_key not in self._feeds:
+            try:
+                self._feeds[feed_key] = fetcher()
+            except (httpx.HTTPError, ET.ParseError, ValueError) as exc:
+                self._feeds[feed_key] = exc
+        cached = self._feeds[feed_key]
+        if isinstance(cached, Exception):
+            raise cached
+        return cached
+
+
+def discover_cached_topic_papers(
+    *,
+    source_name: str,
+    topics: Sequence[Topic],
+    window: DateWindow,
+    candidate_limit: int,
+    cache: SourceDiscoveryCache | None,
+    fetch_with_timestamps: Callable[
+        [Topic, DateWindow, int], Sequence[tuple[Paper, datetime | None]]
+    ],
+) -> list[Paper]:
+    def _for_topic(topic: Topic) -> Iterable[Paper]:
+        if cache is None:
+            return (paper for paper, _ in fetch_with_timestamps(topic, window, candidate_limit))
+        return cache.resolve_topic_query(
+            source_name=source_name,
+            topic=topic,
+            consumer_window=window,
+            candidate_limit=candidate_limit,
+            fetcher=lambda eff_win: fetch_with_timestamps(topic, eff_win, candidate_limit),
+        )
+
+    return discover_across_topics(topics, _for_topic)
