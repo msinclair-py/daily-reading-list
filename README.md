@@ -52,7 +52,7 @@ daily-reading-list schedule {install [--time HH:MM],status,uninstall}
 
 - **`run`** — Curate the daily **Shared Digest** first, then curate up to 3-card **Personal Digests** for active **Profiles** with 1–8 Personal **Topics** (sharing a per-run **Source**, full-text, and synthesis cache). Pass `--profile HANDLE` to curate or catch up a single active **Profile** without mutating the **Shared Digest** or sibling **Profiles**, `--days` to override the lookback window, or `--dry-run` to render a `file://`-safe preview under `output/dry-run*.html`.
 - **`serve`** — Start the single-worker `uvicorn` FastAPI web application serving public **Shared Digests** (`/`, `/digests/{YYYY-MM-DD}`, `/pdfs/{filename}`) and cookie-authenticated **Profile** routes (`/login`, `/logout`, `/profile/topics`, `/profile/topics.json`, `/profile/preferences`, `/profile/feedback`).
-- **`profile`** — Operator-provisioned invite-only **Profile** management (`create <handle> [--display-name NAME]`, `list`, `reset-password <handle>`, `disable <handle>`, `enable <handle>`, `delete <handle> --yes`). No self-signup route exists.
+- **`profile`** — Operator-provisioned invite-only **Profile** management (`create <handle> [--display-name NAME]`, `list`, `reset-password <handle>`, `disable <handle>`, `enable <handle>`, `delete <handle>`). No self-signup route exists.
 - **`schedule`** — Install, inspect, or remove the user-level macOS `launchd` daily curation job (defaults to `07:00` local time).
 
 ## Configuration

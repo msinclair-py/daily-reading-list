@@ -41,7 +41,7 @@
         <span class="fb-readonly-badge {{ 'is-up' if card.initial_feedback == 'up' else ('is-down' if card.initial_feedback == 'down' else '') }}"
               data-readonly-feedback
               {% if not card.initial_feedback %}hidden{% endif %}>
-          {% if card.initial_feedback == 'up' %}&#9650; Rated Up{% elif card.initial_feedback == 'down' %}&#9660; Rated Down{% endif %}
+          {% if card.initial_feedback == 'up' %}&#9650; Feedback: Up{% elif card.initial_feedback == 'down' %}&#9660; Feedback: Down{% endif %}
         </span>
         {% endif %}
         <span class="flip-cue" aria-hidden="true">Brief &#8635;</span>

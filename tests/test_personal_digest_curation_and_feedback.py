@@ -426,7 +426,7 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
     assert store.find_personal_digest(zero_prof.profile_id, now.date()) is None
     assert zero_prof.last_curation_status == "skipped_empty_topics"
     assert store.find_personal_digest(mal_prof.profile_id, now.date()) is None
-    assert mal_prof.last_curation_status == "error"
+    assert mal_prof.last_curation_status == "config_error"
     assert mal_prof.last_curation_error is not None
     assert store.find_personal_digest(err_prof.profile_id, now.date()) is None
     assert err_prof.last_curation_status == "error"
@@ -846,9 +846,9 @@ def test_feedback_triage_round_robin_caps_at_six_per_sentiment_and_falls_back_to
     )
 
     # Day 1 Shared Digest publishes 11 Papers:
-    # - 7 matching Topic A ("metadynamics") -> all rated UP
-    # - 1 matching Topic B ("allosteric kinase") -> rated UP (must NOT be crowded out by the 7 Topic A items!)
-    # - 3 matching NEITHER Topic A nor Topic B ("cryo-tomography") -> all 3 rated DOWN (0 Topic-matched DOWN
+    # - 7 matching Topic A ("metadynamics") -> all marked UP Feedback
+    # - 1 matching Topic B ("allosteric kinase") -> marked UP Feedback (must NOT be crowded out by the 7 Topic A items!)
+    # - 3 matching NEITHER Topic A nor Topic B ("cryo-tomography") -> all 3 marked DOWN Feedback (0 Topic-matched DOWN
     #   items -> must fall back to at most 2 most-recent unmatched DOWN items!)
     day1_entries = (
         [
@@ -951,7 +951,7 @@ def test_feedback_triage_round_robin_caps_at_six_per_sentiment_and_falls_back_to
 
     # Record Quiet Allosteric Kinase UP earliest, then 7 Metadynamics UP later -> round-robin must STILL
     # include Quiet Allosteric Kinase inside the <= 6 UP cap!
-    for minute_offset, (pid, vote) in enumerate(
+    for minute_offset, (pid, sentiment) in enumerate(
         (
             ("2612.72001", "up"),
             *[(f"2612.7100{idx}", "up") for idx in range(1, 8)],
@@ -963,7 +963,7 @@ def test_feedback_triage_round_robin_caps_at_six_per_sentiment_and_falls_back_to
         assert (
             client.post(
                 "/profile/feedback",
-                json={"paper_id": pid, "sentiment": vote},
+                json={"paper_id": pid, "sentiment": sentiment},
                 headers={"X-CSRF-Token": csrf},
             ).status_code
             == 200

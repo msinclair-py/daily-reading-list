@@ -336,7 +336,7 @@ def _classify_personal_zero_state(
         # Configuration / curation error guard (GET / only)
         if is_home_route and (
             (topics_result is not None and not topics_result.is_valid)
-            or profile.last_curation_status == "error"
+            or profile.last_curation_status in {"config_error", "error"}
         ):
             return PersonalZeroStateView(
                 kind="curation_error_skipped",
@@ -556,7 +556,7 @@ def render_digest_page(
         else:
             shared_warnings_banner = SharedWarningsBannerView(
                 sanitized=True,
-                summary="Published from available Sources while partial upstream degradation occurred.",
+                summary="Published from available Sources while partial Source degradation occurred.",
                 items=(),
             )
 

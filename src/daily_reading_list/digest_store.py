@@ -23,6 +23,7 @@ from daily_reading_list.domain import (
     Paper,
     PersonalDigest,
     Profile,
+    ProfileCurationStatus,
     ProfileSession,
     ProfileStatus,
 )
@@ -107,6 +108,16 @@ def _hydrate_profile(row: sqlite3.Row) -> Profile:
     layout_val: LayoutPreference = (
         "field_grid" if str(row["default_layout"]) == "field_grid" else "workbench"
     )
+    raw_curation_status = row["last_curation_status"]
+    curation_status_val: ProfileCurationStatus | None = None
+    if raw_curation_status == "ok":
+        curation_status_val = "ok"
+    elif raw_curation_status == "skipped_empty_topics":
+        curation_status_val = "skipped_empty_topics"
+    elif raw_curation_status == "config_error":
+        curation_status_val = "config_error"
+    elif raw_curation_status == "error":
+        curation_status_val = "error"
     return Profile(
         profile_id=str(row["profile_id"]),
         handle=str(row["handle"]),
@@ -116,11 +127,7 @@ def _hydrate_profile(row: sqlite3.Row) -> Profile:
         default_layout=layout_val,
         created_at=_parse_utc_datetime(str(row["created_at"])),
         last_login_at=_parse_optional_utc_datetime(row["last_login_at"]),
-        last_curation_status=(
-            str(row["last_curation_status"])
-            if row["last_curation_status"] is not None
-            else None
-        ),
+        last_curation_status=curation_status_val,
         last_curation_error=(
             str(row["last_curation_error"])
             if row["last_curation_error"] is not None
@@ -835,7 +842,7 @@ class SqliteDigestStore:
         self,
         *,
         profile_id: str,
-        status: str | None,
+        status: ProfileCurationStatus | None,
         error: str | None,
         curated_at: datetime | None,
     ) -> None:
@@ -859,26 +866,16 @@ class SqliteDigestStore:
     def clear_profile_config_curation_error(self, *, profile_id: str) -> None:
         """Clear malformed-topics.json curation error immediately upon a valid `/profile/topics` save."""
         with self._write_tx() as conn:
-            row = conn.execute(
-                "SELECT last_curation_status, last_curation_error FROM profiles WHERE profile_id = ?",
+            conn.execute(
+                """
+                UPDATE profiles
+                SET last_curation_error = NULL,
+                    last_curation_status = NULL
+                WHERE profile_id = ?
+                  AND last_curation_status = 'config_error'
+                """,
                 (profile_id,),
-            ).fetchone()
-            if row is None:
-                return
-            err_text = str(row["last_curation_error"] or "")
-            if "topics.json" in err_text.lower() or "topic" in err_text.lower() or "json" in err_text.lower():
-                conn.execute(
-                    """
-                    UPDATE profiles
-                    SET last_curation_error = NULL,
-                        last_curation_status = CASE
-                            WHEN last_curation_status = 'error' THEN NULL
-                            ELSE last_curation_status
-                        END
-                    WHERE profile_id = ?
-                    """,
-                    (profile_id,),
-                )
+            )
 
     def create_session(
         self,

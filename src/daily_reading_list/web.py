@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -74,7 +75,7 @@ class _LoginThrottleTracker:
         return recent
 
     def retry_after_seconds(self, *, client_ip: str, handle: str, now: datetime) -> int | None:
-        for key in (f"ip:{client_ip}", f"acct:{client_ip}:{handle}"):
+        for key in (f"ip:{client_ip}", f"profile:{client_ip}:{handle}"):
             recent = self._prune(key, now)
             if len(recent) >= _LOGIN_THROTTLE_MAX_FAILURES:
                 oldest = recent[0]
@@ -83,13 +84,13 @@ class _LoginThrottleTracker:
         return None
 
     def record_failure(self, *, client_ip: str, handle: str, now: datetime) -> None:
-        for key in (f"ip:{client_ip}", f"acct:{client_ip}:{handle}"):
+        for key in (f"ip:{client_ip}", f"profile:{client_ip}:{handle}"):
             recent = self._prune(key, now)
             recent.append(now)
             self._failures_by_key[key] = recent
 
     def clear_success(self, *, client_ip: str, handle: str) -> None:
-        self._failures_by_key.pop(f"acct:{client_ip}:{handle}", None)
+        self._failures_by_key.pop(f"profile:{client_ip}:{handle}", None)
 
 
 def _sanitize_next_path(raw_next: str | None) -> str:
@@ -313,10 +314,13 @@ def _resolve_authenticated_session(
     if not db_path.is_file():
         return None
     store = SqliteDigestStore(db_path, read_only=False)
-    return store.authenticate_session(
+    auth_pair = store.authenticate_session(
         session_token_hash=hash_session_token(raw_cookie),
         now=runner.clock(),
     )
+    if auth_pair is not None:
+        request.state.sliding_session_token = raw_cookie
+    return auth_pair
 
 
 def _verify_csrf_and_origin(
@@ -398,6 +402,27 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
     )
     app.state.runner = runner
     login_throttler = _LoginThrottleTracker()
+
+    @app.middleware("http")
+    async def refresh_sliding_session_cookie(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        response = await call_next(request)
+        sliding_token = getattr(request.state, "sliding_session_token", None)
+        if isinstance(sliding_token, str) and sliding_token:
+            existing_cookies = response.headers.getlist("set-cookie")
+            if not any(hdr.startswith(f"{SESSION_COOKIE_NAME}=") for hdr in existing_cookies):
+                response.set_cookie(
+                    key=SESSION_COOKIE_NAME,
+                    value=sliding_token,
+                    max_age=SESSION_MAX_AGE_SECONDS,
+                    httponly=True,
+                    samesite="lax",
+                    secure=_should_use_secure_cookie(request),
+                    path="/",
+                )
+        return response
 
     @app.get("/", response_class=HTMLResponse)
     def get_latest_digest(request: Request) -> HTMLResponse:
@@ -513,6 +538,7 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
             read_only=False,
         )
         write_store.delete_session(session_token_hash=session.session_token_hash)
+        request.state.sliding_session_token = None
         redirect = RedirectResponse(url="/", status_code=303)
         redirect.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
         return redirect
@@ -604,39 +630,6 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
         if auth_pair is None:
             return RedirectResponse(url="/login?next=/profile/topics", status_code=303)
         profile, session = auth_pair
-
-        content_type = request.headers.get("content-type", "").lower()
-        is_json_req = "application/json" in content_type
-
-        if is_json_req:
-            if not _verify_csrf_and_origin(request, session):
-                return JSONResponse(
-                    {"detail": "CSRF or origin validation failed."},
-                    status_code=403,
-                )
-            raw_body_text = (await request.body()).decode("utf-8", errors="replace")
-            try:
-                parsed_doc = json.loads(raw_body_text)
-                validated_cfg = ProfileTopicsConfig.model_validate(parsed_doc)
-            except json.JSONDecodeError as exc:
-                return JSONResponse(
-                    {"errors": [f"Malformed JSON syntax at line {exc.lineno}: {exc.msg}."]},
-                    status_code=422,
-                )
-            except ValidationError as exc:
-                return JSONResponse(
-                    {"errors": format_validation_errors(exc)},
-                    status_code=422,
-                )
-            save_profile_topics_config(runner.workspace_dir, profile.handle, validated_cfg)
-            SqliteDigestStore(
-                runner.workspace_dir / "data" / "digests.sqlite3",
-                read_only=False,
-            ).clear_profile_config_curation_error(profile_id=profile.profile_id)
-            return JSONResponse(
-                validated_cfg.model_dump(mode="json", exclude_none=True),
-                status_code=200,
-            )
 
         form_data = await _parse_urlencoded_form(request)
         form_csrf = _first_form_value(form_data, "csrf_token")
@@ -852,7 +845,7 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
             is_home_route=False,
         )
 
-    @app.get("/pdfs/{filename}")
+    @app.api_route("/pdfs/{filename}", methods=["GET", "HEAD"])
     def get_cached_pdf(filename: str) -> Response:
         if (
             not filename

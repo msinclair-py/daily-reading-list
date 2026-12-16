@@ -344,15 +344,22 @@ def test_browser_sessions_login_throttling_csrf_origin_revocation_and_layout_pre
         == 422
     )
 
-    # 5. Sliding 30-day session expiry: activity at +20d extends session to +50d, while +31d idle expires
+    # 5. Sliding 30-day session expiry: activity at +20d extends both SQLite and browser Set-Cookie
+    #    Max-Age to +50d, while +31d idle expires
     login_moment = clock_state["now"]
     clock_state["now"] = login_moment + timedelta(days=20)
-    assert "@dr_chen" in client.get("/").text
+    day20_home = client.get("/")
+    assert "@dr_chen" in day20_home.text
+    assert "drl_session=" in day20_home.headers.get("set-cookie", "")
+    assert "Max-Age=2592000" in day20_home.headers.get("set-cookie", "")
     clock_state["now"] = login_moment + timedelta(days=40)
-    assert "@dr_chen" in client.get("/").text
+    day40_home = client.get("/")
+    assert "@dr_chen" in day40_home.text
+    assert "Max-Age=2592000" in day40_home.headers.get("set-cookie", "")
     clock_state["now"] = login_moment + timedelta(days=72)
     expired_home = client.get("/")
     assert "@dr_chen" not in expired_home.text
+    assert "drl_session=" not in expired_home.headers.get("set-cookie", "")
     assert "Profile Sign In" in expired_home.text
 
     # 6. Explicit CSRF-protected POST /logout revokes session

@@ -772,7 +772,7 @@ class HarnessRunner:
         if topics_res.config is None:
             write_store.update_profile_curation_status(
                 profile_id=profile.profile_id,
-                status="error",
+                status="config_error",
                 error=f"Malformed Personal Topics file (topics.json): {topics_res.error}",
                 curated_at=now,
             )

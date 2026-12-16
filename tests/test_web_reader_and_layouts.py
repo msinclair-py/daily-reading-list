@@ -289,12 +289,15 @@ def test_live_reader_routes_redirects_pdf_serving_and_desert_flip_card_dual_layo
     for doc_path in ("/docs", "/redoc", "/openapi.json"):
         assert client.get(doc_path).status_code == 404
 
-    # 2. Cold-start workspace (0 rows in digests): GET / returns 200 pending empty state;
+    # 2. Cold-start workspace (0 rows in digests): GET / returns 200 pending empty state
+    #    with Workbench rail + Field Grid login links and zero CLI commands leaked publicly;
     #    GET /digests/YYYY-MM-DD returns 404 linking back to /
     cold_home = client.get("/", follow_redirects=False)
     assert cold_home.status_code == 200
     assert "pending" in cold_home.text.lower() or "no digest" in cold_home.text.lower()
-    assert "/login" in cold_home.text
+    assert 'class="rail-action-btn" href="/login"' in cold_home.text
+    assert 'class="field-pill-link" href="/login"' in cold_home.text
+    assert "daily-reading-list run" not in cold_home.text
 
     cold_dated = client.get("/digests/2026-12-14")
     assert cold_dated.status_code == 404
@@ -341,12 +344,16 @@ def test_live_reader_routes_redirects_pdf_serving_and_desert_flip_card_dual_layo
     state["now"] = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
     assert main(("run",), runner=runner) == 0
 
-    # 5. /pdfs/* serves cached PDFs directly and blocks dotfiles / missing files
+    # 5. /pdfs/* serves cached PDFs directly (both GET and HEAD) and blocks dotfiles / missing files
     pdf_resp = client.get("/pdfs/2612.31003.pdf")
     assert pdf_resp.status_code == 200
     assert "application/pdf" in pdf_resp.headers["content-type"]
     assert pdf_resp.content == cached_pdf_bytes
+    pdf_head = client.head("/pdfs/2612.31003.pdf")
+    assert pdf_head.status_code == 200
+    assert "application/pdf" in pdf_head.headers["content-type"]
     assert client.get("/pdfs/.hidden.pdf").status_code == 404
+    assert client.head("/pdfs/.hidden.pdf").status_code == 404
     assert client.get("/pdfs/missing.pdf").status_code == 404
 
     # 6. GET / renders latest edition (2026-12-16) in-place with desert flip-card DOM/CSS/JS invariants
@@ -356,6 +363,7 @@ def test_live_reader_routes_redirects_pdf_serving_and_desert_flip_card_dual_layo
     dom.feed(home_resp.text)
 
     assert dom.body_layout == "workbench"
+    assert 'class="rail-action-btn" href="/login"' in home_resp.text
     assert dom.inspector_initially_hidden is True
     assert dom.drawer_initially_hidden is True
     assert dom.any_feedback_button is False

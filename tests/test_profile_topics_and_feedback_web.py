@@ -221,7 +221,7 @@ def test_dual_mode_profile_topics_editor_validation_cloning_and_malformed_json_r
         conn.execute(
             """
             UPDATE profiles
-            SET last_curation_status = 'error',
+            SET last_curation_status = 'config_error',
                 last_curation_error = 'Malformed topics.json prevented Personal Digest curation.'
             WHERE handle = 'rostova'
             """
@@ -245,6 +245,32 @@ def test_dual_mode_profile_topics_editor_validation_cloning_and_malformed_json_r
             "SELECT last_curation_error FROM profiles WHERE handle = 'rostova'"
         ).fetchone()[0]
         assert err_after is None
+
+        # Non-config runtime errors mentioning "Topic" or "JSON" must NOT be cleared by `/profile/topics`
+        conn.execute(
+            """
+            UPDATE profiles
+            SET last_curation_status = 'error',
+                last_curation_error = 'Personal Digest curation failed (Invalid JSON output for Topic Triage).'
+            WHERE handle = 'rostova'
+            """
+        )
+
+    assert (
+        client.post(
+            "/profile/topics",
+            data={"csrf_token": csrf, "action": "reset_empty"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    with sqlite3.connect(tmp_path / "data" / "digests.sqlite3") as conn:
+        preserved_runtime_err = conn.execute(
+            "SELECT last_curation_error FROM profiles WHERE handle = 'rostova'"
+        ).fetchone()[0]
+        assert preserved_runtime_err == (
+            "Personal Digest curation failed (Invalid JSON output for Topic Triage)."
+        )
 
 
 def test_three_state_feedback_api_reconciles_across_paper_identity_and_renders_history(
@@ -387,10 +413,10 @@ def test_three_state_feedback_api_reconciles_across_paper_identity_and_renders_h
     created_ts = fb_rows[0].created_at
 
     # Cross-version read reconciliation: Day 2 journal edition (doi:10.1021/acs.jctc.6c44001)
-    # reflects active `up` rating automatically!
+    # reflects active `up` Feedback automatically!
     day2_html = client.get("/digests/2026-12-15").text
     assert 'data-feedback="up"' in day2_html
-    assert "Rated Up" in day2_html
+    assert "Feedback: Up" in day2_html
 
     # Sibling Profile (@other_reader) sees zero Feedback leakage
     other_client = TestClient(app, base_url="http://127.0.0.1:8000")

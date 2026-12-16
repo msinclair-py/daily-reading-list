@@ -1018,7 +1018,7 @@
         {% else %}
           <div class="rail-profile-label">Public Visitor</div>
           <div class="rail-profile-name">Shared Digest Edition</div>
-          {% if profile and not dry_run %}
+          {% if not dry_run %}
           <div class="rail-profile-actions">
             <a class="rail-action-btn" href="/login">Profile Sign In &rarr;</a>
           </div>
@@ -1217,7 +1217,11 @@
       {% if not has_digest %}
         <section class="desert-empty-edition" data-pending-initial-digest>
           <h2>Initial Digest Curation Pending</h2>
-          <p>No published Shared Digest exists in SQLite yet. Run <code>daily-reading-list run</code> to curate and publish the first edition.</p>
+          {% if profile or dry_run %}
+          <p>No published Shared Digest exists in SQLite yet. Run <code>daily-reading-list run</code> on the host to curate and publish the first edition.</p>
+          {% else %}
+          <p>Initial Digest curation pending. No published Shared Digest is available yet.</p>
+          {% endif %}
         </section>
       {% else %}
         <!-- Field Grid Edition-Wide Topic Filter Toolbar -->
@@ -1439,6 +1443,23 @@
               : "Save as Profile Default";
           }
         );
+        if (state.layout === "workbench" && isAuthed && state.topicFilter && state.streamScope !== "all") {
+          var scopedChips = (filterMeta.workbench && filterMeta.workbench[state.streamScope]) || [];
+          var activeTopicLower = state.topicFilter.toLowerCase();
+          var existsInScope = scopedChips.some(function (chip) {
+            return chip.label.toLowerCase() === activeTopicLower;
+          });
+          if (!existsInScope) {
+            state.streamScope = "all";
+            Array.prototype.forEach.call(
+              document.querySelectorAll("[data-action='stream-scope']"),
+              function (btn) {
+                btn.classList.toggle("is-active", btn.getAttribute("data-scope") === "all");
+              }
+            );
+            renderWorkbenchTopicButtons();
+          }
+        }
         applyVisibilityAndFilters();
         syncExtendedContainers();
       }
@@ -1648,16 +1669,16 @@
             } else {
               badge.hidden = false;
               badge.className = "fb-readonly-badge " + (nextSentiment === "up" ? "is-up" : "is-down");
-              badge.textContent = nextSentiment === "up" ? "\u25b2 Rated Up" : "\u25bc Rated Down";
+              badge.textContent = nextSentiment === "up" ? "\u25b2 Feedback: Up" : "\u25bc Feedback: Down";
             }
           }
           Array.prototype.forEach.call(
             card.querySelectorAll("[data-action='feedback']"),
             function (btn) {
-              var vote = btn.getAttribute("data-sentiment");
-              btn.classList.toggle("is-up", vote === "up" && nextSentiment === "up");
-              btn.classList.toggle("is-down", vote === "down" && nextSentiment === "down");
-              btn.setAttribute("aria-pressed", vote === nextSentiment ? "true" : "false");
+              var sentiment = btn.getAttribute("data-sentiment");
+              btn.classList.toggle("is-up", sentiment === "up" && nextSentiment === "up");
+              btn.classList.toggle("is-down", sentiment === "down" && nextSentiment === "down");
+              btn.setAttribute("aria-pressed", sentiment === nextSentiment ? "true" : "false");
             }
           );
         });
@@ -1725,11 +1746,11 @@
         } else if (action === "feedback" && !isDryRun && isAuthed) {
           e.stopPropagation();
           var paperId = actionEl.getAttribute("data-paper-id");
-          var clickedVote = actionEl.getAttribute("data-sentiment");
+          var clickedSentiment = actionEl.getAttribute("data-sentiment");
           var ownerCard = document.querySelector("article[data-paper-id='" + CSS.escape(paperId) + "']") ||
                           actionEl.closest("article[data-paper-card]");
-          var currentVote = ownerCard ? (ownerCard.getAttribute("data-feedback") || "") : "";
-          var desired = currentVote === clickedVote ? null : clickedVote;
+          var currentSentiment = ownerCard ? (ownerCard.getAttribute("data-feedback") || "") : "";
+          var desired = currentSentiment === clickedSentiment ? null : clickedSentiment;
           submitFeedbackMutation(paperId, desired, ownerCard);
         } else if (action === "save-default-layout" && !isDryRun && isAuthed) {
           saveDefaultLayoutMutation(state.layout);

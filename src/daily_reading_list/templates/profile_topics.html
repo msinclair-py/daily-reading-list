@@ -492,7 +492,7 @@
           </div>
           {% endfor %}
         {% else %}
-          <p style="margin:0.25rem 0;color:#6A5749;font-size:0.88rem;">No Feedback judgments recorded yet. Flip any Paper card in a Shared or Personal Digest to rate its Brief.</p>
+          <p style="margin:0.25rem 0;color:#6A5749;font-size:0.88rem;">No Feedback judgments recorded yet. Flip any Paper card in a Shared or Personal Digest to record Feedback on its Brief.</p>
         {% endif %}
       </div>
     </details>
@@ -653,11 +653,11 @@
           var digestDate = fbBtn.getAttribute("data-digest-date");
           var act = fbBtn.getAttribute("data-fb-history-action");
           var current = row ? row.getAttribute("data-sentiment") : "up";
-          var nextVote = act === "clear" ? null : (current === "up" ? "down" : "up");
+          var nextSentiment = act === "clear" ? null : (current === "up" ? "down" : "up");
           fetch("/profile/feedback", {
             method: "POST",
             headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
-            body: JSON.stringify({ paper_id: paperId, sentiment: nextVote, digest_date: digestDate })
+            body: JSON.stringify({ paper_id: paperId, sentiment: nextSentiment, digest_date: digestDate })
           }).then(function (r) { return r.ok ? r.json() : null; }).then(function (data) {
             if (!data || !row) return;
             if (!data.sentiment) {

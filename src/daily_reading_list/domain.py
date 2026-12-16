@@ -13,6 +13,7 @@ FULL_TEXT_BASIS: Final = "Full Text"
 SynthesisBasis = Literal["Full Text", "Abstract Only"]
 LayoutPreference = Literal["workbench", "field_grid"]
 ProfileStatus = Literal["active", "disabled"]
+ProfileCurationStatus = Literal["ok", "skipped_empty_topics", "config_error", "error"]
 FeedbackSentiment = Literal["up", "down"]
 OriginDigestKind = Literal["personal", "shared"]
 
@@ -300,7 +301,7 @@ class Profile(BaseModel):
     default_layout: LayoutPreference = "workbench"
     created_at: datetime
     last_login_at: datetime | None = None
-    last_curation_status: str | None = None
+    last_curation_status: ProfileCurationStatus | None = None
     last_curation_error: str | None = None
     last_curated_at: datetime | None = None
 
