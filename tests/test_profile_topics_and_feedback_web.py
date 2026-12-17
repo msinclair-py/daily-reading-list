@@ -171,10 +171,10 @@ def test_dual_mode_profile_topics_editor_validation_cloning_and_malformed_json_r
     assert "Unsaved overlap intent" in overlap_resp.text
     assert topics_path.read_bytes() == saved_bytes_before_invalid
 
-    #    (c) Blank keywords, out-of-range max_papers (4), > 8 Topics, and forbidden settings/rss_feeds
+    #    (c) Blank keywords, out-of-range max_papers (7), > 8 Topics, and forbidden settings/rss_feeds
     for bad_payload in (
         {"topics": [{"name": "T1", "intent": "Intent", "keywords": ["valid", "   "]}]},
-        {"topics": [{"name": "T1", "intent": "Intent", "keywords": ["k1"], "max_papers": 4}]},
+        {"topics": [{"name": "T1", "intent": "Intent", "keywords": ["k1"], "max_papers": 7}]},
         {
             "topics": [
                 {"name": f"Topic {idx}", "intent": "Intent", "keywords": [f"kw{idx}"]}
@@ -456,3 +456,127 @@ def test_three_state_feedback_api_reconciles_across_paper_identity_and_renders_h
     assert clear_resp.json()["sentiment"] is None
     assert personal_store.list_feedback(lindqvist_prof.profile_id) == []
     assert 'data-feedback="down"' not in client.get("/digests/2026-12-15").text
+
+
+def test_profile_curation_settings_ui_validates_paper_limit_and_allowlisted_stage_models(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_workspace_configs(
+        tmp_path,
+        topics=[
+            {
+                "name": "Shared Biophysics",
+                "intent": "Shared biophysics intent.",
+                "keywords": ["biophysics"],
+            }
+        ],
+        models_config={
+            "active_profile": "alcf-default",
+            "profiles": {
+                "alcf-default": {
+                    "label": "GPT-OSS 120B (Tara)",
+                    "user_selectable": True,
+                    "provider": "openai_compatible",
+                    "model": "openai/gpt-oss-120b",
+                    "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+                    "structured_output_mode": "prompted",
+                    "auth": {"type": "alcf_globus", "service": "inference"},
+                },
+                "alcf-fast": {
+                    "label": "GPT-OSS 20B (Tara Fast)",
+                    "user_selectable": True,
+                    "provider": "openai_compatible",
+                    "model": "openai/gpt-oss-20b",
+                    "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+                    "structured_output_mode": "prompted",
+                    "auth": {"type": "alcf_globus", "service": "inference"},
+                },
+                "hidden-commercial": {
+                    "label": "Private Cloud GPT",
+                    "user_selectable": False,
+                    "provider": "openai",
+                    "model": "gpt-4o",
+                    "auth": {"type": "env", "env_var": "OPENAI_API_KEY"},
+                },
+            },
+        },
+    )
+    now = datetime(2026, 12, 17, 10, 0, tzinfo=UTC)
+    runner = HarnessRunner(workspace_dir=tmp_path, env={}, clock=lambda: now)
+    assert main(("profile", "create", "sato_1"), runner=runner) == 0
+    pw = _extract_password(capsys.readouterr().out)
+
+    client = TestClient(runner.create_web_app(), base_url="http://127.0.0.1:8000")
+    assert (
+        client.post(
+            "/login",
+            data={"handle": "sato_1", "password": pw, "next": "/profile/topics"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+
+    page = client.get("/profile/topics")
+    assert page.status_code == 200
+    assert "GPT-OSS 20B (Tara Fast)" in page.text
+    assert "Site Default — GPT-OSS 120B (Tara)" in page.text
+    assert "Private Cloud GPT" not in page.text
+    assert "hidden-commercial" not in page.text
+    csrf = _extract_csrf(page.text)
+
+    # Reject out-of-range daily paper limits (0, 7) and non-allowlisted models
+    for bad_data in (
+        {"csrf_token": csrf, "editor_mode": "raw", "raw_json": '{"topics": []}', "profile_max_papers": "0"},
+        {"csrf_token": csrf, "editor_mode": "raw", "raw_json": '{"topics": []}', "profile_max_papers": "7"},
+        {
+            "csrf_token": csrf,
+            "editor_mode": "raw",
+            "raw_json": '{"topics": []}',
+            "triage_model_profile": "hidden-commercial",
+        },
+        {
+            "csrf_token": csrf,
+            "editor_mode": "raw",
+            "raw_json": '{"topics": []}',
+            "summarizer_model_profile": "nonexistent-model",
+        },
+    ):
+        assert client.post("/profile/topics", data=bad_data).status_code == 422
+
+    # Valid save persists 5 Papers/day + distinct Triage & Summarizer models while keeping topics.json clean
+    ok_save = client.post(
+        "/profile/topics",
+        data={
+            "csrf_token": csrf,
+            "editor_mode": "cards",
+            "profile_max_papers": "5",
+            "triage_model_profile": "alcf-fast",
+            "summarizer_model_profile": "alcf-default",
+            "topic_name": ["Protein Folding"],
+            "topic_intent": ["Coarse-grained folding kinetics."],
+            "topic_keywords": ["protein folding"],
+            "topic_exclude_keywords": [""],
+            "topic_max_papers": ["5"],
+        },
+        follow_redirects=False,
+    )
+    assert ok_save.status_code == 303
+    topics_path = tmp_path / "data" / "profiles" / "sato_1" / "topics.json"
+    assert json.loads(topics_path.read_text(encoding="utf-8")) == {
+        "topics": [
+            {
+                "name": "Protein Folding",
+                "intent": "Coarse-grained folding kinetics.",
+                "keywords": ["protein folding"],
+                "exclude_keywords": [],
+                "max_papers": 5,
+            }
+        ]
+    }
+    saved_prof = runner._open_profile_store(read_only=True).find_profile_by_handle("sato_1")
+    assert saved_prof is not None
+    assert saved_prof.max_papers == 5
+    assert saved_prof.triage_model_profile == "alcf-fast"
+    assert saved_prof.summarizer_model_profile == "alcf-default"
+

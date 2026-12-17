@@ -50,8 +50,8 @@ daily-reading-list profile {create,list,reset-password,disable,enable,delete} ..
 daily-reading-list schedule {install [--time HH:MM],status,uninstall}
 ```
 
-- **`run`** — Curate the daily **Shared Digest** first, then curate up to 3-card **Personal Digests** for active **Profiles** with 1–8 Personal **Topics** (sharing a per-run **Source**, full-text, and synthesis cache). Pass `--profile HANDLE` to curate or catch up a single active **Profile** without mutating the **Shared Digest** or sibling **Profiles**, `--days` to override the lookback window, or `--dry-run` to render a `file://`-safe preview under `output/dry-run*.html`.
-- **`serve`** — Start the single-worker `uvicorn` FastAPI web application serving public **Shared Digests** (`/`, `/digests/{YYYY-MM-DD}`, `/pdfs/{filename}`) and cookie-authenticated **Profile** routes (`/login`, `/logout`, `/profile/topics`, `/profile/topics.json`, `/profile/preferences`, `/profile/feedback`).
+- **`run`** — Curate the daily **Shared Digest** first, then curate **Personal Digests** (1–6 cards/day per **Profile**, default 3, using each **Profile**'s selected **Triage** and **Summarizer** models) for active **Profiles** with 1–8 Personal **Topics** (sharing a per-run **Source**, full-text, and model-scoped synthesis cache). Pass `--profile HANDLE` to curate or catch up a single active **Profile** without mutating the **Shared Digest** or sibling **Profiles**, `--days` to override the lookback window, or `--dry-run` to render a `file://`-safe preview under `output/dry-run*.html`.
+- **`serve`** — Start the single-worker `uvicorn` FastAPI web application serving public **Shared Digests** (`/`, `/digests/{YYYY-MM-DD}`, `/pdfs/{filename}`) and cookie-authenticated **Profile** routes (`/login`, `/logout`, `/profile/topics`, `/profile/topics.json`, `/profile/password`, `/profile/preferences`, `/profile/feedback`).
 - **`profile`** — Operator-provisioned invite-only **Profile** management (`create <handle> [--display-name NAME]`, `list`, `reset-password <handle>`, `disable <handle>`, `enable <handle>`, `delete <handle>`). No self-signup route exists.
 - **`schedule`** — Install, inspect, or remove the user-level macOS `launchd` daily curation job (defaults to `07:00` local time).
 
@@ -59,7 +59,7 @@ daily-reading-list schedule {install [--time HH:MM],status,uninstall}
 
 - **[`topics.json`](topics.json)** — Global curation `settings` (`max_papers_per_digest`, `min_relevance_score`, `per_source_candidate_limit`, `triage_batch_size`, `initial_lookback_days`, `max_lookback_days`, `pdf_retention_days`, `mailto`, `rss_feeds`) and **Shared Digest** `topics` (`name`, natural-language `intent`, search `keywords`, `exclude_keywords`, optional `max_papers`).
 - **`data/profiles/<handle>/topics.json`** — Untracked, owner-only (`0700`) per-**Profile** Personal **Topics** (`0–8` **Topics**, editable in-browser via structured cards or raw JSON at `/profile/topics`, with optional cloning from **Shared Digest** **Topics**).
-- **[`models.json`](models.json)** — Named model endpoint `profiles` (`openai`, `anthropic`, `google-gla`, `openai_compatible`), `active_profile`, optional per-stage overrides (`triage_profile`, `summarizer_profile`), `structured_output_mode` (`auto`, `native`, `tool`, `prompted`), and runtime `auth` strategies (`alcf_globus` or `env`).
+- **[`models.json`](models.json)** — Named model endpoint `profiles` (`openai`, `anthropic`, `google-gla`, `openai_compatible`), `active_profile`, optional per-stage overrides (`triage_profile`, `summarizer_profile`), optional `label` and `user_selectable` allowlist flags for per-**Profile** **Triage**/Summarizer selection, `structured_output_mode` (`auto`, `native`, `tool`, `prompted`), and runtime `auth` strategies (`alcf_globus` or `env`).
 
 ### Environment Variables
 

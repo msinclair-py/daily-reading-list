@@ -868,3 +868,61 @@ def test_structured_output_modes_and_disabled_tool_calling_validate_triage_and_s
             in rendered_html
         )
     assert retried_prompted_triage is True
+
+
+def test_user_selectable_model_allowlist_and_per_profile_stage_override_resolution(
+    tmp_path: Path,
+) -> None:
+    models_file = tmp_path / "models.json"
+    models_file.write_text(
+        json.dumps(
+            {
+                "active_profile": "alcf-tara",
+                "profiles": {
+                    "alcf-tara": {
+                        "label": "GPT-OSS 120B (ALCF Tara)",
+                        "user_selectable": True,
+                        "provider": "openai_compatible",
+                        "model": "openai/gpt-oss-120b",
+                        "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+                        "structured_output_mode": "prompted",
+                        "auth": {"type": "alcf_globus", "service": "inference"},
+                    },
+                    "alcf-fast": {
+                        "user_selectable": True,
+                        "provider": "openai_compatible",
+                        "model": "openai/gpt-oss-20b",
+                        "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+                        "structured_output_mode": "prompted",
+                        "auth": {"type": "alcf_globus", "service": "inference"},
+                    },
+                    "private-cloud": {
+                        "provider": "openai",
+                        "model": "gpt-4o-mini",
+                        "auth": {"type": "env", "env_var": "OPENAI_API_KEY"},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_models_config(models_file)
+    selectable = cfg.user_selectable_profiles()
+    assert [name for name, _ in selectable] == ["alcf-tara", "alcf-fast"]
+    assert selectable[0][1].display_label("alcf-tara") == "GPT-OSS 120B (ALCF Tara)"
+    assert selectable[1][1].display_label("alcf-fast") == "alcf-fast (openai/gpt-oss-20b)"
+
+    adapter = _RecordingModelAdapter()
+    triage_stage, sum_stage, warnings = cfg.resolve_profile_stage_models(
+        env={},
+        model_resolver=adapter.resolve,
+        alcf_token_resolver=lambda _s: "tok-123",
+        triage_override="alcf-fast",
+        summarizer_override="private-cloud",
+    )
+    assert triage_stage.profile.model == "openai/gpt-oss-20b"
+    # Non-selectable override falls back cleanly to site default without resolving missing OPENAI_API_KEY
+    assert sum_stage.profile.model == "openai/gpt-oss-120b"
+    assert len(warnings) == 1
+    assert "private-cloud" in warnings[0]
+

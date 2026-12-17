@@ -230,6 +230,8 @@
     }
     input[type="text"],
     input[type="number"],
+    input[type="password"],
+    select.field-select,
     textarea {
       width: 100%;
       border: 1px solid #CBB9A3;
@@ -238,6 +240,45 @@
       border-radius: 7px;
       padding: 0.5rem 0.68rem;
       font-size: 0.88rem;
+    }
+    .curation-settings-card,
+    .password-change-card {
+      background: #FFFDF9;
+      border: 1px solid #D5C5B0;
+      border-radius: 11px;
+      padding: 1.15rem 1.25rem;
+    }
+    .curation-settings-card {
+      border-left: 4px solid #BF5630;
+      margin-bottom: 1.25rem;
+    }
+    .password-change-card {
+      border-left: 4px solid #5B493D;
+      margin-top: 1.6rem;
+    }
+    .section-card-title {
+      margin: 0 0 0.25rem;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.18rem;
+    }
+    .section-card-sub {
+      margin: 0 0 0.9rem;
+      color: #6A5749;
+      font-size: 0.84rem;
+      line-height: 1.45;
+    }
+    .curation-grid,
+    .password-grid {
+      display: grid;
+      grid-template-columns: 180px 1fr 1fr;
+      gap: 0.85rem;
+    }
+    .password-grid {
+      grid-template-columns: repeat(3, 1fr);
+    }
+    @media (max-width: 760px) {
+      .curation-grid,
+      .password-grid { grid-template-columns: 1fr; }
     }
     textarea.raw-json-area {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -325,13 +366,30 @@
 
   <main class="page-wrap">
     <div class="page-head">
-      <h1>Personal Topics &amp; Feedback</h1>
-      <p>Configure 0&ndash;8 Personal Topics (up to 3 daily Personal Digest slots total, taking effect on the next scheduled curation run). Leaving 0 Topics pauses Personal Digest curation while keeping Shared Digest browsing and Feedback active.</p>
+      <h1>Personal Digest, Topics &amp; Account</h1>
+      <p>Configure your daily Personal Digest capacity ({{ min_personal_papers }}&ndash;{{ max_personal_papers }} Papers/day), Triage and Summarizer models, and 0&ndash;8 Personal Topics (taking effect on the next scheduled curation run). Leaving 0 Topics pauses Personal Digest curation while keeping Shared Digest browsing and Feedback active.</p>
     </div>
 
     {% if saved_notice %}
     <div class="banner banner-ok" role="status">
-      <strong>Personal Topics Saved</strong> &mdash; Changes were written atomically and take effect on the next scheduled Personal Digest curation run.
+      <strong>Personal Topics &amp; Settings Saved</strong> &mdash; Changes were saved atomically and take effect on the next scheduled Personal Digest curation run.
+    </div>
+    {% endif %}
+
+    {% if password_changed_notice %}
+    <div class="banner banner-ok" role="status" data-password-changed>
+      <strong>Password Updated</strong> &mdash; Your password has been changed and any other active browser sessions have been signed out.
+    </div>
+    {% endif %}
+
+    {% if password_errors %}
+    <div class="banner banner-error" role="alert" data-password-errors>
+      <strong>Unable to Update Password:</strong>
+      <ul>
+        {% for err in password_errors %}
+        <li>{{ err }}</li>
+        {% endfor %}
+      </ul>
     </div>
     {% endif %}
 
@@ -367,35 +425,70 @@
     </div>
     {% endif %}
 
-    <div class="toolbar-row">
-      <div class="mode-switch" role="tablist" aria-label="Topic Editor Mode">
-        <button type="button"
-                class="mode-btn {{ 'is-active' if editor_mode == 'cards' else '' }}"
-                data-mode-btn="cards">Structured Cards</button>
-        <button type="button"
-                class="mode-btn {{ 'is-active' if editor_mode == 'raw' else '' }}"
-                data-mode-btn="raw">Edit Raw JSON</button>
-      </div>
-
-      <div class="clone-bar" aria-label="Clone from Shared Topics">
-        <label for="shared-topic-picker" style="font-size:0.8rem;font-weight:700;color:#6A5749;">Clone from Shared Topics:</label>
-        <select id="shared-topic-picker" class="clone-select">
-          {% if shared_topics %}
-            {% for st in shared_topics %}
-            <option value="{{ loop.index0 }}">{{ st.name }}</option>
-            {% endfor %}
-          {% else %}
-            <option value="">No Shared Topics available</option>
-          {% endif %}
-        </select>
-        <button type="button" class="secondary-btn" id="clone-shared-btn" {% if not shared_topics %}disabled{% endif %}>+ Clone Topic</button>
-        <button type="button" class="secondary-btn" id="add-blank-topic-btn">+ New Topic</button>
-      </div>
-    </div>
-
     <form method="post" action="/profile/topics" id="topics-editor-form">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input type="hidden" name="editor_mode" id="editor-mode-input" value="{{ editor_mode }}">
+
+      <section class="curation-settings-card" aria-label="Personal Digest Curation Settings">
+        <h2 class="section-card-title">Personal Digest Curation Settings</h2>
+        <p class="section-card-sub">Choose how many Papers to curate per daily Personal Digest and which operator-approved models run Triage and Paper synthesis.</p>
+        <div class="curation-grid">
+          <div class="field-block" style="margin-bottom:0;">
+            <label for="profile-max-papers-select">Daily Paper Limit <span class="field-hint">({{ min_personal_papers }}&ndash;{{ max_personal_papers }})</span></label>
+            <select id="profile-max-papers-select" name="profile_max_papers" class="field-select">
+              {% for count_opt in range(min_personal_papers, max_personal_papers + 1) %}
+              <option value="{{ count_opt }}" {% if prefs_draft.max_papers == (count_opt|string) %}selected{% endif %}>
+                {{ count_opt }} {{ 'Paper' if count_opt == 1 else 'Papers' }} / day{% if count_opt == 3 %} (Default){% endif %}
+              </option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="field-block" style="margin-bottom:0;">
+            <label for="triage-model-select">Triage Model <span class="field-hint">(relevance scoring)</span></label>
+            <select id="triage-model-select" name="triage_model_profile" class="field-select">
+              <option value="" {% if not prefs_draft.triage_model_profile %}selected{% endif %}>{{ default_triage_label }}</option>
+              {% for opt in selectable_models %}
+              <option value="{{ opt.name }}" {% if prefs_draft.triage_model_profile == opt.name %}selected{% endif %}>{{ opt.label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="field-block" style="margin-bottom:0;">
+            <label for="summarizer-model-select">Summarizer Model <span class="field-hint">(Brief &amp; Extended Summary)</span></label>
+            <select id="summarizer-model-select" name="summarizer_model_profile" class="field-select">
+              <option value="" {% if not prefs_draft.summarizer_model_profile %}selected{% endif %}>{{ default_summarizer_label }}</option>
+              {% for opt in selectable_models %}
+              <option value="{{ opt.name }}" {% if prefs_draft.summarizer_model_profile == opt.name %}selected{% endif %}>{{ opt.label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+      </section>
+
+      <div class="toolbar-row">
+        <div class="mode-switch" role="tablist" aria-label="Topic Editor Mode">
+          <button type="button"
+                  class="mode-btn {{ 'is-active' if editor_mode == 'cards' else '' }}"
+                  data-mode-btn="cards">Structured Cards</button>
+          <button type="button"
+                  class="mode-btn {{ 'is-active' if editor_mode == 'raw' else '' }}"
+                  data-mode-btn="raw">Edit Raw JSON</button>
+        </div>
+
+        <div class="clone-bar" aria-label="Clone from Shared Topics">
+          <label for="shared-topic-picker" style="font-size:0.8rem;font-weight:700;color:#6A5749;">Clone from Shared Topics:</label>
+          <select id="shared-topic-picker" class="clone-select">
+            {% if shared_topics %}
+              {% for st in shared_topics %}
+              <option value="{{ loop.index0 }}">{{ st.name }}</option>
+              {% endfor %}
+            {% else %}
+              <option value="">No Shared Topics available</option>
+            {% endif %}
+          </select>
+          <button type="button" class="secondary-btn" id="clone-shared-btn" {% if not shared_topics %}disabled{% endif %}>+ Clone Topic</button>
+          <button type="button" class="secondary-btn" id="add-blank-topic-btn">+ New Topic</button>
+        </div>
+      </div>
 
       <!-- Mode 1: Structured Topic Cards -->
       <section id="cards-editor-pane" {% if editor_mode != 'cards' %}hidden{% endif %}>
@@ -412,8 +505,8 @@
                 <input type="text" name="topic_name" value="{{ card.name }}" maxlength="80">
               </div>
               <div>
-                <label>Max Papers <span class="field-hint">(optional 1&ndash;3)</span></label>
-                <input type="text" name="topic_max_papers" value="{{ card.max_papers }}" placeholder="1-3">
+                <label>Max Papers <span class="field-hint">(optional 1&ndash;{{ max_personal_papers }})</span></label>
+                <input type="text" name="topic_max_papers" value="{{ card.max_papers }}" placeholder="1-{{ max_personal_papers }}">
               </div>
             </div>
             <div class="field-block">
@@ -445,7 +538,7 @@
       </section>
 
       <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.8rem;margin-top:1.25rem;">
-        <button type="submit" class="primary-btn">Save Personal Topics</button>
+        <button type="submit" class="primary-btn">Save Personal Topics &amp; Settings</button>
         <span style="font-size:0.81rem;color:#6A5749;" id="sync-status-note"></span>
       </div>
     </form>
@@ -496,6 +589,48 @@
         {% endif %}
       </div>
     </details>
+
+    <!-- Self-Service Account Security: Change Password -->
+    <section class="password-change-card" aria-label="Change Password">
+      <h2 class="section-card-title">Change Password</h2>
+      <p class="section-card-sub">Replace your administrator-issued password with a new password (at least 8 characters). Changing your password keeps this browser signed in and signs out any other active sessions.</p>
+      <form method="post" action="/profile/password">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="password-grid">
+          <div class="field-block" style="margin-bottom:0;">
+            <label for="current-password-input">Current Password</label>
+            <input id="current-password-input"
+                   type="password"
+                   name="current_password"
+                   autocomplete="current-password"
+                   required>
+          </div>
+          <div class="field-block" style="margin-bottom:0;">
+            <label for="new-password-input">New Password <span class="field-hint">(8+ chars)</span></label>
+            <input id="new-password-input"
+                   type="password"
+                   name="new_password"
+                   minlength="8"
+                   maxlength="256"
+                   autocomplete="new-password"
+                   required>
+          </div>
+          <div class="field-block" style="margin-bottom:0;">
+            <label for="confirm-password-input">Confirm New Password</label>
+            <input id="confirm-password-input"
+                   type="password"
+                   name="confirm_password"
+                   minlength="8"
+                   maxlength="256"
+                   autocomplete="new-password"
+                   required>
+          </div>
+        </div>
+        <div style="margin-top:0.95rem;">
+          <button type="submit" class="secondary-btn">Update Password</button>
+        </div>
+      </form>
+    </section>
   </main>
 
   <script id="shared-topics-data" type="application/json">{{ shared_topics_json | safe }}</script>
@@ -565,8 +700,8 @@
           '<div class="field-grid">' +
             '<div><label>Topic Name <span class="field-hint">(1\u201380 chars, unique)</span></label>' +
             '<input type="text" name="topic_name" value="' + escAttr(topicObj.name || "") + '" maxlength="80"></div>' +
-            '<div><label>Max Papers <span class="field-hint">(optional 1\u20133)</span></label>' +
-            '<input type="text" name="topic_max_papers" value="' + escAttr(maxP) + '" placeholder="1-3"></div>' +
+            '<div><label>Max Papers <span class="field-hint">(optional 1\u2013{{ max_personal_papers }})</span></label>' +
+            '<input type="text" name="topic_max_papers" value="' + escAttr(maxP) + '" placeholder="1-{{ max_personal_papers }}"></div>' +
           '</div>' +
           '<div class="field-block"><label>Natural-Language Intent <span class="field-hint">(1\u2013600 chars)</span></label>' +
           '<textarea name="topic_intent" rows="2" maxlength="600">' + escAttr(topicObj.intent || "") + '</textarea></div>' +

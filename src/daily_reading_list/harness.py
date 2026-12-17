@@ -87,7 +87,6 @@ from daily_reading_list.sources import SourceDiscoveryCache, build_sources
 from daily_reading_list.web import build_web_app
 
 ServerRunner = Callable[[FastAPI, str, int], None]
-_PERSONAL_DIGEST_CAP = 3
 
 
 @dataclass(frozen=True)
@@ -129,7 +128,12 @@ class _RunCurationCache:
         default_factory=list
     )
     _synthesis_cache: list[
-        tuple[PaperIdentity, tuple[tuple[str, str], ...], tuple[SynthesisBasis, PaperSynthesis]]
+        tuple[
+            PaperIdentity,
+            tuple[str, str, str],
+            tuple[tuple[str, str], ...],
+            tuple[SynthesisBasis, PaperSynthesis],
+        ]
     ] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -200,9 +204,18 @@ class _RunCurationCache:
         full_text: ExtractedFullText | None,
     ) -> tuple[SynthesisBasis, PaperSynthesis]:
         ident = PaperIdentity.from_paper(paper)
+        summarizer_key = (
+            summarizer_stage.profile.provider,
+            summarizer_stage.profile.model,
+            summarizer_stage.profile.base_url or "",
+        )
         canonical_topics = tuple(sorted((t.name, t.intent) for t in matched_topics))
-        for cached_ident, cached_topics, cached_result in self._synthesis_cache:
-            if cached_topics == canonical_topics and ident.overlaps(cached_ident):
+        for cached_ident, cached_model_key, cached_topics, cached_result in self._synthesis_cache:
+            if (
+                cached_model_key == summarizer_key
+                and cached_topics == canonical_topics
+                and ident.overlaps(cached_ident)
+            ):
                 return cached_result
         result = summarize_paper(
             stage_model=summarizer_stage,
@@ -210,7 +223,7 @@ class _RunCurationCache:
             matched_topics=matched_topics,
             full_text=full_text,
         )
-        self._synthesis_cache.append((ident, canonical_topics, result))
+        self._synthesis_cache.append((ident, summarizer_key, canonical_topics, result))
         return result
 
 
@@ -523,7 +536,7 @@ class HarnessRunner:
             if topics_res.config is None or not topics_res.config.topics:
                 continue
             existing_pd = personal_store.find_personal_digest(prof.profile_id, digest_date)
-            if existing_pd is not None and len(existing_pd.papers) >= _PERSONAL_DIGEST_CAP:
+            if existing_pd is not None and len(existing_pd.papers) >= prof.max_papers:
                 continue
             last_ts = personal_store.get_latest_personal_digest_timestamp(prof.profile_id)
             prof_win = settings.compute_lookback_window(
@@ -543,10 +556,12 @@ class HarnessRunner:
         days: int | None,
         dry_run: bool,
     ) -> Path:
+        resolved_models: dict[str, ResolvedStageModel] = {}
         triage_stage, summarizer_stage = models_config.resolve_stage_models(
             env=self._env,
             model_resolver=self._model_resolver,
             alcf_token_resolver=self._alcf_token_resolver,
+            resolved_cache=resolved_models,
         )
         settings = topics_config.settings
         runtime = _ResolvedCurationRuntime(
@@ -628,7 +643,9 @@ class HarnessRunner:
                 profile_store=write_profile_store,
                 personal_store=write_personal_store,
                 cache=cache,
-                runtime=runtime,
+                settings=settings,
+                models_config=models_config,
+                resolved_models=resolved_models,
                 profile=prof,
                 digest_date=digest_date,
                 now=now,
@@ -649,7 +666,9 @@ class HarnessRunner:
         profile_store: SqliteProfileStore,
         personal_store: SqlitePersonalDigestStore,
         cache: _RunCurationCache,
-        runtime: _ResolvedCurationRuntime,
+        settings: CurationSettings,
+        models_config: ModelsConfig,
+        resolved_models: dict[str, ResolvedStageModel],
         profile: Profile,
         digest_date: date,
         now: datetime,
@@ -681,12 +700,12 @@ class HarnessRunner:
 
         existing_pd = personal_store.find_personal_digest(profile.profile_id, digest_date)
         existing_papers = existing_pd.papers if existing_pd is not None else []
-        if len(existing_papers) >= _PERSONAL_DIGEST_CAP:
+        if len(existing_papers) >= profile.max_papers:
             return
 
         fingerprint = topics_res.config.canonical_fingerprint()
         last_ts = personal_store.get_latest_personal_digest_timestamp(profile.profile_id)
-        prof_window = runtime.settings.compute_lookback_window(
+        prof_window = settings.compute_lookback_window(
             now=now,
             days_override=days,
             last_digest_timestamp=last_ts,
@@ -699,33 +718,46 @@ class HarnessRunner:
         feedback_items = personal_store.list_feedback(profile.profile_id)
 
         try:
+            prof_triage, prof_sum, model_warnings = models_config.resolve_profile_stage_models(
+                env=self._env,
+                model_resolver=self._model_resolver,
+                alcf_token_resolver=self._alcf_token_resolver,
+                triage_override=profile.triage_model_profile,
+                summarizer_override=profile.summarizer_model_profile,
+                resolved_cache=resolved_models,
+            )
+            prof_runtime = _ResolvedCurationRuntime(
+                settings=settings,
+                triage_stage=prof_triage,
+                summarizer_stage=prof_sum,
+            )
             outcome = self._curate_digest_pass(
                 cache=cache,
-                runtime=runtime,
+                runtime=prof_runtime,
                 topics=prof_topics,
                 window=prof_window,
                 last_watermark_timestamp=last_ts,
                 excluded_identity=excluded_for_triage,
                 existing_papers=existing_papers,
-                max_slots=_PERSONAL_DIGEST_CAP,
+                max_slots=profile.max_papers,
                 selection_mode="personal",
                 feedback_items=feedback_items,
                 dry_run=False,
             )
         except (
             AlcfAuthenticationError,
-            EnvAuthenticationError,
             TotalSourceOutageError,
         ):
             raise
         except (
+            EnvAuthenticationError,
             TotalSummarizationOutageError,
             AgentRunError,
             httpx.HTTPError,
             TimeoutError,
             ConnectionError,
         ) as exc:
-            if is_model_authentication_error(exc):
+            if is_model_authentication_error(exc) and not isinstance(exc, EnvAuthenticationError):
                 raise
             profile_store.update_profile_curation_status(
                 profile_id=profile.profile_id,
@@ -742,7 +774,7 @@ class HarnessRunner:
             topics_fingerprint=fingerprint,
             seen_candidates=outcome.scored_candidates,
             new_papers=outcome.new_papers,
-            warnings=outcome.warnings,
+            warnings=[*model_warnings, *outcome.warnings],
             watermark_at=outcome.watermark_at,
         )
 
@@ -789,10 +821,12 @@ class HarnessRunner:
             )
             raise ProfileCliError(msg)
 
-        triage_stage, summarizer_stage = models_config.resolve_stage_models(
+        triage_stage, summarizer_stage, model_warnings = models_config.resolve_profile_stage_models(
             env=self._env,
             model_resolver=self._model_resolver,
             alcf_token_resolver=self._alcf_token_resolver,
+            triage_override=prof.triage_model_profile,
+            summarizer_override=prof.summarizer_model_profile,
         )
         settings = topics_config.settings
         runtime = _ResolvedCurationRuntime(
@@ -803,7 +837,7 @@ class HarnessRunner:
         read_personal_store = self._open_personal_store(read_only=True)
         existing_pd = read_personal_store.find_personal_digest(prof.profile_id, digest_date)
         existing_papers = existing_pd.papers if existing_pd is not None else []
-        if len(existing_papers) >= _PERSONAL_DIGEST_CAP:
+        if len(existing_papers) >= prof.max_papers:
             prune_legacy_static_html(self._output_dir)
             return read_digest_store.db_path
 
@@ -832,7 +866,7 @@ class HarnessRunner:
                 last_watermark_timestamp=last_ts,
                 excluded_identity=excluded,
                 existing_papers=existing_papers,
-                max_slots=_PERSONAL_DIGEST_CAP,
+                max_slots=prof.max_papers,
                 selection_mode="personal",
                 feedback_items=feedback_items,
                 dry_run=False,
@@ -864,7 +898,7 @@ class HarnessRunner:
             topics_fingerprint=fingerprint,
             seen_candidates=outcome.scored_candidates,
             new_papers=outcome.new_papers,
-            warnings=outcome.warnings,
+            warnings=[*model_warnings, *outcome.warnings],
             watermark_at=outcome.watermark_at,
         )
         prune_legacy_static_html(self._output_dir)
@@ -905,18 +939,36 @@ class HarnessRunner:
             last_digest_timestamp=last_prof_ts,
         )
 
-        need_llm = (persisted_today_shared is None) or bool(prof_topics)
-        runtime: _ResolvedCurationRuntime | None = None
-        if need_llm:
+        resolved_models: dict[str, ResolvedStageModel] = {}
+        shared_runtime: _ResolvedCurationRuntime | None = None
+        if persisted_today_shared is None:
             triage_stage, summarizer_stage = models_config.resolve_stage_models(
                 env=self._env,
                 model_resolver=self._model_resolver,
                 alcf_token_resolver=self._alcf_token_resolver,
+                resolved_cache=resolved_models,
             )
-            runtime = _ResolvedCurationRuntime(
+            shared_runtime = _ResolvedCurationRuntime(
                 settings=settings,
                 triage_stage=triage_stage,
                 summarizer_stage=summarizer_stage,
+            )
+
+        prof_runtime: _ResolvedCurationRuntime | None = None
+        prof_model_warnings: list[str] = []
+        if prof_topics:
+            prof_triage, prof_sum, prof_model_warnings = models_config.resolve_profile_stage_models(
+                env=self._env,
+                model_resolver=self._model_resolver,
+                alcf_token_resolver=self._alcf_token_resolver,
+                triage_override=prof.triage_model_profile,
+                summarizer_override=prof.summarizer_model_profile,
+                resolved_cache=resolved_models,
+            )
+            prof_runtime = _ResolvedCurationRuntime(
+                settings=settings,
+                triage_stage=prof_triage,
+                summarizer_stage=prof_sum,
             )
 
         last_shared_ts = read_digest_store.get_latest_digest_timestamp()
@@ -937,10 +989,10 @@ class HarnessRunner:
             reused_persisted_shared = True
             shared_exclusion = read_digest_store.get_published_shared_digest_identity()
         else:
-            assert runtime is not None
+            assert shared_runtime is not None
             shared_outcome = self._curate_digest_pass(
                 cache=cache,
-                runtime=runtime,
+                runtime=shared_runtime,
                 topics=topics_config.topics,
                 window=shared_window,
                 last_watermark_timestamp=last_shared_ts,
@@ -967,7 +1019,7 @@ class HarnessRunner:
 
         preview_personal: PersonalDigest | None = None
         if prof_topics:
-            assert runtime is not None
+            assert prof_runtime is not None
             fingerprint = topics_res.config.canonical_fingerprint()
             excluded = read_personal_store.build_triage_exclusion_identity(
                 profile_id=prof.profile_id,
@@ -976,13 +1028,13 @@ class HarnessRunner:
             )
             prof_outcome = self._curate_digest_pass(
                 cache=cache,
-                runtime=runtime,
+                runtime=prof_runtime,
                 topics=prof_topics,
                 window=prof_window,
                 last_watermark_timestamp=last_prof_ts,
                 excluded_identity=excluded,
                 existing_papers=(),
-                max_slots=_PERSONAL_DIGEST_CAP,
+                max_slots=prof.max_papers,
                 selection_mode="personal",
                 feedback_items=feedback_items,
                 dry_run=True,
@@ -992,7 +1044,7 @@ class HarnessRunner:
                 digest_date=digest_date,
                 generated_at=now,
                 papers=sorted(prof_outcome.new_papers, key=DigestPaper.rank_key),
-                warnings=prof_outcome.warnings,
+                warnings=[*prof_model_warnings, *prof_outcome.warnings],
                 topics_fingerprint=fingerprint,
                 watermark_at=prof_outcome.watermark_at,
             )

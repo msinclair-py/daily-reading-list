@@ -155,10 +155,17 @@ class ModelProfile(BaseModel):
 
     provider: ProviderType
     model: NonBlankStr
+    label: NonBlankStr | None = None
+    user_selectable: bool = False
     base_url: str | None = None
     structured_output_mode: StructuredOutputStrategy = "auto"
     supports_tools: bool = True
     auth: AuthConfig | None = None
+
+    def display_label(self, profile_name: str) -> str:
+        if self.label is not None:
+            return self.label
+        return f"{profile_name} ({self.model})"
 
     @model_validator(mode="after")
     def _validate_profile_constraints(self) -> Self:
@@ -240,28 +247,118 @@ class ModelsConfig(BaseModel):
         triage_name, summarizer_name = self.stage_profile_names()
         return self.profiles[triage_name], self.profiles[summarizer_name]
 
+    def user_selectable_profiles(self) -> list[tuple[str, ModelProfile]]:
+        return [(name, prof) for name, prof in self.profiles.items() if prof.user_selectable]
+
+    def is_user_selectable(self, profile_name: str) -> bool:
+        prof = self.profiles.get(profile_name)
+        return prof is not None and prof.user_selectable
+
+    def resolve_named_model(
+        self,
+        profile_name: str,
+        *,
+        env: Mapping[str, str],
+        model_resolver: ModelResolver,
+        alcf_token_resolver: AlcfTokenResolver | None = None,
+        resolved_cache: dict[str, ResolvedStageModel] | None = None,
+    ) -> ResolvedStageModel:
+        if resolved_cache is not None and profile_name in resolved_cache:
+            return resolved_cache[profile_name]
+        profile = self.profiles[profile_name]
+        api_key = profile.resolve_api_key(
+            env,
+            alcf_token_resolver=alcf_token_resolver,
+        )
+        resolved = ResolvedStageModel(
+            profile=profile,
+            model=model_resolver(profile, api_key),
+        )
+        if resolved_cache is not None:
+            resolved_cache[profile_name] = resolved
+        return resolved
+
     def resolve_stage_models(
         self,
         *,
         env: Mapping[str, str],
         model_resolver: ModelResolver,
         alcf_token_resolver: AlcfTokenResolver | None = None,
+        resolved_cache: dict[str, ResolvedStageModel] | None = None,
     ) -> tuple[ResolvedStageModel, ResolvedStageModel]:
         """Resolve runtime credentials and Models for Triage and Summarizer stages."""
         triage_name, summarizer_name = self.stage_profile_names()
-        resolved_by_name: dict[str, ResolvedStageModel] = {}
-        for profile_name in (triage_name, summarizer_name):
-            if profile_name not in resolved_by_name:
-                profile = self.profiles[profile_name]
-                api_key = profile.resolve_api_key(
-                    env,
-                    alcf_token_resolver=alcf_token_resolver,
+        cache = resolved_cache if resolved_cache is not None else {}
+        triage_resolved = self.resolve_named_model(
+            triage_name,
+            env=env,
+            model_resolver=model_resolver,
+            alcf_token_resolver=alcf_token_resolver,
+            resolved_cache=cache,
+        )
+        summarizer_resolved = self.resolve_named_model(
+            summarizer_name,
+            env=env,
+            model_resolver=model_resolver,
+            alcf_token_resolver=alcf_token_resolver,
+            resolved_cache=cache,
+        )
+        return triage_resolved, summarizer_resolved
+
+    def resolve_profile_stage_models(
+        self,
+        *,
+        env: Mapping[str, str],
+        model_resolver: ModelResolver,
+        alcf_token_resolver: AlcfTokenResolver | None = None,
+        triage_override: str | None = None,
+        summarizer_override: str | None = None,
+        resolved_cache: dict[str, ResolvedStageModel] | None = None,
+    ) -> tuple[ResolvedStageModel, ResolvedStageModel, list[str]]:
+        """Resolve per-Profile Triage & Summarizer stage models with safe site-default fallback."""
+        default_triage, default_summarizer = self.stage_profile_names()
+        warnings: list[str] = []
+
+        if triage_override is not None:
+            if self.is_user_selectable(triage_override):
+                chosen_triage = triage_override
+            else:
+                chosen_triage = default_triage
+                warnings.append(
+                    f"Configured Triage model '{triage_override}' is no longer selectable; "
+                    f"used site default '{default_triage}' instead."
                 )
-                resolved_by_name[profile_name] = ResolvedStageModel(
-                    profile=profile,
-                    model=model_resolver(profile, api_key),
+        else:
+            chosen_triage = default_triage
+
+        if summarizer_override is not None:
+            if self.is_user_selectable(summarizer_override):
+                chosen_summarizer = summarizer_override
+            else:
+                chosen_summarizer = default_summarizer
+                warnings.append(
+                    f"Configured Summarizer model '{summarizer_override}' is no longer selectable; "
+                    f"used site default '{default_summarizer}' instead."
                 )
-        return resolved_by_name[triage_name], resolved_by_name[summarizer_name]
+        else:
+            chosen_summarizer = default_summarizer
+
+        cache = resolved_cache if resolved_cache is not None else {}
+        triage_resolved = self.resolve_named_model(
+            chosen_triage,
+            env=env,
+            model_resolver=model_resolver,
+            alcf_token_resolver=alcf_token_resolver,
+            resolved_cache=cache,
+        )
+        summarizer_resolved = self.resolve_named_model(
+            chosen_summarizer,
+            env=env,
+            model_resolver=model_resolver,
+            alcf_token_resolver=alcf_token_resolver,
+            resolved_cache=cache,
+        )
+        return triage_resolved, summarizer_resolved, warnings
 
 
 def load_topics_config(path: Path) -> TopicsConfig:

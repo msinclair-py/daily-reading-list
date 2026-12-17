@@ -51,6 +51,11 @@ def digests_columns(conn: sqlite3.Connection) -> set[str]:
     return {str(row["name"]) for row in rows}
 
 
+def profiles_columns(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute("PRAGMA table_info(profiles)").fetchall()
+    return {str(row["name"]) for row in rows}
+
+
 class _SqliteStoreBase:
     """Common WAL-mode SQLite connection, snapshot reader, and schema manager (`ADR-0003`)."""
 
@@ -192,6 +197,9 @@ class _SqliteStoreBase:
                     status TEXT NOT NULL CHECK (status IN ('active', 'disabled')),
                     default_layout TEXT NOT NULL DEFAULT 'workbench'
                         CHECK (default_layout IN ('workbench', 'field_grid')),
+                    max_papers INTEGER NOT NULL DEFAULT 3,
+                    triage_model_profile TEXT,
+                    summarizer_model_profile TEXT,
                     created_at TEXT NOT NULL,
                     last_login_at TEXT,
                     last_curation_status TEXT,
@@ -200,6 +208,15 @@ class _SqliteStoreBase:
                 )
                 """
             )
+            prof_cols = profiles_columns(conn)
+            if "max_papers" not in prof_cols:
+                conn.execute(
+                    "ALTER TABLE profiles ADD COLUMN max_papers INTEGER NOT NULL DEFAULT 3"
+                )
+            if "triage_model_profile" not in prof_cols:
+                conn.execute("ALTER TABLE profiles ADD COLUMN triage_model_profile TEXT")
+            if "summarizer_model_profile" not in prof_cols:
+                conn.execute("ALTER TABLE profiles ADD COLUMN summarizer_model_profile TEXT")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS profile_sessions (
