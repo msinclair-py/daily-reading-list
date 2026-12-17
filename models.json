@@ -17,10 +17,49 @@
       }
     },
     "alcf-tara-gpt-oss-20b": {
-      "label": "GPT-OSS 20B (ALCF Tara — Fast)",
+      "label": "GPT-OSS 20B (ALCF Tara)",
       "user_selectable": true,
       "provider": "openai_compatible",
       "model": "openai/gpt-oss-20b",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-tara-mistral-large-4": {
+      "label": "Mistral Large 4 (ALCF Tara)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "mistral-large-4",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-tara-nemotron-3-ultra": {
+      "label": "Nemotron 3 Ultra (ALCF Tara)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "nemotron-3-ultra",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-tara-nemotron-35-super-vl": {
+      "label": "Nemotron 3.5 Super VL (ALCF Tara)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "nemotron-35-super-vl",
       "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
       "structured_output_mode": "prompted",
       "supports_tools": true,
@@ -42,6 +81,123 @@
         "service": "inference"
       }
     },
+    "alcf-tara-muse-spark-bf16": {
+      "label": "Muse Spark BF16 (ALCF Tara)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "muse-spark-bf16",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-tara-beam-1.0-fp8": {
+      "label": "Beam 1.0 FP8 (ALCF Tara)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "beam-1.0-fp8",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-tara-ergo": {
+      "label": "Ergo (ALCF Tara)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "ergo",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-tara-inkling-bf16": {
+      "label": "Inkling BF16 (ALCF Tara)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "inkling-bf16",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-tara-inkling-2-small": {
+      "label": "Inkling 2 Small (ALCF Tara)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "inkling-2-small",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-minerva-mistral-large-4-nvfp4": {
+      "label": "Mistral Large 4 NVFP4 (ALCF Minerva)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "mistral-large-4-nvfp4",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/minerva/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-minerva-muse-spark-bf16": {
+      "label": "Muse Spark BF16 (ALCF Minerva)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "muse-spark-bf16",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/minerva/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-minerva-ergo": {
+      "label": "Ergo (ALCF Minerva)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "ergo",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/minerva/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-minerva-inkling-2-small": {
+      "label": "Inkling 2 Small (ALCF Minerva)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "inkling-2-small",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/minerva/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
     "alcf-metis-mistral-large-3": {
       "label": "Mistral Large 3 675B (ALCF Metis)",
       "user_selectable": true,
@@ -55,11 +211,102 @@
         "service": "inference"
       }
     },
+    "alcf-metis-gemma-4-31b": {
+      "label": "Gemma 4 31B Instruct (ALCF Metis)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "google/gemma-4-31B-it",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/metis/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-metis-gpt-oss-120b": {
+      "label": "GPT-OSS 120B (ALCF Metis)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "openai/gpt-oss-120b",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/metis/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
     "alcf-sophia-vllm": {
       "label": "Llama 3.1 70B Instruct (ALCF Sophia)",
       "user_selectable": true,
       "provider": "openai_compatible",
       "model": "meta-llama/Meta-Llama-3.1-70B-Instruct",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-sophia-llama-3.1-8b": {
+      "label": "Llama 3.1 8B Instruct (ALCF Sophia)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "meta-llama/Meta-Llama-3.1-8B-Instruct",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-sophia-gemma-4-31b": {
+      "label": "Gemma 4 31B Instruct (ALCF Sophia)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "google/gemma-4-31B-it",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-sophia-gemma-4-e4b": {
+      "label": "Gemma 4 E4B Instruct (ALCF Sophia)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "google/gemma-4-E4B-it",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-sophia-gpt-oss-120b": {
+      "label": "GPT-OSS 120B (ALCF Sophia)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "openai/gpt-oss-120b",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-sophia-gpt-oss-20b": {
+      "label": "GPT-OSS 20B (ALCF Sophia)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "openai/gpt-oss-20b",
       "base_url": "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
       "structured_output_mode": "prompted",
       "supports_tools": true,
