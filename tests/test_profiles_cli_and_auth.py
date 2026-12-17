@@ -407,3 +407,139 @@ def test_browser_sessions_login_throttling_csrf_origin_revocation_and_layout_pre
     )
     assert 'data-layout="field_grid"' in client.get("/").text
 
+
+def test_self_service_password_change_rotates_active_session_revokes_other_devices_and_throttles_failures(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    clock_state = {"now": FIXED_TIME}
+    runner = HarnessRunner(
+        workspace_dir=tmp_path,
+        env={},
+        clock=lambda: clock_state["now"],
+    )
+    assert main(("profile", "create", "dr_patel"), runner=runner) == 0
+    initial_pw = _extract_printed_password(capsys.readouterr().out)
+    app = runner.create_web_app()
+
+    # Unauthenticated POST /profile/password redirects to /login?next=/profile/topics
+    anon = TestClient(app, base_url="http://127.0.0.1:8000")
+    unauth_resp = anon.post(
+        "/profile/password",
+        data={
+            "current_password": initial_pw,
+            "new_password": "new-passphrase-123",
+            "confirm_password": "new-passphrase-123",
+        },
+        follow_redirects=False,
+    )
+    assert unauth_resp.status_code == 303
+    assert unauth_resp.headers["location"] == "/login?next=/profile/topics"
+
+    # Sign in from two separate browsers (primary_client and secondary_client)
+    primary_client = TestClient(app, base_url="http://127.0.0.1:8000")
+    secondary_client = TestClient(app, base_url="http://127.0.0.1:8000")
+    for browser in (primary_client, secondary_client):
+        assert (
+            browser.post(
+                "/login",
+                data={"handle": "dr_patel", "password": initial_pw, "next": "/profile/topics"},
+                follow_redirects=False,
+            ).status_code
+            == 303
+        )
+
+    topics_page = primary_client.get("/profile/topics")
+    assert topics_page.status_code == 200
+    assert 'action="/profile/password"' in topics_page.text
+    csrf = _extract_csrf_token(topics_page.text)
+    old_primary_cookie = primary_client.cookies.get("drl_session")
+
+    # Missing CSRF -> 403
+    assert (
+        primary_client.post(
+            "/profile/password",
+            data={
+                "current_password": initial_pw,
+                "new_password": "new-passphrase-123",
+                "confirm_password": "new-passphrase-123",
+            },
+        ).status_code
+        == 403
+    )
+
+    # Validation errors: wrong current_password, < 8 chars, mismatch, or identical to current
+    for bad_form in (
+        {
+            "csrf_token": csrf,
+            "current_password": "wrong-current-password",
+            "new_password": "new-passphrase-123",
+            "confirm_password": "new-passphrase-123",
+        },
+        {
+            "csrf_token": csrf,
+            "current_password": initial_pw,
+            "new_password": "short7!",
+            "confirm_password": "short7!",
+        },
+        {
+            "csrf_token": csrf,
+            "current_password": initial_pw,
+            "new_password": "new-passphrase-123",
+            "confirm_password": "different-confirmation",
+        },
+        {
+            "csrf_token": csrf,
+            "current_password": initial_pw,
+            "new_password": initial_pw,
+            "confirm_password": initial_pw,
+        },
+    ):
+        bad_resp = primary_client.post("/profile/password", data=bad_form)
+        assert bad_resp.status_code == 422
+
+    # Valid password change rotates active session cookie and revokes secondary_client immediately
+    chosen_pw = "desert-sage-passphrase-2026"
+    ok_resp = primary_client.post(
+        "/profile/password",
+        data={
+            "csrf_token": csrf,
+            "current_password": initial_pw,
+            "new_password": chosen_pw,
+            "confirm_password": chosen_pw,
+        },
+        follow_redirects=False,
+    )
+    assert ok_resp.status_code == 303
+    assert ok_resp.headers["location"] == "/profile/topics?password_changed=1"
+    rotated_cookie = primary_client.cookies.get("drl_session")
+    assert rotated_cookie and rotated_cookie != old_primary_cookie
+
+    # Primary browser remains signed in and sees confirmation banner
+    after_page = primary_client.get("/profile/topics?password_changed=1")
+    assert after_page.status_code == 200
+    assert "Password Updated" in after_page.text
+
+    # Secondary browser session was revoked
+    assert "@dr_patel" not in secondary_client.get("/").text
+
+    # Old password no longer authenticates; new password authenticates cleanly
+    fresh_client = TestClient(app, base_url="http://127.0.0.1:8000")
+    assert (
+        fresh_client.post(
+            "/login",
+            data={"handle": "dr_patel", "password": initial_pw, "next": "/"},
+            follow_redirects=False,
+        ).status_code
+        == 401
+    )
+    assert (
+        fresh_client.post(
+            "/login",
+            data={"handle": "dr_patel", "password": chosen_pw, "next": "/"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+
+

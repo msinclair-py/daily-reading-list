@@ -3,6 +3,71 @@
   "triage_profile": null,
   "summarizer_profile": null,
   "profiles": {
+    "alcf-tara": {
+      "label": "GPT-OSS 120B (ALCF Tara)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "openai/gpt-oss-120b",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-tara-gpt-oss-20b": {
+      "label": "GPT-OSS 20B (ALCF Tara — Fast)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "openai/gpt-oss-20b",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-tara-gemma-4-31b": {
+      "label": "Gemma 4 31B Instruct 262k (ALCF Tara)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "google/gemma-4-31B-it-262k",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-metis-mistral-large-3": {
+      "label": "Mistral Large 3 675B (ALCF Metis)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "mistralai/Mistral-Large-3-675B-Instruct-2512",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/metis/api/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
+    "alcf-sophia-vllm": {
+      "label": "Llama 3.1 70B Instruct (ALCF Sophia)",
+      "user_selectable": true,
+      "provider": "openai_compatible",
+      "model": "meta-llama/Meta-Llama-3.1-70B-Instruct",
+      "base_url": "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
+      "structured_output_mode": "prompted",
+      "supports_tools": true,
+      "auth": {
+        "type": "alcf_globus",
+        "service": "inference"
+      }
+    },
     "openai-default": {
       "provider": "openai",
       "model": "gpt-4o-mini",
@@ -31,28 +96,6 @@
       "auth": {
         "type": "env",
         "env_var": "GEMINI_API_KEY"
-      }
-    },
-    "alcf-tara": {
-      "provider": "openai_compatible",
-      "model": "openai/gpt-oss-120b",
-      "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
-      "structured_output_mode": "prompted",
-      "supports_tools": true,
-      "auth": {
-        "type": "alcf_globus",
-        "service": "inference"
-      }
-    },
-    "alcf-sophia-vllm": {
-      "provider": "openai_compatible",
-      "model": "meta-llama/Meta-Llama-3.1-70B-Instruct",
-      "base_url": "https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
-      "structured_output_mode": "prompted",
-      "supports_tools": true,
-      "auth": {
-        "type": "alcf_globus",
-        "service": "inference"
       }
     },
     "openai-compatible-vllm": {

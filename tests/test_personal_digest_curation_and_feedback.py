@@ -1021,3 +1021,173 @@ def test_feedback_triage_round_robin_caps_at_six_per_sentiment_and_falls_back_to
     ]
     assert all("paper_id" not in ex for ex in examples)
 
+
+def test_per_profile_paper_limit_and_stage_model_overrides_isolate_synthesis_cache(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_workspace_configs(
+        tmp_path,
+        settings={"max_papers_per_digest": 1, "min_relevance_score": 7},
+        topics=[
+            {
+                "name": "Shared Topic",
+                "intent": "Global shared topic.",
+                "keywords": ["shared keyword"],
+            }
+        ],
+        models_config={
+            "active_profile": "alcf-default",
+            "profiles": {
+                "alcf-default": {
+                    "user_selectable": True,
+                    "provider": "openai_compatible",
+                    "model": "openai/gpt-oss-120b",
+                    "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+                    "structured_output_mode": "prompted",
+                    "auth": {"type": "alcf_globus", "service": "inference"},
+                },
+                "alcf-fast-triage": {
+                    "user_selectable": True,
+                    "provider": "openai_compatible",
+                    "model": "openai/gpt-oss-20b",
+                    "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+                    "structured_output_mode": "prompted",
+                    "auth": {"type": "alcf_globus", "service": "inference"},
+                },
+                "alcf-mistral-sum": {
+                    "user_selectable": True,
+                    "provider": "openai_compatible",
+                    "model": "mistralai/Mistral-Large-3-675B-Instruct-2512",
+                    "base_url": "https://inference-api.alcf.anl.gov/resource_server/metis/api/v1",
+                    "structured_output_mode": "prompted",
+                    "auth": {"type": "alcf_globus", "service": "inference"},
+                },
+                "alcf-gemma-sum": {
+                    "user_selectable": True,
+                    "provider": "openai_compatible",
+                    "model": "google/gemma-4-31B-it-262k",
+                    "base_url": "https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
+                    "structured_output_mode": "prompted",
+                    "auth": {"type": "alcf_globus", "service": "inference"},
+                },
+            },
+        },
+    )
+
+    feed = build_arxiv_atom_feed(
+        [
+            arxiv_entry(
+                arxiv_id_with_version=f"2612.8800{idx}v1",
+                title=f"Folding Kinetics Paper #{idx}",
+                authors=[f"Author {idx}"],
+                published="2026-12-17T08:00:00Z",
+                summary=f"Studies protein folding kinetics and shared keyword mechanism {idx}.",
+            )
+            for idx in range(1, 7)
+        ]
+    )
+
+    stage_log: list[tuple[str, str]] = []
+
+    def model_resolver(profile: ModelProfile, _api_key: str) -> Model:
+        def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            from pydantic_ai.messages import TextPart
+
+            prompt_data = json.loads(extract_initial_user_prompt(messages))
+            if "candidate_papers" in prompt_data:
+                stage_log.append(("triage", profile.model))
+                payload: dict[str, Any] = {
+                    "assessments": [
+                        {
+                            "paper_id": item["paper_id"],
+                            "relevance_score": 10 if item["paper_id"] == "2612.88001" else 9,
+                            "matched_topics": list(item["candidate_topics"]),
+                            "rationale": f"Triaged by {profile.model}.",
+                        }
+                        for item in prompt_data["candidate_papers"]
+                    ]
+                }
+                return ModelResponse(parts=[TextPart(content=json.dumps(payload))])
+
+            stage_log.append(("summarizer", profile.model))
+            paper = prompt_data["paper"]
+            payload = {
+                "brief": {"takeaway": f"Summary of {paper['paper_id']} by {profile.model}."},
+                "extended_summary": {
+                    "problem_and_motivation": "Motivation.",
+                    "methodology_and_approach": "Method.",
+                    "key_findings": "Findings.",
+                    "limitations_and_caveats": "Abstract caveats.",
+                    "topic_relevance": "Relevance.",
+                },
+            }
+            return ModelResponse(parts=[TextPart(content=json.dumps(payload))])
+
+        return FunctionModel(respond)
+
+    now = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+    runner = HarnessRunner(
+        workspace_dir=tmp_path,
+        env={},
+        http_transport=multi_source_transport(arxiv=lambda _req: httpx.Response(200, text=feed)),
+        model_resolver=model_resolver,
+        alcf_token_resolver=lambda _s: "alcf-tok",
+        clock=lambda: now,
+    )
+
+    assert main(("profile", "create", "alice"), runner=runner) == 0
+    assert main(("profile", "create", "bob"), runner=runner) == 0
+    capsys.readouterr()
+
+    identical_topics = ProfileTopicsConfig.model_validate(
+        {
+            "topics": [
+                {
+                    "name": "Protein Folding",
+                    "intent": "Identical Topic intent shared by two Profiles with distinct models.",
+                    "keywords": ["protein folding"],
+                }
+            ]
+        }
+    )
+    save_profile_topics_config(tmp_path, "alice", identical_topics)
+    save_profile_topics_config(tmp_path, "bob", identical_topics)
+
+    prof_store = SqliteProfileStore(tmp_path / "data" / "digests.sqlite3")
+    alice_prof = prof_store.find_profile_by_handle("alice")
+    bob_prof = prof_store.find_profile_by_handle("bob")
+    assert alice_prof is not None and bob_prof is not None
+
+    prof_store.update_profile_curation_preferences(
+        profile_id=alice_prof.profile_id,
+        max_papers=5,
+        triage_model_profile="alcf-fast-triage",
+        summarizer_model_profile="alcf-mistral-sum",
+    )
+    prof_store.update_profile_curation_preferences(
+        profile_id=bob_prof.profile_id,
+        max_papers=2,
+        triage_model_profile=None,
+        summarizer_model_profile="alcf-gemma-sum",
+    )
+
+    assert main(("run",), runner=runner) == 0
+    capsys.readouterr()
+
+    personal_store = SqlitePersonalDigestStore(tmp_path / "data" / "digests.sqlite3")
+    alice_pd = personal_store.find_personal_digest(alice_prof.profile_id, now.date())
+    bob_pd = personal_store.find_personal_digest(bob_prof.profile_id, now.date())
+    assert alice_pd is not None and bob_pd is not None
+
+    # Shared Digest took 2612.88001 (1 slot); remaining 5 Papers (88002..88006) are all delivered to @alice (max_papers=5)
+    assert len(alice_pd.papers) == 5
+    assert all("mistralai/Mistral-Large-3-675B-Instruct-2512" in p.brief.takeaway for p in alice_pd.papers)
+    assert all("openai/gpt-oss-20b" in p.triage_rationale for p in alice_pd.papers)
+
+    # @bob (max_papers=2) receives 2 Papers triaged by site default (120b) and synthesized by gemma-4-31B
+    assert len(bob_pd.papers) == 2
+    assert all("google/gemma-4-31B-it-262k" in p.brief.takeaway for p in bob_pd.papers)
+    assert all("openai/gpt-oss-120b" in p.triage_rationale for p in bob_pd.papers)
+
+

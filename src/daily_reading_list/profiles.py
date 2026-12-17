@@ -23,7 +23,7 @@ from pydantic import (
     model_validator,
 )
 
-from daily_reading_list.domain import Topic
+from daily_reading_list.domain import MAX_PERSONAL_DIGEST_PAPERS, MIN_PERSONAL_DIGEST_PAPERS, Topic
 
 PROFILE_HANDLE_RE: Final = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 _LEGACY_DATED_HTML_RE: Final = re.compile(r"^\d{4}-\d{2}-\d{2}\.html$")
@@ -146,7 +146,11 @@ class ProfileTopic(BaseModel):
     intent: StrictStr
     keywords: list[StrictStr]
     exclude_keywords: list[StrictStr] = Field(default_factory=list)
-    max_papers: StrictInt | None = Field(default=None, ge=1, le=3)
+    max_papers: StrictInt | None = Field(
+        default=None,
+        ge=MIN_PERSONAL_DIGEST_PAPERS,
+        le=MAX_PERSONAL_DIGEST_PAPERS,
+    )
 
     @field_validator("name", mode="after")
     @classmethod
@@ -228,7 +232,9 @@ class ProfileTopic(BaseModel):
             if kw.strip() and kw.strip().lower() not in include_lower
         ][:12]
         clamped_max = (
-            min(3, max(1, topic.max_papers)) if topic.max_papers is not None else None
+            min(MAX_PERSONAL_DIGEST_PAPERS, max(MIN_PERSONAL_DIGEST_PAPERS, topic.max_papers))
+            if topic.max_papers is not None
+            else None
         )
         return cls(
             name=topic.name.strip()[:80],

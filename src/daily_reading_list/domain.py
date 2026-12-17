@@ -10,6 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ABSTRACT_ONLY_BASIS: Final = "Abstract Only"
 FULL_TEXT_BASIS: Final = "Full Text"
+MIN_PERSONAL_DIGEST_PAPERS: Final = 1
+DEFAULT_PERSONAL_DIGEST_PAPERS: Final = 3
+MAX_PERSONAL_DIGEST_PAPERS: Final = 6
 SynthesisBasis = Literal["Full Text", "Abstract Only"]
 LayoutPreference = Literal["workbench", "field_grid"]
 ProfileStatus = Literal["active", "disabled"]
@@ -275,7 +278,7 @@ class Digest(BaseModel):
 
 
 class PersonalDigest(BaseModel):
-    """A Profile-specific dated Digest of up to 3 Papers not featured in the Shared Digest."""
+    """A Profile-specific dated Digest of up to 6 Papers not featured in the Shared Digest."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -299,6 +302,13 @@ class Profile(BaseModel):
     password_hash: str
     status: ProfileStatus = "active"
     default_layout: LayoutPreference = "workbench"
+    max_papers: int = Field(
+        default=DEFAULT_PERSONAL_DIGEST_PAPERS,
+        ge=MIN_PERSONAL_DIGEST_PAPERS,
+        le=MAX_PERSONAL_DIGEST_PAPERS,
+    )
+    triage_model_profile: str | None = None
+    summarizer_model_profile: str | None = None
     created_at: datetime
     last_login_at: datetime | None = None
     last_curation_status: ProfileCurationStatus | None = None

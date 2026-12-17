@@ -12,6 +12,9 @@ from daily_reading_list._sqlite import (
     parse_utc_datetime,
 )
 from daily_reading_list.domain import (
+    DEFAULT_PERSONAL_DIGEST_PAPERS,
+    MAX_PERSONAL_DIGEST_PAPERS,
+    MIN_PERSONAL_DIGEST_PAPERS,
     LayoutPreference,
     Profile,
     ProfileCurationStatus,
@@ -22,10 +25,37 @@ from daily_reading_list.domain import (
 SESSION_SLIDING_TTL = timedelta(days=30)
 
 
+def _normalize_optional_model_name(raw: object) -> str | None:
+    if raw is None:
+        return None
+    trimmed = str(raw).strip()
+    return trimmed or None
+
+
 def _hydrate_profile(row: sqlite3.Row) -> Profile:
+    row_keys = set(row.keys())
     status_val: ProfileStatus = "disabled" if str(row["status"]) == "disabled" else "active"
     layout_val: LayoutPreference = (
         "field_grid" if str(row["default_layout"]) == "field_grid" else "workbench"
+    )
+    raw_max = row["max_papers"] if "max_papers" in row_keys else DEFAULT_PERSONAL_DIGEST_PAPERS
+    try:
+        parsed_max = int(raw_max) if raw_max is not None else DEFAULT_PERSONAL_DIGEST_PAPERS
+    except (TypeError, ValueError):
+        parsed_max = DEFAULT_PERSONAL_DIGEST_PAPERS
+    clamped_max = min(
+        MAX_PERSONAL_DIGEST_PAPERS,
+        max(MIN_PERSONAL_DIGEST_PAPERS, parsed_max),
+    )
+    triage_override = (
+        _normalize_optional_model_name(row["triage_model_profile"])
+        if "triage_model_profile" in row_keys
+        else None
+    )
+    summarizer_override = (
+        _normalize_optional_model_name(row["summarizer_model_profile"])
+        if "summarizer_model_profile" in row_keys
+        else None
     )
     raw_curation_status = row["last_curation_status"]
     curation_status_val: ProfileCurationStatus | None = None
@@ -46,6 +76,9 @@ def _hydrate_profile(row: sqlite3.Row) -> Profile:
         password_hash=str(row["password_hash"]),
         status=status_val,
         default_layout=layout_val,
+        max_papers=clamped_max,
+        triage_model_profile=triage_override,
+        summarizer_model_profile=summarizer_override,
         created_at=parse_utc_datetime(str(row["created_at"])),
         last_login_at=parse_optional_utc_datetime(row["last_login_at"]),
         last_curation_status=curation_status_val,
@@ -212,6 +245,86 @@ class SqliteProfileStore(_SqliteStoreBase):
             ).fetchone()
             assert updated is not None
             return _hydrate_profile(updated)
+
+    def update_profile_curation_preferences(
+        self,
+        *,
+        profile_id: str,
+        max_papers: int,
+        triage_model_profile: str | None,
+        summarizer_model_profile: str | None,
+    ) -> Profile:
+        if not (MIN_PERSONAL_DIGEST_PAPERS <= max_papers <= MAX_PERSONAL_DIGEST_PAPERS):
+            msg = (
+                f"max_papers must be between {MIN_PERSONAL_DIGEST_PAPERS} and "
+                f"{MAX_PERSONAL_DIGEST_PAPERS}."
+            )
+            raise ValueError(msg)
+        with self._write_tx() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE profiles
+                SET max_papers = ?,
+                    triage_model_profile = ?,
+                    summarizer_model_profile = ?
+                WHERE profile_id = ?
+                """,
+                (
+                    max_papers,
+                    _normalize_optional_model_name(triage_model_profile),
+                    _normalize_optional_model_name(summarizer_model_profile),
+                    profile_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(profile_id)
+            updated = conn.execute(
+                "SELECT * FROM profiles WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchone()
+            assert updated is not None
+            return _hydrate_profile(updated)
+
+    def rotate_password_with_new_session(
+        self,
+        *,
+        profile_id: str,
+        password_hash: str,
+        session_token_hash: str,
+        csrf_token: str,
+        now: datetime,
+    ) -> ProfileSession:
+        """Update a Profile's password hash, revoke all prior sessions, and issue one new session."""
+        expires_at = now + SESSION_SLIDING_TTL
+        now_iso = now.isoformat()
+        expires_iso = expires_at.isoformat()
+        with self._write_tx() as conn:
+            cursor = conn.execute(
+                "UPDATE profiles SET password_hash = ? WHERE profile_id = ?",
+                (password_hash, profile_id),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(profile_id)
+            conn.execute(
+                "DELETE FROM profile_sessions WHERE profile_id = ?",
+                (profile_id,),
+            )
+            conn.execute(
+                """
+                INSERT INTO profile_sessions (
+                    session_token_hash, profile_id, csrf_token,
+                    created_at, expires_at, last_seen_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (session_token_hash, profile_id, csrf_token, now_iso, expires_iso, now_iso),
+            )
+            row = conn.execute(
+                "SELECT * FROM profile_sessions WHERE session_token_hash = ?",
+                (session_token_hash,),
+            ).fetchone()
+            assert row is not None
+            return _hydrate_session(row)
 
     def update_profile_curation_status(
         self,

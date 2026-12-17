@@ -171,7 +171,7 @@ def select_personal_digest_papers(
     limit: int,
     existing_digest_papers: Sequence[DigestPaper] = (),
 ) -> list[SelectedPaper]:
-    """Select up to limit (0..3) Personal Digest Papers enforcing topic.max_papers across all steps."""
+    """Select up to limit (1..6) Personal Digest Papers enforcing topic.max_papers across all steps."""
     top_slots = 1 if (not existing_digest_papers and limit >= 1) else 0
     return _select_with_policy(
         qualified=qualified,

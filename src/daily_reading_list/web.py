@@ -16,9 +16,11 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import ValidationError
 
-from daily_reading_list.config import load_topics_config
+from daily_reading_list.config import load_models_config, load_topics_config
 from daily_reading_list.digest_store import SqliteDigestStore
 from daily_reading_list.domain import (
+    MAX_PERSONAL_DIGEST_PAPERS,
+    MIN_PERSONAL_DIGEST_PAPERS,
     Feedback,
     FeedbackSentiment,
     LayoutPreference,
@@ -59,6 +61,8 @@ _LOCAL_LOOPBACK_HOSTS: Final = frozenset({"127.0.0.1", "localhost", "::1", "test
 
 _LOGIN_THROTTLE_MAX_FAILURES: Final = 5
 _LOGIN_THROTTLE_WINDOW: Final = timedelta(minutes=5)
+_MIN_PASSWORD_LENGTH: Final = 8
+_MAX_PASSWORD_LENGTH: Final = 256
 _DUMMY_PASSWORD_HASH: Final = hash_password("dummy-constant-time-mitigation-secret")
 
 
@@ -215,6 +219,113 @@ def _split_form_keywords(raw: str) -> list[str]:
     return [part.strip() for part in re.split(r"[,\n]+", raw) if part.strip()]
 
 
+@dataclass(frozen=True)
+class _SelectableModelsContext:
+    options: list[dict[str, str]]
+    selectable_names: frozenset[str]
+    default_triage_label: str
+    default_summarizer_label: str
+
+
+@dataclass(frozen=True)
+class _CurationPrefsDraft:
+    max_papers: str
+    triage_model_profile: str
+    summarizer_model_profile: str
+
+
+def _load_selectable_models_context(workspace_dir: Path) -> _SelectableModelsContext:
+    models_file = workspace_dir / "models.json"
+    if not models_file.is_file():
+        return _SelectableModelsContext(
+            options=[],
+            selectable_names=frozenset(),
+            default_triage_label="Site Default",
+            default_summarizer_label="Site Default",
+        )
+    try:
+        cfg = load_models_config(models_file)
+    except (OSError, ValidationError, ValueError):
+        return _SelectableModelsContext(
+            options=[],
+            selectable_names=frozenset(),
+            default_triage_label="Site Default",
+            default_summarizer_label="Site Default",
+        )
+    triage_name, summarizer_name = cfg.stage_profile_names()
+    triage_label = cfg.profiles[triage_name].display_label(triage_name)
+    summarizer_label = cfg.profiles[summarizer_name].display_label(summarizer_name)
+    selectable = cfg.user_selectable_profiles()
+    return _SelectableModelsContext(
+        options=[{"name": name, "label": prof.display_label(name)} for name, prof in selectable],
+        selectable_names=frozenset(name for name, _ in selectable),
+        default_triage_label=f"Site Default — {triage_label}",
+        default_summarizer_label=f"Site Default — {summarizer_label}",
+    )
+
+
+def _prefs_draft_from_profile(profile: Profile) -> _CurationPrefsDraft:
+    return _CurationPrefsDraft(
+        max_papers=str(profile.max_papers),
+        triage_model_profile=profile.triage_model_profile or "",
+        summarizer_model_profile=profile.summarizer_model_profile or "",
+    )
+
+
+def _validate_curation_preferences_form(
+    form_data: dict[str, list[str]],
+    *,
+    profile: Profile,
+    models_ctx: _SelectableModelsContext,
+) -> tuple[int, str | None, str | None, _CurationPrefsDraft, list[str]]:
+    errors: list[str] = []
+    if "profile_max_papers" in form_data:
+        raw_max = _first_form_value(form_data, "profile_max_papers").strip()
+    else:
+        raw_max = str(profile.max_papers)
+
+    parsed_max = profile.max_papers
+    if not raw_max or not raw_max.lstrip("+-").isdigit():
+        errors.append(
+            f"Daily Personal Digest Paper limit must be an integer between "
+            f"{MIN_PERSONAL_DIGEST_PAPERS} and {MAX_PERSONAL_DIGEST_PAPERS}."
+        )
+    else:
+        candidate_max = int(raw_max)
+        if not (MIN_PERSONAL_DIGEST_PAPERS <= candidate_max <= MAX_PERSONAL_DIGEST_PAPERS):
+            errors.append(
+                f"Daily Personal Digest Paper limit must be between "
+                f"{MIN_PERSONAL_DIGEST_PAPERS} and {MAX_PERSONAL_DIGEST_PAPERS} (received {candidate_max})."
+            )
+        else:
+            parsed_max = candidate_max
+
+    if "triage_model_profile" in form_data:
+        raw_triage = _first_form_value(form_data, "triage_model_profile").strip()
+        chosen_triage: str | None = raw_triage or None
+        if chosen_triage is not None and chosen_triage not in models_ctx.selectable_names:
+            errors.append(f"Triage model '{chosen_triage}' is not in the selectable allowlist.")
+    else:
+        raw_triage = profile.triage_model_profile or ""
+        chosen_triage = profile.triage_model_profile
+
+    if "summarizer_model_profile" in form_data:
+        raw_sum = _first_form_value(form_data, "summarizer_model_profile").strip()
+        chosen_sum: str | None = raw_sum or None
+        if chosen_sum is not None and chosen_sum not in models_ctx.selectable_names:
+            errors.append(f"Summarizer model '{chosen_sum}' is not in the selectable allowlist.")
+    else:
+        raw_sum = profile.summarizer_model_profile or ""
+        chosen_sum = profile.summarizer_model_profile
+
+    draft = _CurationPrefsDraft(
+        max_papers=raw_max,
+        triage_model_profile=raw_triage,
+        summarizer_model_profile=raw_sum,
+    )
+    return parsed_max, chosen_triage, chosen_sum, draft, errors
+
+
 def _load_clonable_shared_topics(workspace_dir: Path) -> list[dict[str, Any]]:
     topics_file = workspace_dir / "topics.json"
     if not topics_file.is_file():
@@ -250,14 +361,20 @@ def _render_profile_topics_html(
     editor_mode: str,
     card_drafts: list[_TopicCardDraft],
     raw_json_text: str,
+    prefs_draft: _CurationPrefsDraft | None = None,
     recovery_error: str | None = None,
     validation_errors: list[str] | None = None,
+    password_errors: list[str] | None = None,
     saved_notice: bool = False,
+    password_changed_notice: bool = False,
     status_code: int = 200,
+    headers: dict[str, str] | None = None,
 ) -> HTMLResponse:
     personal_store = _open_readonly_personal_store(runner)
     feedback_items = personal_store.list_feedback(profile.profile_id)
     shared_topics = _load_clonable_shared_topics(runner.workspace_dir)
+    models_ctx = _load_selectable_models_context(runner.workspace_dir)
+    effective_prefs = prefs_draft or _prefs_draft_from_profile(profile)
     template = get_jinja_env().get_template("profile_topics.html")
     content = template.render(
         profile=profile,
@@ -265,14 +382,22 @@ def _render_profile_topics_html(
         editor_mode=editor_mode,
         card_drafts=card_drafts,
         raw_json_text=raw_json_text,
+        prefs_draft=effective_prefs,
+        min_personal_papers=MIN_PERSONAL_DIGEST_PAPERS,
+        max_personal_papers=MAX_PERSONAL_DIGEST_PAPERS,
+        selectable_models=models_ctx.options,
+        default_triage_label=models_ctx.default_triage_label,
+        default_summarizer_label=models_ctx.default_summarizer_label,
         recovery_error=recovery_error,
         validation_errors=validation_errors or [],
+        password_errors=password_errors or [],
         saved_notice=saved_notice,
+        password_changed_notice=password_changed_notice,
         shared_topics=shared_topics,
         shared_topics_json=safe_script_json(shared_topics),
         feedback_items=feedback_items,
     )
-    return HTMLResponse(content=content, status_code=status_code)
+    return HTMLResponse(content=content, status_code=status_code, headers=headers)
 
 
 def _render_login_html(
@@ -582,7 +707,11 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
         return JSONResponse({"default_layout": updated.default_layout}, status_code=200)
 
     @app.get("/profile/topics")
-    def get_profile_topics(request: Request, saved: str | None = None) -> Response:
+    def get_profile_topics(
+        request: Request,
+        saved: str | None = None,
+        password_changed: str | None = None,
+    ) -> Response:
         auth_pair = _resolve_authenticated_session(request, runner)
         if auth_pair is None:
             return RedirectResponse(url="/login?next=/profile/topics", status_code=303)
@@ -598,6 +727,7 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
                 raw_json_text=topics_res.raw_text,
                 recovery_error=topics_res.error,
                 saved_notice=False,
+                password_changed_notice=(password_changed == "1"),
             )
         return _render_profile_topics_html(
             runner=runner,
@@ -607,6 +737,7 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
             card_drafts=_drafts_from_config(topics_res.config),
             raw_json_text=topics_res.config.to_pretty_json(),
             saved_notice=(saved == "1"),
+            password_changed_notice=(password_changed == "1"),
         )
 
     @app.get("/profile/topics.json")
@@ -650,40 +781,37 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
             )
             return RedirectResponse(url="/profile/topics?saved=1", status_code=303)
 
+        models_ctx = _load_selectable_models_context(runner.workspace_dir)
+        chosen_max, chosen_triage, chosen_sum, prefs_draft, pref_errors = (
+            _validate_curation_preferences_form(
+                form_data,
+                profile=profile,
+                models_ctx=models_ctx,
+            )
+        )
+
         editor_mode = _first_form_value(form_data, "editor_mode", "cards").strip()
         if editor_mode not in {"cards", "raw"}:
             editor_mode = "cards"
+
+        validated_cfg: ProfileTopicsConfig | None = None
+        topic_errors: list[str] = []
+        drafts: list[_TopicCardDraft] = []
+        raw_json_text = ""
 
         if editor_mode == "raw":
             raw_json_text = _first_form_value(form_data, "raw_json")
             try:
                 parsed_doc = json.loads(raw_json_text)
             except json.JSONDecodeError as exc:
-                return _render_profile_topics_html(
-                    runner=runner,
-                    profile=profile,
-                    csrf_token=session.csrf_token,
-                    editor_mode="raw",
-                    card_drafts=[],
-                    raw_json_text=raw_json_text,
-                    validation_errors=[
-                        f"Malformed JSON syntax at line {exc.lineno}, column {exc.colno}: {exc.msg}."
-                    ],
-                    status_code=422,
+                topic_errors.append(
+                    f"Malformed JSON syntax at line {exc.lineno}, column {exc.colno}: {exc.msg}."
                 )
-            try:
-                validated_cfg = ProfileTopicsConfig.model_validate(parsed_doc)
-            except ValidationError as exc:
-                return _render_profile_topics_html(
-                    runner=runner,
-                    profile=profile,
-                    csrf_token=session.csrf_token,
-                    editor_mode="raw",
-                    card_drafts=[],
-                    raw_json_text=raw_json_text,
-                    validation_errors=format_validation_errors(exc),
-                    status_code=422,
-                )
+            else:
+                try:
+                    validated_cfg = ProfileTopicsConfig.model_validate(parsed_doc)
+                except ValidationError as exc:
+                    topic_errors.extend(format_validation_errors(exc))
         else:
             names = form_data.get("topic_name", [])
             intents = form_data.get("topic_intent", [])
@@ -697,7 +825,6 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
                 len(excl_strs),
                 len(max_strs),
             )
-            drafts: list[_TopicCardDraft] = []
             candidate_topics: list[dict[str, Any]] = []
             for idx in range(count):
                 n_val = names[idx] if idx < len(names) else ""
@@ -725,25 +852,136 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
                 candidate_topics.append(topic_entry)
 
             candidate_doc = {"topics": candidate_topics}
+            raw_json_text = json.dumps(candidate_doc, indent=2, ensure_ascii=False) + "\n"
             try:
                 validated_cfg = ProfileTopicsConfig.model_validate(candidate_doc)
             except ValidationError as exc:
+                topic_errors.extend(format_validation_errors(exc))
+
+        all_errors = [*pref_errors, *topic_errors]
+        if all_errors or validated_cfg is None:
+            return _render_profile_topics_html(
+                runner=runner,
+                profile=profile,
+                csrf_token=session.csrf_token,
+                editor_mode=editor_mode,
+                card_drafts=drafts,
+                raw_json_text=raw_json_text,
+                prefs_draft=prefs_draft,
+                validation_errors=all_errors,
+                status_code=422,
+            )
+
+        save_profile_topics_config(runner.workspace_dir, profile.handle, validated_cfg)
+        write_profile_store = _open_writable_profile_store(runner)
+        write_profile_store.update_profile_curation_preferences(
+            profile_id=profile.profile_id,
+            max_papers=chosen_max,
+            triage_model_profile=chosen_triage,
+            summarizer_model_profile=chosen_sum,
+        )
+        write_profile_store.clear_profile_config_curation_error(profile_id=profile.profile_id)
+        return RedirectResponse(url="/profile/topics?saved=1", status_code=303)
+
+    @app.post("/profile/password")
+    async def post_profile_password(request: Request) -> Response:
+        auth_pair = _resolve_authenticated_session(request, runner)
+        if auth_pair is None:
+            return RedirectResponse(url="/login?next=/profile/topics", status_code=303)
+        profile, session = auth_pair
+
+        form_data = await _parse_urlencoded_form(request)
+        form_csrf = _first_form_value(form_data, "csrf_token")
+        if not _verify_csrf_and_origin(request, session, form_csrf_token=form_csrf):
+            return Response(content="CSRF or origin validation failed.", status_code=403)
+
+        now = runner.clock()
+        ip_addr = _client_ip(request)
+        retry_after = login_throttler.retry_after_seconds(
+            client_ip=ip_addr,
+            handle=profile.handle,
+            now=now,
+        )
+
+        def _render_pw_error(messages: list[str], *, status: int = 422, hdrs: dict[str, str] | None = None) -> HTMLResponse:
+            topics_res = load_profile_topics_result(runner.workspace_dir, profile.handle)
+            if topics_res.config is None:
                 return _render_profile_topics_html(
                     runner=runner,
                     profile=profile,
                     csrf_token=session.csrf_token,
-                    editor_mode="cards",
-                    card_drafts=drafts,
-                    raw_json_text=json.dumps(candidate_doc, indent=2, ensure_ascii=False) + "\n",
-                    validation_errors=format_validation_errors(exc),
-                    status_code=422,
+                    editor_mode="raw",
+                    card_drafts=[],
+                    raw_json_text=topics_res.raw_text,
+                    recovery_error=topics_res.error,
+                    password_errors=messages,
+                    status_code=status,
+                    headers=hdrs,
                 )
+            return _render_profile_topics_html(
+                runner=runner,
+                profile=profile,
+                csrf_token=session.csrf_token,
+                editor_mode="cards",
+                card_drafts=_drafts_from_config(topics_res.config),
+                raw_json_text=topics_res.config.to_pretty_json(),
+                password_errors=messages,
+                status_code=status,
+                headers=hdrs,
+            )
 
-        save_profile_topics_config(runner.workspace_dir, profile.handle, validated_cfg)
-        _open_writable_profile_store(runner).clear_profile_config_curation_error(
-            profile_id=profile.profile_id
+        if retry_after is not None:
+            return _render_pw_error(
+                [f"Too many failed password verification attempts. Try again in {retry_after}s."],
+                status=429,
+                hdrs={"Retry-After": str(retry_after)},
+            )
+
+        current_pw = _first_form_value(form_data, "current_password")
+        new_pw = _first_form_value(form_data, "new_password")
+        confirm_pw = _first_form_value(form_data, "confirm_password")
+
+        if not current_pw or not verify_password(current_pw, profile.password_hash):
+            login_throttler.record_failure(client_ip=ip_addr, handle=profile.handle, now=now)
+            return _render_pw_error(["Current password is incorrect."])
+
+        pw_errors: list[str] = []
+        if len(new_pw) < _MIN_PASSWORD_LENGTH or new_pw.isspace():
+            pw_errors.append(
+                f"New password must be at least {_MIN_PASSWORD_LENGTH} non-whitespace characters."
+            )
+        if len(new_pw) > _MAX_PASSWORD_LENGTH:
+            pw_errors.append(f"New password must be at most {_MAX_PASSWORD_LENGTH} characters.")
+        if new_pw != confirm_pw:
+            pw_errors.append("New password and confirmation do not match.")
+        if new_pw and new_pw == current_pw:
+            pw_errors.append("New password must differ from your current password.")
+
+        if pw_errors:
+            return _render_pw_error(pw_errors)
+
+        login_throttler.clear_success(client_ip=ip_addr, handle=profile.handle)
+        new_hash = hash_password(new_pw)
+        raw_token, token_hash, new_csrf = generate_session_credentials()
+        _open_writable_profile_store(runner).rotate_password_with_new_session(
+            profile_id=profile.profile_id,
+            password_hash=new_hash,
+            session_token_hash=token_hash,
+            csrf_token=new_csrf,
+            now=now,
         )
-        return RedirectResponse(url="/profile/topics?saved=1", status_code=303)
+        request.state.sliding_session_token = None
+        redirect = RedirectResponse(url="/profile/topics?password_changed=1", status_code=303)
+        redirect.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=raw_token,
+            max_age=SESSION_MAX_AGE_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=_should_use_secure_cookie(request),
+            path="/",
+        )
+        return redirect
 
     @app.post("/profile/feedback")
     async def post_profile_feedback(request: Request) -> JSONResponse:
