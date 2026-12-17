@@ -209,7 +209,8 @@ def test_starter_models_json_and_active_profile_switching_across_all_providers(
         and p.base_url is not None
         and "inference-api.alcf.anl.gov" in p.base_url
     ]
-    assert len(alcf_profiles) >= 1
+    assert len(alcf_profiles) == 24
+    assert len(starter.user_selectable_profiles()) == 24
     assert starter.active_profile == "alcf-tara"
     tara_profile = starter.profiles["alcf-tara"]
     assert tara_profile.model == "openai/gpt-oss-120b"
