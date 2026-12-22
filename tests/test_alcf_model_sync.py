@@ -65,7 +65,7 @@ def _write_seed_models_json(workspace: Path) -> None:
     (workspace / "models.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
 
 
-def test_sync_models_updates_runtime_data_models_json_preserves_keys_and_handles_partial_outage(
+def test_sync_models_updates_runtime_data_models_json_preserves_keys_and_filters_non_chat(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -80,25 +80,55 @@ def test_sync_models_updates_runtime_data_models_json_preserves_keys_and_handles
 
     def _handler(request: httpx.Request) -> httpx.Response:
         seen_auth_headers.append(request.headers.get("authorization", ""))
-        url = str(request.url)
-        if "/tara/api/v1/models" in url:
+        if str(request.url) == "https://inference-api.alcf.anl.gov/resource_server/list-endpoints":
             return httpx.Response(
                 200,
                 json={
-                    "data": [
-                        {"id": "openai/gpt-oss-120b"},
-                        {"id": "meta-llama/Llama-4-Maverick-17B"},
-                        {"id": "BAAI/bge-large-en-v1.5"},  # non-chat embedding -> filtered out
-                    ]
+                    "clusters": {
+                        "tara": {
+                            "base_url": "resource_server/tara",
+                            "frameworks": {
+                                "api": {
+                                    "models": [
+                                        "openai/gpt-oss-120b",
+                                        "meta-llama/Llama-4-Maverick-17B",
+                                    ],
+                                    "endpoints": ["/v1/chat/completions", "/v1/responses"],
+                                }
+                            },
+                        },
+                        "minerva": {
+                            "base_url": "resource_server/minerva",
+                            "frameworks": {
+                                "api": {
+                                    "models": ["mistral-large-4-nvfp4"],
+                                    "endpoints": ["/v1/chat/completions"],
+                                }
+                            },
+                        },
+                        "sophia": {
+                            "base_url": "resource_server/sophia",
+                            "frameworks": {
+                                "vllm": {
+                                    "models": [
+                                        "meta-llama/Meta-Llama-3.1-70B-Instruct",
+                                        "Salesforce/SFR-Embedding-Mistral",
+                                        "amsc-d3/higgsInteractionNet",
+                                        "genslm-test/genslm-esmc-300M-contrastive",
+                                        "dinov3",
+                                        "sam3",
+                                    ],
+                                    "endpoints": [
+                                        "/v1/chat/completions",
+                                        "/v1/embeddings",
+                                        "/v1/segmentation",
+                                    ],
+                                }
+                            },
+                        },
+                    }
                 },
             )
-        if "/minerva/api/v1/models" in url:
-            return httpx.Response(200, json={"data": [{"id": "mistral-large-4-nvfp4"}]})
-        if "/metis/api/v1/models" in url:
-            return httpx.Response(200, json={"data": []})
-        if "/sophia/vllm/v1/models" in url:
-            # Simulate transient 503 on Sophia -> existing Sophia profiles must be preserved!
-            return httpx.Response(503, text="Service Unavailable")
         return httpx.Response(404)
 
     runner = HarnessRunner(
@@ -119,25 +149,25 @@ def test_sync_models_updates_runtime_data_models_json_preserves_keys_and_handles
     assert main(("sync-models",), runner=runner) == 0
     sync_out = capsys.readouterr().out
     assert "ALCF model sync complete" in sync_out
-    assert "Warning:" in sync_out  # Sophia 503 warning
 
     runtime_path = tmp_path / "data" / "models.json"
     assert runtime_path.is_file()
     assert (tmp_path / "models.json").read_bytes() == repo_models_before
     assert resolve_models_config_path(tmp_path) == runtime_path
-    assert all(h == "Bearer token-for-inference" for h in seen_auth_headers)
+    assert seen_auth_headers == ["Bearer token-for-inference", "Bearer token-for-inference"]
 
     synced = load_models_config(runtime_path)
-    # Existing Tara key & label preserved; retired Tara model pruned; new Tara + Minerva models added
+    # Existing Tara & Sophia keys/labels preserved; retired Tara model pruned; new models added
     assert "alcf-tara" in synced.profiles
     assert synced.profiles["alcf-tara"].label == "GPT-OSS 120B (ALCF Tara)"
+    assert "alcf-sophia-vllm" in synced.profiles
+    assert synced.profiles["alcf-sophia-vllm"].label == "Llama 3.1 70B Instruct (ALCF Sophia)"
     assert "alcf-tara-old-model" not in synced.profiles
     assert "alcf-tara-llama-4-maverick-17b" in synced.profiles
     assert "alcf-minerva-mistral-large-4-nvfp4" in synced.profiles
-    # Embedding model filtered out
-    assert not any("bge-" in key for key in synced.profiles)
-    # Sophia failed transiently, so existing Sophia profile is kept
-    assert "alcf-sophia-vllm" in synced.profiles
+    # Non-chat / embedding / scientific-classifier / segmentation models filtered out
+    for forbidden in ("sfr-embedding", "higgs", "genslm", "dinov3", "sam3"):
+        assert not any(forbidden in key for key in synced.profiles)
     # Non-ALCF profile preserved untouched
     assert "openai-default" in synced.profiles
 
@@ -158,7 +188,7 @@ def test_sync_models_updates_runtime_data_models_json_preserves_keys_and_handles
     assert 'value="alcf-tara-old-model"' not in admin_html
 
 
-def test_sync_models_fails_cleanly_on_auth_rejection_or_total_outage(
+def test_sync_models_fails_cleanly_on_auth_rejection_or_outage(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -177,7 +207,7 @@ def test_sync_models_fails_cleanly_on_auth_rejection_or_total_outage(
     assert "alcf-tokens login inference" in err
     assert not (tmp_path / "data" / "models.json").exists()
 
-    # All endpoints 503 -> fails cleanly without writing data/models.json
+    # 503 -> fails cleanly without writing data/models.json
     outage_runner = HarnessRunner(
         workspace_dir=tmp_path,
         env={},
@@ -187,5 +217,5 @@ def test_sync_models_fails_cleanly_on_auth_rejection_or_total_outage(
     )
     assert main(("sync-models",), runner=outage_runner) == 1
     err2 = capsys.readouterr().err
-    assert "All ALCF inference endpoints failed" in err2
+    assert "Failed to query ALCF inference endpoints" in err2
     assert not (tmp_path / "data" / "models.json").exists()

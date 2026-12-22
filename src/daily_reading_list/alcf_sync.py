@@ -1,4 +1,4 @@
-"""Query ALCF Inference Service `/models` endpoints and sync runtime `data/models.json`."""
+"""Query ALCF Inference Service `/resource_server/list-endpoints` and sync `data/models.json`."""
 
 from __future__ import annotations
 
@@ -26,38 +26,11 @@ from daily_reading_list.config import (
     resolve_models_config_path,
 )
 
+ALCF_INFERENCE_ORIGIN: Final = "https://inference-api.alcf.anl.gov"
+ALCF_LIST_ENDPOINTS_URL: Final = f"{ALCF_INFERENCE_ORIGIN}/resource_server/list-endpoints"
 
-@dataclass(frozen=True)
-class AlcfClusterEndpoint:
-    """An ALCF Inference Service cluster's OpenAI-compatible base URL and display metadata."""
-
-    slug: str
-    display_name: str
-    base_url: str
-
-
-DEFAULT_ALCF_CLUSTERS: Final[tuple[AlcfClusterEndpoint, ...]] = (
-    AlcfClusterEndpoint(
-        slug="tara",
-        display_name="ALCF Tara",
-        base_url="https://inference-api.alcf.anl.gov/resource_server/tara/api/v1",
-    ),
-    AlcfClusterEndpoint(
-        slug="minerva",
-        display_name="ALCF Minerva",
-        base_url="https://inference-api.alcf.anl.gov/resource_server/minerva/api/v1",
-    ),
-    AlcfClusterEndpoint(
-        slug="metis",
-        display_name="ALCF Metis",
-        base_url="https://inference-api.alcf.anl.gov/resource_server/metis/api/v1",
-    ),
-    AlcfClusterEndpoint(
-        slug="sophia",
-        display_name="ALCF Sophia",
-        base_url="https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1",
-    ),
-)
+# Preferred display ordering for known ALCF clusters; any newly added clusters appear after these.
+_PREFERRED_CLUSTER_ORDER: Final[tuple[str, ...]] = ("tara", "minerva", "metis", "sophia")
 
 _NON_CHAT_MODEL_MARKERS: Final[tuple[str, ...]] = (
     "embed",
@@ -67,10 +40,14 @@ _NON_CHAT_MODEL_MARKERS: Final[tuple[str, ...]] = (
     "e5-",
     "tts",
     "moderation",
+    "amsc-d3/",
+    "genslm",
+    "contrastive",
+    "dinov",
+    "sam3",
 )
 
 _SLUG_CLEAN_RE: Final = re.compile(r"[^a-z0-9.]+")
-_CLUSTER_FROM_URL_RE: Final = re.compile(r"/resource_server/([a-z0-9_-]+)/", re.IGNORECASE)
 
 
 class AlcfModelSyncError(RuntimeError):
@@ -78,8 +55,16 @@ class AlcfModelSyncError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class _DiscoveredClusterFramework:
+    cluster_slug: str
+    display_name: str
+    base_url: str
+    models: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class AlcfModelSyncResult:
-    """Outcome of querying ALCF endpoints and merging `data/models.json`."""
+    """Outcome of querying ALCF `/resource_server/list-endpoints` and merging `data/models.json`."""
 
     output_path: Path
     dry_run: bool
@@ -93,7 +78,7 @@ class AlcfModelSyncResult:
         mode = "Dry-run preview (no file written)" if self.dry_run else f"Updated {self.output_path}"
         lines = [
             f"ALCF model sync complete — {mode}.",
-            f"Clusters queried: {', '.join(self.clusters_succeeded) or 'none'}",
+            f"Clusters discovered: {', '.join(self.clusters_succeeded) or 'none'}",
             f"Models: +{len(self.added)} added, -{len(self.removed)} removed, {self.kept} kept.",
         ]
         if self.added:
@@ -128,84 +113,96 @@ def _humanize_model_label(model_id: str, cluster_display_name: str) -> str:
     return f"{pretty} ({cluster_display_name})"
 
 
-def _collect_target_clusters(base_config: ModelsConfig) -> list[AlcfClusterEndpoint]:
-    by_url: dict[str, AlcfClusterEndpoint] = {
-        _normalize_base_url(c.base_url): c for c in DEFAULT_ALCF_CLUSTERS
-    }
-    ordered: list[AlcfClusterEndpoint] = list(DEFAULT_ALCF_CLUSTERS)
-    for prof in base_config.profiles.values():
-        if not isinstance(prof.auth, AlcfGlobusAuthConfig) or not prof.base_url:
-            continue
-        norm_url = _normalize_base_url(prof.base_url)
-        if norm_url in by_url:
-            continue
-        match = _CLUSTER_FROM_URL_RE.search(norm_url)
-        slug = match.group(1).lower() if match else f"cluster-{len(ordered) + 1}"
-        endpoint = AlcfClusterEndpoint(
-            slug=slug,
-            display_name=f"ALCF {slug.capitalize()}",
-            base_url=norm_url,
-        )
-        by_url[norm_url] = endpoint
-        ordered.append(endpoint)
-    return ordered
+def _cluster_sort_key(cluster_slug: str) -> tuple[int, str]:
+    lowered = cluster_slug.lower()
+    try:
+        return (_PREFERRED_CLUSTER_ORDER.index(lowered), lowered)
+    except ValueError:
+        return (len(_PREFERRED_CLUSTER_ORDER), lowered)
 
 
-def _parse_models_payload(payload: Any) -> list[str]:
+def _parse_list_endpoints_payload(payload: Any) -> list[_DiscoveredClusterFramework]:
     if not isinstance(payload, dict):
-        msg = "Expected JSON object from /models endpoint."
+        msg = "Expected JSON object from ALCF /resource_server/list-endpoints."
         raise TypeError(msg)
-    raw_items = payload.get("data")
-    if raw_items is None:
-        raw_items = payload.get("models")
-    if not isinstance(raw_items, list):
-        msg = "Expected 'data' list in /models JSON payload."
+    clusters_raw = payload.get("clusters")
+    if not isinstance(clusters_raw, dict):
+        msg = "Expected 'clusters' object in ALCF /resource_server/list-endpoints payload."
         raise TypeError(msg)
-    discovered: list[str] = []
-    seen: set[str] = set()
-    for item in raw_items:
-        model_id = (
-            str(item.get("id", "")).strip()
-            if isinstance(item, dict)
-            else (str(item).strip() if isinstance(item, str) else "")
-        )
-        if model_id and model_id not in seen and _is_chat_candidate_model(model_id):
-            seen.add(model_id)
-            discovered.append(model_id)
+
+    discovered: list[_DiscoveredClusterFramework] = []
+    for raw_slug in sorted(clusters_raw.keys(), key=lambda key: _cluster_sort_key(str(key))):
+        cluster_entry = clusters_raw[raw_slug]
+        if not isinstance(cluster_entry, dict):
+            continue
+        cluster_slug = str(raw_slug).strip().lower()
+        if not cluster_slug:
+            continue
+        raw_cluster_base = str(cluster_entry.get("base_url", "")).strip().strip("/")
+        if not raw_cluster_base:
+            continue
+        frameworks_raw = cluster_entry.get("frameworks")
+        if not isinstance(frameworks_raw, dict):
+            continue
+
+        display_name = f"ALCF {cluster_slug.capitalize()}"
+        for fw_name, fw_entry in frameworks_raw.items():
+            if not isinstance(fw_entry, dict):
+                continue
+            endpoints = fw_entry.get("endpoints")
+            if not isinstance(endpoints, list) or "/v1/chat/completions" not in endpoints:
+                continue
+            models_raw = fw_entry.get("models")
+            if not isinstance(models_raw, list):
+                continue
+
+            fw_slug = str(fw_name).strip().strip("/")
+            if not fw_slug:
+                continue
+            base_url = f"{ALCF_INFERENCE_ORIGIN}/{raw_cluster_base}/{fw_slug}/v1"
+
+            chat_models: list[str] = []
+            seen: set[str] = set()
+            for item in models_raw:
+                model_id = str(item).strip() if isinstance(item, str) else ""
+                if model_id and model_id not in seen and _is_chat_candidate_model(model_id):
+                    seen.add(model_id)
+                    chat_models.append(model_id)
+
+            discovered.append(
+                _DiscoveredClusterFramework(
+                    cluster_slug=cluster_slug,
+                    display_name=display_name,
+                    base_url=_normalize_base_url(base_url),
+                    models=tuple(chat_models),
+                )
+            )
     return discovered
 
 
-def _fetch_cluster_models(
+def _fetch_list_endpoints(
     *,
     client: httpx.Client,
-    cluster: AlcfClusterEndpoint,
     bearer_token: str,
     service: str,
-) -> list[str]:
-    url = f"{_normalize_base_url(cluster.base_url)}/models"
+) -> list[_DiscoveredClusterFramework]:
     response = client.get(
-        url,
+        ALCF_LIST_ENDPOINTS_URL,
         headers={"Authorization": f"Bearer {bearer_token}"},
     )
     if response.status_code in (401, 403):
         msg = (
-            f"ALCF endpoint {cluster.display_name} ({url}) rejected credentials with HTTP "
+            f"ALCF endpoint ({ALCF_LIST_ENDPOINTS_URL}) rejected credentials with HTTP "
             f"{response.status_code}. Run `alcf-tokens login {service}` to re-authenticate."
         )
         raise AlcfAuthenticationError(msg, service=service, session_expired=True)
     response.raise_for_status()
-    return _parse_models_payload(response.json())
+    return _parse_list_endpoints_payload(response.json())
 
 
 def _write_models_config_atomic(output_path: Path, config: ModelsConfig) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(
-        config.model_dump(mode="json", exclude_none=True),
-        indent=2,
-        ensure_ascii=False,
-    ) + "\n"
-    # Preserve explicit null fields for top-level stage overrides so schema matches models.json
-    doc = json.loads(serialized)
+    doc = config.model_dump(mode="json", exclude_none=True)
     doc.setdefault("triage_profile", None)
     doc.setdefault("summarizer_profile", None)
     ordered_doc = {
@@ -235,7 +232,7 @@ def sync_alcf_models(
     alcf_token_resolver: AlcfTokenResolver | None = None,
     dry_run: bool = False,
 ) -> AlcfModelSyncResult:
-    """Query ALCF cluster `/models` endpoints and atomically update `data/models.json`."""
+    """Query ALCF `/resource_server/list-endpoints` and atomically update `data/models.json`."""
     source_path = resolve_models_config_path(workspace_dir)
     base_config = load_models_config(source_path)
     output_path = workspace_dir / "data" / "models.json"
@@ -255,51 +252,38 @@ def sync_alcf_models(
         msg = f"Empty ALCF bearer token for service '{service}'."
         raise AlcfAuthenticationError(msg, service=service, session_expired=True)
 
-    clusters = _collect_target_clusters(base_config)
-    discovered_by_url: dict[str, list[str]] = {}
-    clusters_succeeded: list[str] = []
-    warnings: list[str] = []
+    try:
+        discovered_clusters = _fetch_list_endpoints(
+            client=client,
+            bearer_token=bearer_token,
+            service=service,
+        )
+    except AlcfAuthenticationError:
+        raise
+    except (httpx.HTTPError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        msg = f"Failed to query ALCF inference endpoints ({ALCF_LIST_ENDPOINTS_URL}): {exc}"
+        raise AlcfModelSyncError(msg) from exc
 
-    for cluster in clusters:
-        norm_url = _normalize_base_url(cluster.base_url)
-        try:
-            models = _fetch_cluster_models(
-                client=client,
-                cluster=cluster,
-                bearer_token=bearer_token,
-                service=service,
-            )
-        except AlcfAuthenticationError:
-            raise
-        except (httpx.HTTPError, ValueError, TypeError, json.JSONDecodeError) as exc:
-            warnings.append(
-                f"{cluster.display_name} ({norm_url}/models) failed ({exc}); "
-                "kept existing profiles for this cluster."
-            )
-            continue
-        discovered_by_url[norm_url] = models
-        clusters_succeeded.append(cluster.slug)
-
-    if not clusters_succeeded:
-        msg = "All ALCF inference endpoints failed during model sync: " + "; ".join(warnings)
+    if not discovered_clusters:
+        msg = f"ALCF endpoint catalog ({ALCF_LIST_ENDPOINTS_URL}) returned no chat-capable clusters."
         raise AlcfModelSyncError(msg)
 
-    # Index existing ALCF profiles by normalized (base_url, model) and by base_url
+    # Index existing ALCF profiles by normalized (base_url, model) so existing keys/labels stay stable
     existing_alcf_by_pair: dict[tuple[str, str], tuple[str, ModelProfile]] = {}
-    existing_alcf_by_url: dict[str, list[tuple[str, ModelProfile]]] = {}
     non_alcf_profiles: list[tuple[str, ModelProfile]] = []
 
     for name, prof in base_config.profiles.items():
         if isinstance(prof.auth, AlcfGlobusAuthConfig) and prof.base_url:
             norm_url = _normalize_base_url(prof.base_url)
             existing_alcf_by_pair.setdefault((norm_url, prof.model), (name, prof))
-            existing_alcf_by_url.setdefault(norm_url, []).append((name, prof))
         else:
             non_alcf_profiles.append((name, prof))
 
     merged_profiles: dict[str, ModelProfile] = {}
     added_keys: list[str] = []
     kept_count = 0
+    warnings: list[str] = []
+    clusters_succeeded: list[str] = []
 
     def _allocate_unique_key(base_key: str) -> str:
         candidate = base_key
@@ -309,29 +293,25 @@ def sync_alcf_models(
             suffix += 1
         return candidate
 
-    for cluster in clusters:
-        norm_url = _normalize_base_url(cluster.base_url)
-        if norm_url not in discovered_by_url:
-            # Cluster failed transiently: keep all its existing profiles untouched
-            for existing_name, existing_prof in existing_alcf_by_url.get(norm_url, ()):
-                merged_profiles[existing_name] = existing_prof
-                kept_count += 1
-            continue
-
-        for model_id in discovered_by_url[norm_url]:
-            existing = existing_alcf_by_pair.get((norm_url, model_id))
+    for cluster in discovered_clusters:
+        if cluster.cluster_slug not in clusters_succeeded:
+            clusters_succeeded.append(cluster.cluster_slug)
+        for model_id in cluster.models:
+            existing = existing_alcf_by_pair.get((cluster.base_url, model_id))
             if existing is not None:
                 existing_name, existing_prof = existing
                 merged_profiles[existing_name] = existing_prof
                 kept_count += 1
             else:
-                new_key = _allocate_unique_key(f"alcf-{cluster.slug}-{_slugify_model_id(model_id)}")
+                new_key = _allocate_unique_key(
+                    f"alcf-{cluster.cluster_slug}-{_slugify_model_id(model_id)}"
+                )
                 merged_profiles[new_key] = ModelProfile(
                     provider="openai_compatible",
                     model=model_id,
                     label=_humanize_model_label(model_id, cluster.display_name),
                     user_selectable=True,
-                    base_url=norm_url,
+                    base_url=cluster.base_url,
                     structured_output_mode="prompted",
                     supports_tools=True,
                     auth=AlcfGlobusAuthConfig(service=service),
