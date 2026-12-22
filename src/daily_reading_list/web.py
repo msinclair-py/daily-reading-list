@@ -16,7 +16,11 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import ValidationError
 
-from daily_reading_list.config import load_models_config, load_topics_config
+from daily_reading_list.config import (
+    load_models_config,
+    load_topics_config,
+    resolve_models_config_path,
+)
 from daily_reading_list.digest_store import SqliteDigestStore
 from daily_reading_list.domain import (
     MAX_PERSONAL_DIGEST_PAPERS,
@@ -45,6 +49,7 @@ from daily_reading_list.profiles import (
 )
 from daily_reading_list.renderer import (
     build_live_pdf_lookup,
+    format_utc_timestamp,
     get_jinja_env,
     render_digest_page,
     render_not_found_page,
@@ -228,6 +233,50 @@ class _SelectableModelsContext:
 
 
 @dataclass(frozen=True)
+class _AdminModelsContext:
+    options: list[dict[str, Any]]
+    all_names: frozenset[str]
+    default_triage_label: str
+    default_summarizer_label: str
+
+
+def _load_admin_models_context(workspace_dir: Path) -> _AdminModelsContext:
+    models_file = resolve_models_config_path(workspace_dir)
+    if not models_file.is_file():
+        return _AdminModelsContext(
+            options=[],
+            all_names=frozenset(),
+            default_triage_label="models.json Default",
+            default_summarizer_label="models.json Default",
+        )
+    try:
+        cfg = load_models_config(models_file)
+    except (OSError, ValidationError, ValueError):
+        return _AdminModelsContext(
+            options=[],
+            all_names=frozenset(),
+            default_triage_label="models.json Default",
+            default_summarizer_label="models.json Default",
+        )
+    triage_name, summarizer_name = cfg.stage_profile_names()
+    triage_label = cfg.profiles[triage_name].display_label(triage_name)
+    summarizer_label = cfg.profiles[summarizer_name].display_label(summarizer_name)
+    return _AdminModelsContext(
+        options=[
+            {
+                "name": name,
+                "label": prof.display_label(name),
+                "user_selectable": prof.user_selectable,
+            }
+            for name, prof in cfg.profiles.items()
+        ],
+        all_names=frozenset(cfg.profiles.keys()),
+        default_triage_label=f"models.json Default — {triage_label}",
+        default_summarizer_label=f"models.json Default — {summarizer_label}",
+    )
+
+
+@dataclass(frozen=True)
 class _CurationPrefsDraft:
     max_papers: str
     triage_model_profile: str
@@ -235,7 +284,7 @@ class _CurationPrefsDraft:
 
 
 def _load_selectable_models_context(workspace_dir: Path) -> _SelectableModelsContext:
-    models_file = workspace_dir / "models.json"
+    models_file = resolve_models_config_path(workspace_dir)
     if not models_file.is_file():
         return _SelectableModelsContext(
             options=[],
@@ -400,6 +449,60 @@ def _render_profile_topics_html(
     return HTMLResponse(content=content, status_code=status_code, headers=headers)
 
 
+def _render_admin_html(
+    *,
+    runner: HarnessRunner,
+    profile: Profile,
+    csrf_token: str,
+    selected_triage: str,
+    selected_summarizer: str,
+    saved_notice: bool = False,
+    validation_errors: list[str] | None = None,
+    status_code: int = 200,
+) -> HTMLResponse:
+    models_ctx = _load_admin_models_context(runner.workspace_dir)
+    settings = _open_readonly_digest_store(runner).get_shared_digest_model_settings()
+
+    stale_warnings: list[str] = []
+    if settings.triage_model_profile and settings.triage_model_profile not in models_ctx.all_names:
+        stale_warnings.append(
+            f"Saved Shared Digest Triage model '{settings.triage_model_profile}' is not present "
+            "in models.json and will fall back to the models.json default until updated."
+        )
+    if (
+        settings.summarizer_model_profile
+        and settings.summarizer_model_profile not in models_ctx.all_names
+    ):
+        stale_warnings.append(
+            f"Saved Shared Digest Summarizer model '{settings.summarizer_model_profile}' is not "
+            "present in models.json and will fall back to the models.json default until updated."
+        )
+
+    updated_summary: str | None = None
+    if settings.updated_at is not None:
+        ts = format_utc_timestamp(settings.updated_at)
+        if settings.updated_by_handle:
+            updated_summary = f"Last updated {ts} by @{settings.updated_by_handle}."
+        else:
+            updated_summary = f"Last updated {ts}."
+
+    template = get_jinja_env().get_template("admin.html")
+    content = template.render(
+        profile=profile,
+        csrf_token=csrf_token,
+        all_models=models_ctx.options,
+        default_triage_label=models_ctx.default_triage_label,
+        default_summarizer_label=models_ctx.default_summarizer_label,
+        selected_triage=selected_triage,
+        selected_summarizer=selected_summarizer,
+        saved_notice=saved_notice,
+        stale_warnings=stale_warnings,
+        validation_errors=validation_errors or [],
+        updated_summary=updated_summary,
+    )
+    return HTMLResponse(content=content, status_code=status_code)
+
+
 def _render_login_html(
     *,
     next_url: str,
@@ -423,6 +526,10 @@ def _db_path(runner: HarnessRunner) -> Path:
 
 def _open_readonly_digest_store(runner: HarnessRunner) -> SqliteDigestStore:
     return SqliteDigestStore(_db_path(runner), read_only=True)
+
+
+def _open_writable_digest_store(runner: HarnessRunner) -> SqliteDigestStore:
+    return SqliteDigestStore(_db_path(runner), read_only=False)
 
 
 def _open_readonly_profile_store(runner: HarnessRunner) -> SqliteProfileStore:
@@ -705,6 +812,88 @@ def build_web_app(runner: HarnessRunner) -> FastAPI:
             default_layout=chosen_layout,
         )
         return JSONResponse({"default_layout": updated.default_layout}, status_code=200)
+
+    @app.get("/admin")
+    def get_admin(
+        request: Request,
+        saved: str | None = None,
+    ) -> Response:
+        auth_pair = _resolve_authenticated_session(request, runner)
+        if auth_pair is None:
+            return RedirectResponse(url="/login?next=/admin", status_code=303)
+        profile, session = auth_pair
+        if not profile.is_admin:
+            return HTMLResponse(
+                content="<h1>403 Forbidden</h1><p>Administrator access is required.</p>",
+                status_code=403,
+            )
+        settings = _open_readonly_digest_store(runner).get_shared_digest_model_settings()
+        return _render_admin_html(
+            runner=runner,
+            profile=profile,
+            csrf_token=session.csrf_token,
+            selected_triage=settings.triage_model_profile or "",
+            selected_summarizer=settings.summarizer_model_profile or "",
+            saved_notice=(saved == "1"),
+        )
+
+    @app.post("/admin/shared-models")
+    async def post_admin_shared_models(request: Request) -> Response:
+        auth_pair = _resolve_authenticated_session(request, runner)
+        if auth_pair is None:
+            return RedirectResponse(url="/login?next=/admin", status_code=303)
+        profile, session = auth_pair
+        if not profile.is_admin:
+            return Response(content="Administrator access required.", status_code=403)
+
+        form_data = await _parse_urlencoded_form(request)
+        form_csrf = _first_form_value(form_data, "csrf_token")
+        if not _verify_csrf_and_origin(request, session, form_csrf_token=form_csrf):
+            return Response(content="CSRF or origin validation failed.", status_code=403)
+
+        action = _first_form_value(form_data, "action").strip()
+        if action == "reset_defaults":
+            _open_writable_digest_store(runner).update_shared_digest_model_settings(
+                triage_model_profile=None,
+                summarizer_model_profile=None,
+                updated_at=runner.clock(),
+                updated_by_handle=profile.handle,
+            )
+            return RedirectResponse(url="/admin?saved=1", status_code=303)
+
+        models_ctx = _load_admin_models_context(runner.workspace_dir)
+        raw_triage = _first_form_value(form_data, "shared_triage_model_profile").strip()
+        raw_sum = _first_form_value(form_data, "shared_summarizer_model_profile").strip()
+        chosen_triage: str | None = raw_triage or None
+        chosen_sum: str | None = raw_sum or None
+
+        errors: list[str] = []
+        if chosen_triage is not None and chosen_triage not in models_ctx.all_names:
+            errors.append(
+                f"Shared Digest Triage model '{chosen_triage}' was not found in models.json."
+            )
+        if chosen_sum is not None and chosen_sum not in models_ctx.all_names:
+            errors.append(
+                f"Shared Digest Summarizer model '{chosen_sum}' was not found in models.json."
+            )
+        if errors:
+            return _render_admin_html(
+                runner=runner,
+                profile=profile,
+                csrf_token=session.csrf_token,
+                selected_triage=raw_triage,
+                selected_summarizer=raw_sum,
+                validation_errors=errors,
+                status_code=422,
+            )
+
+        _open_writable_digest_store(runner).update_shared_digest_model_settings(
+            triage_model_profile=chosen_triage,
+            summarizer_model_profile=chosen_sum,
+            updated_at=runner.clock(),
+            updated_by_handle=profile.handle,
+        )
+        return RedirectResponse(url="/admin?saved=1", status_code=303)
 
     @app.get("/profile/topics")
     def get_profile_topics(

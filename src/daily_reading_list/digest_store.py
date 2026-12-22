@@ -11,6 +11,7 @@ from daily_reading_list._sqlite import (
     _SqliteStoreBase,
     digests_columns,
     extract_legacy_identity_rows,
+    parse_optional_utc_datetime,
     parse_utc_datetime,
     parse_warnings_json,
 )
@@ -18,6 +19,7 @@ from daily_reading_list.domain import (
     DiagnosticFailureBanner,
     Digest,
     DigestPaper,
+    SharedDigestModelSettings,
 )
 from daily_reading_list.identity import DeduplicatedCandidate, PaperIdentity
 
@@ -295,3 +297,84 @@ class SqliteDigestStore(_SqliteStoreBase):
             )
 
         return self._read_snapshot(_read, default=None)
+
+    def get_shared_digest_model_settings(self) -> SharedDigestModelSettings:
+        def _read(conn: sqlite3.Connection, tables: set[str]) -> SharedDigestModelSettings:
+            if "site_settings" not in tables:
+                return SharedDigestModelSettings()
+            row = conn.execute(
+                """
+                SELECT
+                    shared_triage_model_profile,
+                    shared_summarizer_model_profile,
+                    updated_at,
+                    updated_by_handle
+                FROM site_settings
+                WHERE singleton_id = 1
+                """
+            ).fetchone()
+            if row is None:
+                return SharedDigestModelSettings()
+            raw_triage = row["shared_triage_model_profile"]
+            raw_sum = row["shared_summarizer_model_profile"]
+            raw_by = row["updated_by_handle"]
+            return SharedDigestModelSettings(
+                triage_model_profile=(
+                    str(raw_triage).strip() or None if raw_triage is not None else None
+                ),
+                summarizer_model_profile=(
+                    str(raw_sum).strip() or None if raw_sum is not None else None
+                ),
+                updated_at=parse_optional_utc_datetime(row["updated_at"]),
+                updated_by_handle=str(raw_by).strip() or None if raw_by is not None else None,
+            )
+
+        return self._read_snapshot(_read, default=SharedDigestModelSettings())
+
+    def update_shared_digest_model_settings(
+        self,
+        *,
+        triage_model_profile: str | None,
+        summarizer_model_profile: str | None,
+        updated_at: datetime,
+        updated_by_handle: str,
+    ) -> SharedDigestModelSettings:
+        clean_triage = (
+            triage_model_profile.strip() or None if triage_model_profile is not None else None
+        )
+        clean_sum = (
+            summarizer_model_profile.strip() or None
+            if summarizer_model_profile is not None
+            else None
+        )
+        clean_by = updated_by_handle.strip()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO site_settings (
+                    singleton_id,
+                    shared_triage_model_profile,
+                    shared_summarizer_model_profile,
+                    updated_at,
+                    updated_by_handle
+                )
+                VALUES (1, ?, ?, ?, ?)
+                ON CONFLICT(singleton_id) DO UPDATE SET
+                    shared_triage_model_profile = excluded.shared_triage_model_profile,
+                    shared_summarizer_model_profile = excluded.shared_summarizer_model_profile,
+                    updated_at = excluded.updated_at,
+                    updated_by_handle = excluded.updated_by_handle
+                """,
+                (
+                    clean_triage,
+                    clean_sum,
+                    updated_at.isoformat(),
+                    clean_by,
+                ),
+            )
+        return SharedDigestModelSettings(
+            triage_model_profile=clean_triage,
+            summarizer_model_profile=clean_sum,
+            updated_at=updated_at,
+            updated_by_handle=clean_by or None,
+        )

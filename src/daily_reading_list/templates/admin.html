@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin &mdash; Shared Digest Models (@{{ profile.handle }}) &mdash; Daily Reading List</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #F1E9DD;
+      color: #251B15;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    }
+    button, input, select { font: inherit; }
+    .top-bar {
+      background: #281F1A;
+      color: #F3EAD9;
+      padding: 0.95rem 1.5rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+    }
+    .top-brand {
+      display: flex;
+      align-items: baseline;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+    }
+    .top-brand a {
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.2rem;
+      font-weight: 700;
+      color: #FFF9F0;
+      text-decoration: none;
+    }
+    .top-handle {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.8rem;
+      color: #7EA882;
+    }
+    .top-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.55rem;
+    }
+    .nav-btn {
+      border: 1px solid #5B493D;
+      background: #382C25;
+      color: #F3EAD9;
+      text-decoration: none;
+      font-size: 0.8rem;
+      font-weight: 700;
+      padding: 0.38rem 0.8rem;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .nav-btn:hover { border-color: #7EA882; }
+
+    .page-wrap {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 1.85rem 1.35rem 5rem;
+    }
+    .page-head {
+      margin-bottom: 1.35rem;
+      padding-bottom: 1rem;
+      border-bottom: 1px solid #D5C5B0;
+    }
+    .page-head h1 {
+      margin: 0 0 0.3rem;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.75rem;
+    }
+    .page-head p {
+      margin: 0;
+      color: #6A5749;
+      font-size: 0.92rem;
+      line-height: 1.5;
+    }
+
+    .banner {
+      border-radius: 10px;
+      padding: 0.9rem 1.1rem;
+      margin-bottom: 1.15rem;
+      font-size: 0.89rem;
+      line-height: 1.5;
+    }
+    .banner-error {
+      background: #FDF0EC;
+      border: 1.5px solid #C85A38;
+      color: #5E2110;
+    }
+    .banner-warn {
+      background: #F6ECDA;
+      border: 1.5px solid #CFA86B;
+      color: #5F4215;
+    }
+    .banner-ok {
+      background: #E2ECE1;
+      border: 1px solid #7EA882;
+      color: #26452E;
+    }
+    .banner ul {
+      margin: 0.4rem 0 0;
+      padding-left: 1.2rem;
+    }
+
+    .admin-card {
+      background: #FFFDF9;
+      border: 1px solid #D5C5B0;
+      border-left: 4px solid #BF5630;
+      border-radius: 11px;
+      padding: 1.3rem 1.4rem;
+    }
+    .section-card-title {
+      margin: 0 0 0.25rem;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.25rem;
+    }
+    .section-card-sub {
+      margin: 0 0 1.1rem;
+      color: #6A5749;
+      font-size: 0.86rem;
+      line-height: 1.5;
+    }
+    .models-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1rem;
+      margin-bottom: 1.1rem;
+    }
+    @media (max-width: 720px) {
+      .models-grid { grid-template-columns: 1fr; }
+    }
+    .field-block label {
+      display: block;
+      font-size: 0.8rem;
+      font-weight: 700;
+      margin-bottom: 0.32rem;
+      color: #251B15;
+    }
+    .field-hint {
+      font-weight: 400;
+      color: #6A5749;
+      font-size: 0.75rem;
+      margin-top: 0.3rem;
+      line-height: 1.4;
+    }
+    select.field-select {
+      width: 100%;
+      border: 1px solid #CBB9A3;
+      background: #FCF9F3;
+      color: #251B15;
+      border-radius: 7px;
+      padding: 0.54rem 0.72rem;
+      font-size: 0.89rem;
+    }
+    .meta-note {
+      font-size: 0.81rem;
+      color: #6A5749;
+      margin: 0 0 1.1rem;
+      padding: 0.65rem 0.85rem;
+      background: #F6EBDC;
+      border: 1px solid #DFCEB9;
+      border-radius: 8px;
+      line-height: 1.45;
+    }
+    .actions-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.65rem;
+    }
+    .primary-btn {
+      border: none;
+      background: #281F1A;
+      color: #F3EAD9;
+      border-radius: 8px;
+      padding: 0.62rem 1.25rem;
+      font-size: 0.9rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .primary-btn:hover { background: #382C25; }
+    .secondary-btn {
+      border: 1px solid #BFA88B;
+      background: #FFFDF9;
+      color: #251B15;
+      border-radius: 8px;
+      padding: 0.58rem 1rem;
+      font-size: 0.86rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .secondary-btn:hover { border-color: #BF5630; color: #BF5630; }
+  </style>
+</head>
+<body data-csrf-token="{{ csrf_token }}">
+  <header class="top-bar">
+    <div class="top-brand">
+      <a href="/">&larr; Daily Reading List</a>
+      <span class="top-handle">{{ profile.display_name }} (@{{ profile.handle }}) &middot; Admin</span>
+    </div>
+    <div class="top-actions">
+      <a class="nav-btn" href="/profile/topics">Personal Topics</a>
+      <form method="post" action="/logout" style="margin:0;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="nav-btn">Sign Out</button>
+      </form>
+    </div>
+  </header>
+
+  <main class="page-wrap">
+    <div class="page-head">
+      <h1>Admin &middot; Shared Digest Models</h1>
+      <p>Choose the Triage and Summarizer models for the next scheduled Shared Digest curation run. Overrides apply only to the Shared Digest; Personal Digests using &ldquo;Site Default&rdquo; continue to fall back to <code>models.json</code>.</p>
+    </div>
+
+    {% if saved_notice %}
+    <div class="banner banner-ok" role="status" data-admin-saved>
+      <strong>Shared Digest Models Saved</strong> &mdash; Your selections are stored in SQLite and will be used on the next scheduled Shared Digest run.
+    </div>
+    {% endif %}
+
+    {% if stale_warnings %}
+    <div class="banner banner-warn" role="status" data-admin-stale-warnings>
+      <strong>Stored Override Warning:</strong>
+      <ul>
+        {% for warn in stale_warnings %}
+        <li>{{ warn }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+
+    {% if validation_errors %}
+    <div class="banner banner-error" role="alert" data-admin-errors>
+      <strong>Unable to Save Shared Digest Models:</strong>
+      <ul>
+        {% for err in validation_errors %}
+        <li>{{ err }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+
+    <section class="admin-card">
+      <h2 class="section-card-title">Next-Day Shared Digest Stage Models</h2>
+      <p class="section-card-sub">All model profiles defined in <code>models.json</code> are available below, including profiles not exposed to reader Personal Digests.</p>
+
+      <form method="post" action="/admin/shared-models" id="admin-shared-models-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+        <div class="models-grid">
+          <div class="field-block">
+            <label for="shared-triage-model-select">Shared Digest Triage Model</label>
+            <select id="shared-triage-model-select" name="shared_triage_model_profile" class="field-select">
+              <option value="" {% if not selected_triage %}selected{% endif %}>{{ default_triage_label }}</option>
+              {% for opt in all_models %}
+              <option value="{{ opt.name }}" {% if selected_triage == opt.name %}selected{% endif %}>
+                {{ opt.label }}{% if not opt.user_selectable %} [admin-only]{% endif %}
+              </option>
+              {% endfor %}
+            </select>
+            <div class="field-hint">Scores and selects candidate Papers against global Shared Digest Topics.</div>
+          </div>
+
+          <div class="field-block">
+            <label for="shared-summarizer-model-select">Shared Digest Summarizer Model</label>
+            <select id="shared-summarizer-model-select" name="shared_summarizer_model_profile" class="field-select">
+              <option value="" {% if not selected_summarizer %}selected{% endif %}>{{ default_summarizer_label }}</option>
+              {% for opt in all_models %}
+              <option value="{{ opt.name }}" {% if selected_summarizer == opt.name %}selected{% endif %}>
+                {{ opt.label }}{% if not opt.user_selectable %} [admin-only]{% endif %}
+              </option>
+              {% endfor %}
+            </select>
+            <div class="field-hint">Synthesizes Briefs and Extended Summaries for selected Shared Digest Papers.</div>
+          </div>
+        </div>
+
+        {% if updated_summary %}
+        <p class="meta-note">{{ updated_summary }}</p>
+        {% endif %}
+
+        <div class="actions-row">
+          <button type="submit" class="primary-btn">Save Shared Digest Models</button>
+          <button type="submit" name="action" value="reset_defaults" class="secondary-btn">Reset to models.json Defaults</button>
+        </div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

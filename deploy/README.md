@@ -73,17 +73,20 @@ uv run --no-dev --frozen --directory /srv/daily-reading-list daily-reading-list 
 uv run --no-dev --frozen --directory /srv/daily-reading-list daily-reading-list profile list
 ```
 
-## 6. Enable FastAPI Web Service, Caddy, & Daily `systemd` Timer
+## 6. Enable FastAPI Web Service, Caddy, & `systemd` Timers
 
-1. Install and start `daily-reading-list-web.service` (`daily-reading-list serve --host 127.0.0.1 --port 8000`) plus `daily-reading-list.service` + `daily-reading-list.timer`:
+1. Install and start `daily-reading-list-web.service` (`daily-reading-list serve --host 127.0.0.1 --port 8000`), the daily curation timer (`daily-reading-list.service` + `daily-reading-list.timer`), and the weekly ALCF model catalog sync timer (`daily-reading-list-sync-models.service` + `daily-reading-list-sync-models.timer`, writing to gitignored `data/models.json`):
    ```bash
    sudo cp /srv/daily-reading-list/deploy/daily-reading-list-web.service /etc/systemd/system/
    sudo cp /srv/daily-reading-list/deploy/daily-reading-list.service /etc/systemd/system/
    sudo cp /srv/daily-reading-list/deploy/daily-reading-list.timer /etc/systemd/system/
+   sudo cp /srv/daily-reading-list/deploy/daily-reading-list-sync-models.service /etc/systemd/system/
+   sudo cp /srv/daily-reading-list/deploy/daily-reading-list-sync-models.timer /etc/systemd/system/
    sudo systemctl daemon-reload
    sudo systemctl enable --now daily-reading-list-web.service
    sudo systemctl enable --now daily-reading-list.timer
-   systemctl list-timers daily-reading-list.timer
+   sudo systemctl enable --now daily-reading-list-sync-models.timer
+   systemctl list-timers daily-reading-list.timer daily-reading-list-sync-models.timer
    ```
 2. Install `/etc/caddy/Caddyfile` (replace `reading.example.com` with your domain or export `READING_LIST_DOMAIN`):
    ```bash

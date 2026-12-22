@@ -46,14 +46,16 @@ Requires Python `>=3.12` and [`uv`](https://docs.astral.sh/uv/).
 ```text
 daily-reading-list run [--days DAYS] [--dry-run] [--profile HANDLE]
 daily-reading-list serve [--host 127.0.0.1] [--port 8000]
-daily-reading-list profile {create,list,reset-password,disable,enable,delete} ...
+daily-reading-list profile {create,list,set-role,reset-password,disable,enable,delete} ...
 daily-reading-list schedule {install [--time HH:MM],status,uninstall}
+daily-reading-list sync-models [--dry-run]
 ```
 
 - **`run`** — Curate the daily **Shared Digest** first, then curate **Personal Digests** (1–6 cards/day per **Profile**, default 3, using each **Profile**'s selected **Triage** and **Summarizer** models) for active **Profiles** with 1–8 Personal **Topics** (sharing a per-run **Source**, full-text, and model-scoped synthesis cache). Pass `--profile HANDLE` to curate or catch up a single active **Profile** without mutating the **Shared Digest** or sibling **Profiles**, `--days` to override the lookback window, or `--dry-run` to render a `file://`-safe preview under `output/dry-run*.html`.
-- **`serve`** — Start the single-worker `uvicorn` FastAPI web application serving public **Shared Digests** (`/`, `/digests/{YYYY-MM-DD}`, `/pdfs/{filename}`) and cookie-authenticated **Profile** routes (`/login`, `/logout`, `/profile/topics`, `/profile/topics.json`, `/profile/password`, `/profile/preferences`, `/profile/feedback`).
-- **`profile`** — Operator-provisioned invite-only **Profile** management (`create <handle> [--display-name NAME]`, `list`, `reset-password <handle>`, `disable <handle>`, `enable <handle>`, `delete <handle>`). No self-signup route exists.
+- **`serve`** — Start the single-worker `uvicorn` FastAPI web application serving public **Shared Digests** (`/`, `/digests/{YYYY-MM-DD}`, `/pdfs/{filename}`), cookie-authenticated **Profile** routes (`/login`, `/logout`, `/profile/topics`, `/profile/topics.json`, `/profile/password`, `/profile/preferences`, `/profile/feedback`), and admin-only **Shared Digest** model controls (`/admin`, `/admin/shared-models`).
+- **`profile`** — Operator-provisioned invite-only **Profile** management (`create <handle> [--display-name NAME] [--admin]`, `list`, `set-role <handle> {reader,admin}`, `reset-password <handle>`, `disable <handle>`, `enable <handle>`, `delete <handle>`). No self-signup route exists.
 - **`schedule`** — Install, inspect, or remove the user-level macOS `launchd` daily curation job (defaults to `07:00` local time).
+- **`sync-models`** — Query ALCF Inference Service `/models` endpoints (Tara, Minerva, Metis, Sophia) using `alcf-tokens` and atomically write the updated runtime catalog to gitignored `data/models.json` (which takes precedence over repo `models.json` when present). Pass `--dry-run` to preview changes without writing.
 
 ## Configuration
 

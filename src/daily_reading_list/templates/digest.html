@@ -1009,6 +1009,9 @@
           {% if profile and not dry_run %}
           <div class="rail-profile-actions">
             <a class="rail-action-btn" href="/profile/topics">Personal Topics &amp; Feedback</a>
+            {% if profile.is_admin %}
+            <a class="rail-action-btn" href="/admin">Admin &middot; Shared Models</a>
+            {% endif %}
             <form method="post" action="/logout" style="margin:0;">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="rail-action-btn">Sign Out</button>
@@ -1130,6 +1133,9 @@
             {% if profile %}
               {% if profile and not dry_run %}
               <a class="field-pill-link is-authed" href="/profile/topics">&#9679; @{{ profile.handle }} &middot; Topics</a>
+              {% if profile.is_admin %}
+              <a class="field-pill-link" href="/admin">Admin</a>
+              {% endif %}
               <form method="post" action="/logout" style="margin:0;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <button type="submit" class="field-pill-btn">Sign Out</button>

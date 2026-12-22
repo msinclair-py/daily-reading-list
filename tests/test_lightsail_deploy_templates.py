@@ -14,6 +14,8 @@ def test_lightsail_deploy_templates_align_with_runtime_env_vars_and_static_outpu
     service_path = deploy_dir / "daily-reading-list.service"
     web_service_path = deploy_dir / "daily-reading-list-web.service"
     timer_path = deploy_dir / "daily-reading-list.timer"
+    sync_service_path = deploy_dir / "daily-reading-list-sync-models.service"
+    sync_timer_path = deploy_dir / "daily-reading-list-sync-models.timer"
     caddyfile_path = deploy_dir / "Caddyfile"
     env_example_path = deploy_dir / "daily-reading-list.env.example"
     readme_path = deploy_dir / "README.md"
@@ -22,6 +24,8 @@ def test_lightsail_deploy_templates_align_with_runtime_env_vars_and_static_outpu
         service_path,
         web_service_path,
         timer_path,
+        sync_service_path,
+        sync_timer_path,
         caddyfile_path,
         env_example_path,
         readme_path,
@@ -63,6 +67,19 @@ def test_lightsail_deploy_templates_align_with_runtime_env_vars_and_static_outpu
     assert timer_cfg.get("Timer", "Persistent") == "true"
     assert timer_cfg.get("Timer", "Unit") == "daily-reading-list.service"
     assert timer_cfg.get("Install", "WantedBy") == "timers.target"
+
+    sync_service_cfg = configparser.ConfigParser(interpolation=None)
+    sync_service_cfg.read_string(sync_service_path.read_text(encoding="utf-8"))
+    assert sync_service_cfg.get("Service", "Type") == "oneshot"
+    assert sync_service_cfg.get("Service", "WorkingDirectory") == "/srv/daily-reading-list"
+    assert "daily-reading-list sync-models" in sync_service_cfg.get("Service", "ExecStart")
+
+    sync_timer_cfg = configparser.ConfigParser(interpolation=None)
+    sync_timer_cfg.read_string(sync_timer_path.read_text(encoding="utf-8"))
+    assert sync_timer_cfg.get("Timer", "OnCalendar") == "Sun *-*-* 06:00:00"
+    assert sync_timer_cfg.get("Timer", "Persistent") == "true"
+    assert sync_timer_cfg.get("Timer", "Unit") == "daily-reading-list-sync-models.service"
+    assert sync_timer_cfg.get("Install", "WantedBy") == "timers.target"
 
     caddy_text = caddyfile_path.read_text(encoding="utf-8")
     assert "handle /pdfs/*" in caddy_text

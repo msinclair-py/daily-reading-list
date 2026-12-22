@@ -15,6 +15,7 @@ DEFAULT_PERSONAL_DIGEST_PAPERS: Final = 3
 MAX_PERSONAL_DIGEST_PAPERS: Final = 6
 SynthesisBasis = Literal["Full Text", "Abstract Only"]
 LayoutPreference = Literal["workbench", "field_grid"]
+ProfileRole = Literal["reader", "admin"]
 ProfileStatus = Literal["active", "disabled"]
 ProfileCurationStatus = Literal["ok", "degraded", "skipped_empty_topics", "config_error", "error"]
 FeedbackSentiment = Literal["up", "down"]
@@ -29,6 +30,16 @@ class DiagnosticFailureBanner:
     heading: str
     summary: str
     remediation: str
+
+
+@dataclass(frozen=True)
+class SharedDigestModelSettings:
+    """Admin-configured runtime model overrides for the next Shared Digest curation run."""
+
+    triage_model_profile: str | None = None
+    summarizer_model_profile: str | None = None
+    updated_at: datetime | None = None
+    updated_by_handle: str | None = None
 
 
 @dataclass(frozen=True)
@@ -300,6 +311,7 @@ class Profile(BaseModel):
     handle: str
     display_name: str
     password_hash: str
+    role: ProfileRole = "reader"
     status: ProfileStatus = "active"
     default_layout: LayoutPreference = "workbench"
     max_papers: int = Field(
@@ -314,6 +326,10 @@ class Profile(BaseModel):
     last_curation_status: ProfileCurationStatus | None = None
     last_curation_error: str | None = None
     last_curated_at: datetime | None = None
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role == "admin"
 
 
 class ProfileSession(BaseModel):

@@ -7,6 +7,9 @@ import sys
 from collections.abc import Sequence
 from datetime import UTC
 
+from daily_reading_list.alcf_sync import AlcfModelSyncError
+from daily_reading_list.auth import AlcfAuthenticationError
+from daily_reading_list.domain import ProfileRole
 from daily_reading_list.harness import HarnessRunner
 from daily_reading_list.profiles import ProfileCliError
 from daily_reading_list.scheduler import (
@@ -103,10 +106,27 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional human-readable display name.",
     )
+    create_parser.add_argument(
+        "--admin",
+        action="store_true",
+        default=False,
+        help="Grant administrator privileges to this Profile.",
+    )
 
     profile_subparsers.add_parser(
         "list",
-        help="List all Profiles with status, Topic count, and last sign-in.",
+        help="List all Profiles with role, status, Topic count, and last sign-in.",
+    )
+
+    set_role_parser = profile_subparsers.add_parser(
+        "set-role",
+        help="Set a Profile's role ('reader' or 'admin').",
+    )
+    set_role_parser.add_argument("handle", help="Target Profile handle.")
+    set_role_parser.add_argument(
+        "role",
+        choices=("reader", "admin"),
+        help="Target role for the Profile.",
     )
 
     reset_parser = profile_subparsers.add_parser(
@@ -161,6 +181,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "uninstall",
         help="Unload the launchd job and remove the installed plist configuration.",
     )
+
+    sync_models_parser = subparsers.add_parser(
+        "sync-models",
+        help="Query ALCF inference endpoints and update runtime data/models.json.",
+    )
+    sync_models_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Preview added/removed ALCF models without writing data/models.json.",
+    )
     return parser
 
 
@@ -169,7 +200,9 @@ def _print_profile_list(runner: HarnessRunner) -> None:
     if not items:
         print("No Profiles configured.")
         return
-    print(f"{'HANDLE':<20} {'DISPLAY NAME':<24} {'STATUS':<10} {'TOPICS':<8} LAST SIGN-IN")
+    print(
+        f"{'HANDLE':<20} {'DISPLAY NAME':<24} {'ROLE':<8} {'STATUS':<10} {'TOPICS':<8} LAST SIGN-IN"
+    )
     for item in items:
         prof = item.profile
         last_login = (
@@ -178,7 +211,7 @@ def _print_profile_list(runner: HarnessRunner) -> None:
             else "never"
         )
         print(
-            f"{prof.handle:<20} {prof.display_name:<24} {prof.status:<10} "
+            f"{prof.handle:<20} {prof.display_name:<24} {prof.role:<8} {prof.status:<10} "
             f"{item.topics_summary:<8} {last_login}"
         )
 
@@ -207,15 +240,24 @@ def main(
             return 0
         if args.command == "profile":
             if args.profile_command == "create":
+                role: ProfileRole = "admin" if args.admin else "reader"
                 profile, initial_pw = active_runner.create_profile(
                     args.handle,
                     display_name=args.display_name,
+                    role=role,
                 )
-                print(f"Created Profile '{profile.handle}' ({profile.display_name}).")
+                print(
+                    f"Created Profile '{profile.handle}' ({profile.display_name}, role={profile.role})."
+                )
                 print(f"Initial password: {initial_pw}")
                 return 0
             if args.profile_command == "list":
                 _print_profile_list(active_runner)
+                return 0
+            if args.profile_command == "set-role":
+                target_role: ProfileRole = "admin" if args.role == "admin" else "reader"
+                profile = active_runner.set_profile_role(args.handle, role=target_role)
+                print(f"Updated Profile '{profile.handle}' role to '{profile.role}'.")
                 return 0
             if args.profile_command == "reset-password":
                 profile, rotated_pw = active_runner.reset_profile_password(args.handle)
@@ -245,6 +287,14 @@ def main(
             else:
                 return 1
             print(status.format_summary())
+            return 0
+        if args.command == "sync-models":
+            try:
+                sync_result = active_runner.sync_alcf_models(dry_run=args.dry_run)
+            except (AlcfModelSyncError, AlcfAuthenticationError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            print(sync_result.format_summary())
             return 0
     except ProfileCliError as exc:
         print(f"Error: {exc}", file=sys.stderr)

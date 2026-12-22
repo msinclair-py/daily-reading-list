@@ -60,6 +60,7 @@ __all__ = [
     "load_models_config",
     "load_topics_config",
     "resolve_alcf_globus_token",
+    "resolve_models_config_path",
 ]
 
 
@@ -305,6 +306,61 @@ class ModelsConfig(BaseModel):
         )
         return triage_resolved, summarizer_resolved
 
+    def resolve_shared_stage_models(
+        self,
+        *,
+        env: Mapping[str, str],
+        model_resolver: ModelResolver,
+        alcf_token_resolver: AlcfTokenResolver | None = None,
+        triage_override: str | None = None,
+        summarizer_override: str | None = None,
+        resolved_cache: dict[str, ResolvedStageModel] | None = None,
+    ) -> tuple[ResolvedStageModel, ResolvedStageModel, list[str]]:
+        """Resolve Shared Digest Triage & Summarizer models, honoring admin overrides across all profiles."""
+        default_triage, default_summarizer = self.stage_profile_names()
+        warnings: list[str] = []
+
+        if triage_override is not None:
+            if triage_override in self.profiles:
+                chosen_triage = triage_override
+            else:
+                chosen_triage = default_triage
+                warnings.append(
+                    f"Configured Shared Digest Triage model '{triage_override}' was not found "
+                    f"in models.json; used models.json default '{default_triage}' instead."
+                )
+        else:
+            chosen_triage = default_triage
+
+        if summarizer_override is not None:
+            if summarizer_override in self.profiles:
+                chosen_summarizer = summarizer_override
+            else:
+                chosen_summarizer = default_summarizer
+                warnings.append(
+                    f"Configured Shared Digest Summarizer model '{summarizer_override}' was not "
+                    f"found in models.json; used models.json default '{default_summarizer}' instead."
+                )
+        else:
+            chosen_summarizer = default_summarizer
+
+        cache = resolved_cache if resolved_cache is not None else {}
+        triage_resolved = self.resolve_named_model(
+            chosen_triage,
+            env=env,
+            model_resolver=model_resolver,
+            alcf_token_resolver=alcf_token_resolver,
+            resolved_cache=cache,
+        )
+        summarizer_resolved = self.resolve_named_model(
+            chosen_summarizer,
+            env=env,
+            model_resolver=model_resolver,
+            alcf_token_resolver=alcf_token_resolver,
+            resolved_cache=cache,
+        )
+        return triage_resolved, summarizer_resolved, warnings
+
     def resolve_profile_stage_models(
         self,
         *,
@@ -363,6 +419,14 @@ class ModelsConfig(BaseModel):
 
 def load_topics_config(path: Path) -> TopicsConfig:
     return TopicsConfig.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def resolve_models_config_path(workspace_dir: Path) -> Path:
+    """Prefer runtime-synced `data/models.json` when present, falling back to repo `models.json`."""
+    runtime_path = workspace_dir / "data" / "models.json"
+    if runtime_path.is_file():
+        return runtime_path
+    return workspace_dir / "models.json"
 
 
 def load_models_config(path: Path) -> ModelsConfig:

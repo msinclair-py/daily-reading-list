@@ -356,6 +356,9 @@
       <span class="top-handle">{{ profile.display_name }} (@{{ profile.handle }})</span>
     </div>
     <div class="top-actions">
+      {% if profile.is_admin %}
+      <a class="nav-btn" href="/admin">Admin</a>
+      {% endif %}
       <a class="nav-btn" href="/profile/topics.json">Download topics.json</a>
       <form method="post" action="/logout" style="margin:0;">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

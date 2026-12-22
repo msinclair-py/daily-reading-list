@@ -1,0 +1,11 @@
+[Unit]
+Description=Sync ALCF inference models into data/models.json weekly on Sundays at 06:00 local time
+
+[Timer]
+OnCalendar=Sun *-*-* 06:00:00
+Persistent=true
+RandomizedDelaySec=5m
+Unit=daily-reading-list-sync-models.service
+
+[Install]
+WantedBy=timers.target

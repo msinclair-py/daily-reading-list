@@ -18,6 +18,7 @@ from daily_reading_list.domain import (
     LayoutPreference,
     Profile,
     ProfileCurationStatus,
+    ProfileRole,
     ProfileSession,
     ProfileStatus,
 )
@@ -34,6 +35,9 @@ def _normalize_optional_model_name(raw: object) -> str | None:
 
 def _hydrate_profile(row: sqlite3.Row) -> Profile:
     row_keys = set(row.keys())
+    role_val: ProfileRole = (
+        "admin" if ("role" in row_keys and str(row["role"]) == "admin") else "reader"
+    )
     status_val: ProfileStatus = "disabled" if str(row["status"]) == "disabled" else "active"
     layout_val: LayoutPreference = (
         "field_grid" if str(row["default_layout"]) == "field_grid" else "workbench"
@@ -74,6 +78,7 @@ def _hydrate_profile(row: sqlite3.Row) -> Profile:
         handle=str(row["handle"]),
         display_name=str(row["display_name"]),
         password_hash=str(row["password_hash"]),
+        role=role_val,
         status=status_val,
         default_layout=layout_val,
         max_papers=clamped_max,
@@ -112,6 +117,7 @@ class SqliteProfileStore(_SqliteStoreBase):
         display_name: str,
         password_hash: str,
         created_at: datetime,
+        role: ProfileRole = "reader",
     ) -> Profile:
         profile_id = f"prof_{secrets.token_hex(12)}"
         with self._write_tx() as conn:
@@ -125,16 +131,17 @@ class SqliteProfileStore(_SqliteStoreBase):
             conn.execute(
                 """
                 INSERT INTO profiles (
-                    profile_id, handle, display_name, password_hash, status,
+                    profile_id, handle, display_name, password_hash, role, status,
                     default_layout, created_at
                 )
-                VALUES (?, ?, ?, ?, 'active', 'workbench', ?)
+                VALUES (?, ?, ?, ?, ?, 'active', 'workbench', ?)
                 """,
                 (
                     profile_id,
                     handle,
                     display_name,
                     password_hash,
+                    role,
                     created_at.isoformat(),
                 ),
             )
@@ -187,6 +194,26 @@ class SqliteProfileStore(_SqliteStoreBase):
             conn.execute(
                 "DELETE FROM profile_sessions WHERE profile_id = ?",
                 (profile_id,),
+            )
+            updated = conn.execute(
+                "SELECT * FROM profiles WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchone()
+            assert updated is not None
+            return _hydrate_profile(updated)
+
+    def set_profile_role(self, *, handle: str, role: ProfileRole) -> Profile:
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT profile_id FROM profiles WHERE handle = ?",
+                (handle,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(handle)
+            profile_id = str(row["profile_id"])
+            conn.execute(
+                "UPDATE profiles SET role = ? WHERE profile_id = ?",
+                (role, profile_id),
             )
             updated = conn.execute(
                 "SELECT * FROM profiles WHERE profile_id = ?",

@@ -15,6 +15,8 @@ from fastapi import FastAPI
 from pydantic_ai.exceptions import AgentRunError
 
 from daily_reading_list.agents import summarize_paper, triage_papers
+from daily_reading_list.alcf_sync import AlcfModelSyncResult
+from daily_reading_list.alcf_sync import sync_alcf_models as run_alcf_model_sync
 from daily_reading_list.config import (
     AlcfAuthenticationError,
     AlcfTokenResolver,
@@ -28,6 +30,7 @@ from daily_reading_list.config import (
     build_default_model,
     load_models_config,
     load_topics_config,
+    resolve_models_config_path,
 )
 from daily_reading_list.diagnostics import (
     TotalSourceOutageError,
@@ -49,6 +52,7 @@ from daily_reading_list.domain import (
     PaperSynthesis,
     PersonalDigest,
     Profile,
+    ProfileRole,
     ProfileStatus,
     SynthesisBasis,
     Topic,
@@ -341,7 +345,7 @@ class HarnessRunner:
 
         target_handle = validate_profile_handle(profile) if profile is not None else None
         topics_config = load_topics_config(self._workspace_dir / "topics.json")
-        models_config = load_models_config(self._workspace_dir / "models.json")
+        models_config = load_models_config(resolve_models_config_path(self._workspace_dir))
         now = self._clock()
         self._active_stage_profile = None
 
@@ -557,11 +561,17 @@ class HarnessRunner:
         dry_run: bool,
     ) -> Path:
         resolved_models: dict[str, ResolvedStageModel] = {}
-        triage_stage, summarizer_stage = models_config.resolve_stage_models(
-            env=self._env,
-            model_resolver=self._model_resolver,
-            alcf_token_resolver=self._alcf_token_resolver,
-            resolved_cache=resolved_models,
+        read_digest_store = self._open_digest_store(read_only=True)
+        shared_model_settings = read_digest_store.get_shared_digest_model_settings()
+        triage_stage, summarizer_stage, shared_model_warnings = (
+            models_config.resolve_shared_stage_models(
+                env=self._env,
+                model_resolver=self._model_resolver,
+                alcf_token_resolver=self._alcf_token_resolver,
+                triage_override=shared_model_settings.triage_model_profile,
+                summarizer_override=shared_model_settings.summarizer_model_profile,
+                resolved_cache=resolved_models,
+            )
         )
         settings = topics_config.settings
         runtime = _ResolvedCurationRuntime(
@@ -569,7 +579,6 @@ class HarnessRunner:
             triage_stage=triage_stage,
             summarizer_stage=summarizer_stage,
         )
-        read_digest_store = self._open_digest_store(read_only=True)
         last_digest_timestamp = read_digest_store.get_latest_digest_timestamp()
         shared_window = settings.compute_lookback_window(
             now=now,
@@ -612,7 +621,7 @@ class HarnessRunner:
                 digest_date=digest_date,
                 generated_at=now,
                 papers=sorted(shared_outcome.new_papers, key=DigestPaper.rank_key),
-                warnings=shared_outcome.warnings,
+                warnings=[*shared_model_warnings, *shared_outcome.warnings],
             )
             return write_dry_run_preview_html(
                 output_dir=self._output_dir,
@@ -630,7 +639,7 @@ class HarnessRunner:
                 *shared_outcome.scored_candidates,
             ],
             new_papers=shared_outcome.new_papers,
-            warnings=shared_outcome.warnings,
+            warnings=[*shared_model_warnings, *shared_outcome.warnings],
             watermark_at=shared_outcome.watermark_at,
         )
 
@@ -941,12 +950,18 @@ class HarnessRunner:
 
         resolved_models: dict[str, ResolvedStageModel] = {}
         shared_runtime: _ResolvedCurationRuntime | None = None
+        shared_model_warnings: list[str] = []
         if persisted_today_shared is None:
-            triage_stage, summarizer_stage = models_config.resolve_stage_models(
-                env=self._env,
-                model_resolver=self._model_resolver,
-                alcf_token_resolver=self._alcf_token_resolver,
-                resolved_cache=resolved_models,
+            shared_model_settings = read_digest_store.get_shared_digest_model_settings()
+            triage_stage, summarizer_stage, shared_model_warnings = (
+                models_config.resolve_shared_stage_models(
+                    env=self._env,
+                    model_resolver=self._model_resolver,
+                    alcf_token_resolver=self._alcf_token_resolver,
+                    triage_override=shared_model_settings.triage_model_profile,
+                    summarizer_override=shared_model_settings.summarizer_model_profile,
+                    resolved_cache=resolved_models,
+                )
             )
             shared_runtime = _ResolvedCurationRuntime(
                 settings=settings,
@@ -1007,7 +1022,7 @@ class HarnessRunner:
                 digest_date=digest_date,
                 generated_at=now,
                 papers=sorted(shared_outcome.new_papers, key=DigestPaper.rank_key),
-                warnings=shared_outcome.warnings,
+                warnings=[*shared_model_warnings, *shared_outcome.warnings],
             )
             reused_persisted_shared = False
             ephemeral_keys: set[str] = set()
@@ -1060,6 +1075,17 @@ class HarnessRunner:
             pdf_cache=self._pdf_cache,
         )
 
+    def sync_alcf_models(self, *, dry_run: bool = False) -> AlcfModelSyncResult:
+        """Query ALCF Inference Service `/models` endpoints and update runtime `data/models.json`."""
+        with self._open_http_client() as http_client:
+            return run_alcf_model_sync(
+                workspace_dir=self._workspace_dir,
+                client=http_client,
+                env=self._env,
+                alcf_token_resolver=self._alcf_token_resolver,
+                dry_run=dry_run,
+            )
+
     def create_web_app(self) -> FastAPI:
         """Create the FastAPI ASGI web application sharing this runner's workspace and clock."""
         return build_web_app(self)
@@ -1080,6 +1106,7 @@ class HarnessRunner:
         handle: str,
         *,
         display_name: str | None = None,
+        role: ProfileRole = "reader",
     ) -> tuple[Profile, str]:
         clean_handle = validate_profile_handle(handle)
         resolved_name = (
@@ -1095,11 +1122,21 @@ class HarnessRunner:
                 display_name=resolved_name,
                 password_hash=hash_password(initial_password),
                 created_at=self._clock(),
+                role=role,
             )
         except ValueError as exc:
             raise ProfileCliError(str(exc)) from exc
         initialize_profile_topics_file(self._workspace_dir, clean_handle)
         return profile, initial_password
+
+    def set_profile_role(self, handle: str, *, role: ProfileRole) -> Profile:
+        clean_handle = validate_profile_handle(handle)
+        store = self._open_profile_store(read_only=False)
+        try:
+            return store.set_profile_role(handle=clean_handle, role=role)
+        except KeyError as exc:
+            msg = f"Profile '{clean_handle}' was not found."
+            raise ProfileCliError(msg) from exc
 
     def list_profiles(self) -> list[ProfileSummaryItem]:
         profiles = self._open_profile_store(read_only=True).list_profiles()

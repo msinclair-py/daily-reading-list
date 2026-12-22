@@ -194,6 +194,8 @@ class _SqliteStoreBase:
                     handle TEXT NOT NULL UNIQUE,
                     display_name TEXT NOT NULL,
                     password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'reader'
+                        CHECK (role IN ('reader', 'admin')),
                     status TEXT NOT NULL CHECK (status IN ('active', 'disabled')),
                     default_layout TEXT NOT NULL DEFAULT 'workbench'
                         CHECK (default_layout IN ('workbench', 'field_grid')),
@@ -209,6 +211,11 @@ class _SqliteStoreBase:
                 """
             )
             prof_cols = profiles_columns(conn)
+            if "role" not in prof_cols:
+                conn.execute(
+                    "ALTER TABLE profiles ADD COLUMN role TEXT NOT NULL DEFAULT 'reader' "
+                    "CHECK (role IN ('reader', 'admin'))"
+                )
             if "max_papers" not in prof_cols:
                 conn.execute(
                     "ALTER TABLE profiles ADD COLUMN max_papers INTEGER NOT NULL DEFAULT 3"
@@ -290,6 +297,17 @@ class _SqliteStoreBase:
                     heading TEXT NOT NULL,
                     summary TEXT NOT NULL,
                     remediation TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS site_settings (
+                    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                    shared_triage_model_profile TEXT,
+                    shared_summarizer_model_profile TEXT,
+                    updated_at TEXT,
+                    updated_by_handle TEXT
                 )
                 """
             )
