@@ -155,7 +155,6 @@ def _resolve_triage_paper_id(
 
 _FEEDBACK_ABSTRACT_EXCERPT_LIMIT = 400
 _MAX_FEEDBACK_PER_SENTIMENT = 6
-_FALLBACK_UNMATCHED_PER_SENTIMENT = 2
 
 
 def _truncate_abstract_excerpt(abstract: str, *, max_chars: int = _FEEDBACK_ABSTRACT_EXCERPT_LIMIT) -> str:
@@ -216,37 +215,35 @@ def select_batch_feedback_examples(
             continue
 
         topic_matched = [(item, matched) for item, matched in sentiment_rows if matched]
-        unmatched = [(item, matched) for item, matched in sentiment_rows if not matched]
+        if not topic_matched:
+            continue
 
         chosen_for_sentiment: list[tuple[Feedback, list[str]]] = []
-        if topic_matched:
-            queues: dict[str, deque[tuple[Feedback, list[str]]]] = {
-                topic.name: deque(
-                    (item, matched)
-                    for item, matched in topic_matched
-                    if topic.name in matched
-                )
-                for topic in batch_topics
-            }
-            chosen_ids: set[str] = set()
-            while len(chosen_for_sentiment) < _MAX_FEEDBACK_PER_SENTIMENT:
-                added_in_pass = False
-                for topic in batch_topics:
-                    q = queues[topic.name]
-                    while q and q[0][0].paper_id in chosen_ids:
-                        q.popleft()
-                    if not q:
-                        continue
-                    picked = q.popleft()
-                    chosen_ids.add(picked[0].paper_id)
-                    chosen_for_sentiment.append(picked)
-                    added_in_pass = True
-                    if len(chosen_for_sentiment) >= _MAX_FEEDBACK_PER_SENTIMENT:
-                        break
-                if not added_in_pass:
+        queues: dict[str, deque[tuple[Feedback, list[str]]]] = {
+            topic.name: deque(
+                (item, matched)
+                for item, matched in topic_matched
+                if topic.name in matched
+            )
+            for topic in batch_topics
+        }
+        chosen_ids: set[str] = set()
+        while len(chosen_for_sentiment) < _MAX_FEEDBACK_PER_SENTIMENT:
+            added_in_pass = False
+            for topic in batch_topics:
+                q = queues[topic.name]
+                while q and q[0][0].paper_id in chosen_ids:
+                    q.popleft()
+                if not q:
+                    continue
+                picked = q.popleft()
+                chosen_ids.add(picked[0].paper_id)
+                chosen_for_sentiment.append(picked)
+                added_in_pass = True
+                if len(chosen_for_sentiment) >= _MAX_FEEDBACK_PER_SENTIMENT:
                     break
-        else:
-            chosen_for_sentiment = unmatched[:_FALLBACK_UNMATCHED_PER_SENTIMENT]
+            if not added_in_pass:
+                break
 
         for item, matched in chosen_for_sentiment:
             selected_examples.append(
@@ -260,6 +257,71 @@ def select_batch_feedback_examples(
             )
 
     return selected_examples
+
+
+def _build_triage_batches(
+    *,
+    candidates: Sequence[Paper],
+    topics: Sequence[Topic],
+    topics_by_name: dict[str, Topic],
+    batch_size: int,
+    selection_mode: Literal["shared", "personal"],
+) -> list[tuple[list[Topic], list[Paper]]]:
+    """Partition candidates into bounded Triage batches (per-Topic for Personal Digests)."""
+    batches: list[tuple[list[Topic], list[Paper]]] = []
+    if selection_mode == "personal":
+        for topic in topics:
+            scoped_candidates = [
+                paper.model_copy(update={"candidate_topics": [topic.name]})
+                for paper in candidates
+                if topic.name in paper.candidate_topics
+            ]
+            for start in range(0, len(scoped_candidates), batch_size):
+                batches.append(([topic], scoped_candidates[start : start + batch_size]))
+        return batches
+
+    for start in range(0, len(candidates), batch_size):
+        batch = list(candidates[start : start + batch_size])
+        eligible_topic_names = {
+            topic_name
+            for paper in batch
+            for topic_name in paper.candidate_topics
+            if topic_name in topics_by_name
+        }
+        batch_topics = [
+            topics_by_name[name]
+            for name in topics_by_name
+            if name in eligible_topic_names
+        ]
+        batches.append((batch_topics, batch))
+    return batches
+
+
+def _merge_paper_assessments(
+    assessments: Sequence[PaperTriageAssessment],
+    *,
+    min_relevance_score: int,
+) -> PaperTriageAssessment:
+    """Merge per-Topic Triage assessments for a multi-Topic candidate Paper."""
+    if len(assessments) == 1:
+        return assessments[0]
+
+    ordered = sorted(
+        enumerate(assessments),
+        key=lambda pair: (-pair[1].relevance_score, pair[0]),
+    )
+    primary = ordered[0][1]
+
+    qualifying_topics: list[str] = []
+    fallback_topics: list[str] = []
+    for _, item in ordered:
+        target = qualifying_topics if item.relevance_score >= min_relevance_score else fallback_topics
+        for topic_name in item.matched_topics:
+            if topic_name not in target:
+                target.append(topic_name)
+
+    merged_topics = qualifying_topics if qualifying_topics else fallback_topics
+    return primary.model_copy(update={"matched_topics": merged_topics})
 
 
 def triage_papers(
@@ -279,7 +341,7 @@ def triage_papers(
         return [], []
 
     topics_by_name = {topic.name: topic for topic in topics}
-    assessments_by_id: dict[str, PaperTriageAssessment] = {}
+    raw_assessments_by_id: dict[str, list[PaperTriageAssessment]] = {}
     active_feedback = feedback_items if selection_mode == "personal" else ()
     instructions = (
         PERSONAL_TRIAGE_FEEDBACK_INSTRUCTIONS
@@ -363,21 +425,15 @@ def triage_papers(
             raise ModelRetry("\n".join(errors))
         return TriageBatchOutput(assessments=normalized_assessments)
 
-    for start in range(0, len(candidates), batch_size):
-        batch = candidates[start : start + batch_size]
+    for batch_topics, batch in _build_triage_batches(
+        candidates=candidates,
+        topics=topics,
+        topics_by_name=topics_by_name,
+        batch_size=batch_size,
+        selection_mode=selection_mode,
+    ):
         batch_by_id = {paper.paper_id: paper for paper in batch}
         batch_aliases = _build_triage_alias_map(batch)
-        eligible_topic_names = {
-            topic_name
-            for paper in batch
-            for topic_name in paper.candidate_topics
-            if topic_name in topics_by_name
-        }
-        batch_topics = [
-            topics_by_name[name]
-            for name in topics_by_name
-            if name in eligible_topic_names
-        ]
         batch_topics_payload = [topic.to_prompt_dict() for topic in batch_topics]
         prompt_obj: dict[str, Any] = {
             "topics": batch_topics_payload,
@@ -400,7 +456,12 @@ def triage_papers(
             ),
         )
         for assessment in result.output.assessments:
-            assessments_by_id[assessment.paper_id] = assessment
+            raw_assessments_by_id.setdefault(assessment.paper_id, []).append(assessment)
+
+    assessments_by_id: dict[str, PaperTriageAssessment] = {
+        paper_id: _merge_paper_assessments(items, min_relevance_score=min_relevance_score)
+        for paper_id, items in raw_assessments_by_id.items()
+    }
 
     scored_ids = [paper.paper_id for paper in candidates if paper.paper_id in assessments_by_id]
     qualified: list[SelectedPaper] = []

@@ -1007,19 +1007,34 @@ def test_feedback_triage_round_robin_caps_at_six_per_sentiment_and_falls_back_to
     assert main(("run", "--dry-run", "--profile", "round_robin_reader"), runner=runner) == 0
     capsys.readouterr()
 
-    personal_triage_prompt = captured_prompts[-1]
-    examples = personal_triage_prompt["reader_feedback_examples"]
-    up_examples = [ex for ex in examples if ex["sentiment"] == "up"]
-    down_examples = [ex for ex in examples if ex["sentiment"] == "down"]
+    # Personal Digest Triage partitions strictly per Topic (1 batch for Metadynamics, 1 for Kinase):
+    # - Metadynamics batch receives strictly 6 most-recent Metadynamics UP examples (no Kinase bleed,
+    #   no unmatched Cryo-Tomography DOWN noise).
+    # - Kinase batch receives strictly its 1 Kinase UP example (no Metadynamics bleed, no unmatched
+    #   Cryo-Tomography DOWN noise).
+    personal_prompts = [p for p in captured_prompts if "reader_feedback_examples" in p]
+    assert len(personal_prompts) == 2
 
-    assert len(up_examples) == 6
-    assert any("Quiet Allosteric Kinase Simulation Paper" == ex["title"] for ex in up_examples)
-    # 0 Topic-matched DOWN examples -> falls back to strictly 2 most-recent unmatched DOWN examples (#3 and #2)
-    assert [ex["title"] for ex in down_examples] == [
-        "Unmatched Cryo-Tomography Simulation #3",
-        "Unmatched Cryo-Tomography Simulation #2",
-    ]
-    assert all("paper_id" not in ex for ex in examples)
+    by_topic = {p["topics"][0]["name"]: p for p in personal_prompts}
+    assert set(by_topic.keys()) == {"Metadynamics Topic", "Kinase Topic"}
+
+    meta_prompt = by_topic["Metadynamics Topic"]
+    assert len(meta_prompt["topics"]) == 1
+    meta_examples = meta_prompt["reader_feedback_examples"]
+    assert len(meta_examples) == 6
+    assert all(ex["sentiment"] == "up" for ex in meta_examples)
+    assert all(ex["matched_profile_topics"] == ["Metadynamics Topic"] for ex in meta_examples)
+    assert all("Cryo-Tomography" not in ex["title"] for ex in meta_examples)
+    assert all("paper_id" not in ex for ex in meta_examples)
+
+    kinase_prompt = by_topic["Kinase Topic"]
+    assert len(kinase_prompt["topics"]) == 1
+    kinase_examples = kinase_prompt["reader_feedback_examples"]
+    assert len(kinase_examples) == 1
+    assert kinase_examples[0]["sentiment"] == "up"
+    assert kinase_examples[0]["title"] == "Quiet Allosteric Kinase Simulation Paper"
+    assert kinase_examples[0]["matched_profile_topics"] == ["Kinase Topic"]
+    assert "paper_id" not in kinase_examples[0]
 
 
 def test_per_profile_paper_limit_and_stage_model_overrides_isolate_synthesis_cache(
@@ -1189,5 +1204,82 @@ def test_per_profile_paper_limit_and_stage_model_overrides_isolate_synthesis_cac
     assert len(bob_pd.papers) == 2
     assert all("google/gemma-4-31B-it-262k" in p.brief.takeaway for p in bob_pd.papers)
     assert all("openai/gpt-oss-120b" in p.triage_rationale for p in bob_pd.papers)
+
+
+def test_per_topic_personal_triage_merges_multi_topic_candidate_assessments() -> None:
+    from datetime import date
+
+    from pydantic_ai.messages import TextPart
+
+    from daily_reading_list.agents import triage_papers
+    from daily_reading_list.config import ModelProfile, ResolvedStageModel
+    from daily_reading_list.domain import Paper, Topic
+
+    topics = [
+        Topic(name="Topic A", intent="Intent A", keywords=["alpha"]),
+        Topic(name="Topic B", intent="Intent B", keywords=["beta"]),
+    ]
+    candidate = Paper(
+        paper_id="2612.99001",
+        title="Cross-Topic Paper",
+        authors=["Author A"],
+        published_date=date(2026, 12, 20),
+        source="arXiv",
+        abstract="Covers both alpha and beta.",
+        canonical_url="https://arxiv.org/abs/2612.99001",
+        candidate_topics=["Topic A", "Topic B"],
+    )
+
+    seen_batches: list[list[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        prompt = json.loads(extract_initial_user_prompt(messages))
+        batch_topic = prompt["topics"][0]["name"]
+        seen_batches.append([t["name"] for t in prompt["topics"]])
+        score = 9 if batch_topic == "Topic B" else 7
+        return ModelResponse(
+            parts=[
+                TextPart(
+                    content=json.dumps(
+                        {
+                            "assessments": [
+                                {
+                                    "paper_id": "2612.99001",
+                                    "relevance_score": score,
+                                    "matched_topics": [batch_topic],
+                                    "rationale": f"Scored for {batch_topic}.",
+                                }
+                            ]
+                        }
+                    )
+                )
+            ]
+        )
+
+    profile = ModelProfile(
+        provider="openai_compatible",
+        model="stub-model",
+        base_url="http://localhost:8000/v1",
+        structured_output_mode="prompted",
+    )
+    stage = ResolvedStageModel(profile=profile, model=FunctionModel(respond))
+    scored_ids, selected = triage_papers(
+        stage_model=stage,
+        topics=topics,
+        candidates=[candidate],
+        batch_size=18,
+        min_relevance_score=7,
+        limit=3,
+        selection_mode="personal",
+    )
+
+    assert seen_batches == [["Topic A"], ["Topic B"]]
+    assert scored_ids == ["2612.99001"]
+    assert len(selected) == 1
+    assert selected[0].assessment.relevance_score == 9
+    assert selected[0].assessment.matched_topics == ["Topic B", "Topic A"]
+    assert selected[0].assessment.rationale == "Scored for Topic B."
+
 
 
