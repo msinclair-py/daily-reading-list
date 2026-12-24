@@ -90,6 +90,50 @@
       margin-bottom: 1.15rem;
       font-size: 0.89rem;
       line-height: 1.5;
+      overflow-wrap: anywhere;
+    }
+    .banner-collapsible {
+      cursor: pointer;
+      transition: box-shadow 140ms ease, border-color 140ms ease;
+    }
+    .banner-collapsible:hover {
+      box-shadow: 0 3px 10px rgba(94, 33, 16, 0.09);
+    }
+    .banner-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.25rem;
+    }
+    .banner-toggle {
+      appearance: none;
+      background: rgba(255, 255, 255, 0.55);
+      border: 1px solid currentColor;
+      border-radius: 999px;
+      color: inherit;
+      cursor: pointer;
+      font: inherit;
+      font-size: 0.76rem;
+      font-weight: 700;
+      line-height: 1.2;
+      padding: 0.2rem 0.6rem;
+      white-space: nowrap;
+    }
+    .banner-toggle:hover {
+      background: rgba(255, 255, 255, 0.85);
+    }
+    .banner-collapsible:not(.is-expanded) .banner-snippet {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .banner-collapsible.is-expanded .banner-snippet {
+      display: block;
+      -webkit-line-clamp: unset;
+      overflow: visible;
     }
     .banner-error {
       background: #FDF0EC;
@@ -397,8 +441,12 @@
     {% endif %}
 
     {% if profile.last_curation_error %}
-    <div class="banner banner-error" role="alert" data-profile-curation-error>
-      <strong>Last Personal Digest Run Issue:</strong> {{ profile.last_curation_error }}
+    <div class="banner banner-error banner-collapsible" role="alert" data-profile-curation-error data-collapsible-banner>
+      <div class="banner-header">
+        <strong>Last Personal Digest Run Issue</strong>
+        <button type="button" class="banner-toggle" data-banner-toggle aria-expanded="false" data-label-expand="Show full error" data-label-collapse="Collapse">Show full error &#9662;</button>
+      </div>
+      <div class="banner-snippet">{{ profile.last_curation_error }}</div>
     </div>
     {% endif %}
 
@@ -812,6 +860,22 @@
               fbBtn.textContent = "Flip to " + (data.sentiment === "up" ? "Down" : "Up");
             }
           });
+        }
+      });
+
+      document.addEventListener("click", function (e) {
+        var banner = e.target.closest("[data-collapsible-banner]");
+        if (!banner || e.target.closest("a")) return;
+        if (!e.target.closest("[data-banner-toggle]") && window.getSelection && window.getSelection().toString().trim()) {
+          return;
+        }
+        var expanded = banner.classList.toggle("is-expanded");
+        var toggleBtn = banner.querySelector("[data-banner-toggle]");
+        if (toggleBtn) {
+          toggleBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+          var expandLabel = toggleBtn.getAttribute("data-label-expand") || "Show details";
+          var collapseLabel = toggleBtn.getAttribute("data-label-collapse") || "Collapse";
+          toggleBtn.innerHTML = expanded ? (collapseLabel + " &#9652;") : (expandLabel + " &#9662;");
         }
       });
 

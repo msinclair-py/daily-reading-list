@@ -503,6 +503,10 @@ def test_expired_alcf_globus_auth_preserves_prior_digest_injects_banner_emits_al
     # Signed-in Profile GET / renders the full operator diagnostic banner above the Digest cards
     failed_index_html = fetch_live_html(tmp_path, "/", client=authed_client)
     assert 'data-run-diagnostic="full"' in failed_index_html
+    assert "data-collapsible-banner" in failed_index_html
+    assert 'data-action="toggle-banner"' in failed_index_html
+    assert 'aria-expanded="false"' in failed_index_html
+    assert 'class="desert-banner-snippet"' in failed_index_html
     assert 'role="alert"' in failed_index_html
     assert "2026-12-10 07:00 UTC" in failed_index_html
     assert "alcf-tokens login inference" in failed_index_html
