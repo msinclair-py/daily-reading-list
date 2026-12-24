@@ -21,6 +21,7 @@ from daily_reading_list.sources._common import (
     format_venue_source_label,
     infer_full_text_urls,
     normalize_doi,
+    normalize_publication_type,
     resolve_candidate_paper_id,
 )
 
@@ -283,6 +284,13 @@ class OpenAlexSource:
             open_access_url=open_access_url,
         )
 
+        pub_type = normalize_publication_type(
+            [
+                str(work.get("type") or ""),
+                str(work.get("type_crossref") or ""),
+            ]
+        )
+
         return Paper(
             paper_id=paper_id,
             title=title,
@@ -296,4 +304,5 @@ class OpenAlexSource:
             arxiv_id=arxiv_id,
             open_access_url=resolved_urls.open_access_url,
             structured_url=resolved_urls.structured_url,
+            publication_type=pub_type,
         )

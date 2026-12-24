@@ -444,10 +444,13 @@ class HarnessRunner:
             candidates=unseen_candidates,
             batch_size=settings.triage_batch_size,
             min_relevance_score=settings.min_relevance_score,
+            min_topical_fit=settings.min_topical_fit,
+            min_quality_score=settings.min_quality_score,
             limit=remaining_slots,
             existing_digest_papers=existing_papers,
             selection_mode=selection_mode,
             feedback_items=feedback_items,
+            warnings_out=run_warnings,
         )
 
         new_papers: list[DigestPaper] = []

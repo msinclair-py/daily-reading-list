@@ -13,7 +13,7 @@ from daily_reading_list.domain import (
     paper_rank_key,
 )
 
-_MAX_RANK_SENTINEL: tuple[int, int, str] = (0, 0, "~")
+_MAX_RANK_SENTINEL: tuple[int, int, int, int, str] = (2, 0, 0, 0, "~")
 
 
 @dataclass(frozen=True)
@@ -23,13 +23,17 @@ class SelectedPaper:
     paper: Paper
     assessment: PaperTriageAssessment
     matched_topics: tuple[Topic, ...]
+    comparative_rank: int | None = None
 
-    def rank_key(self) -> tuple[int, int, str]:
-        return paper_rank_key(
+    def rank_key(self) -> tuple[int, int, int, int, str]:
+        score_neg, date_neg, paper_id = paper_rank_key(
             relevance_score=self.assessment.relevance_score,
             published_date=self.paper.published_date,
             paper_id=self.paper.paper_id,
         )
+        if self.comparative_rank is not None:
+            return (0, self.comparative_rank, score_neg, date_neg, paper_id)
+        return (1, 0, score_neg, date_neg, paper_id)
 
 
 @dataclass(frozen=True)
@@ -37,7 +41,7 @@ class _UnrepresentedTopicChoice:
     candidate: SelectedPaper
     topic_order: int
 
-    def sort_key(self) -> tuple[tuple[int, int, str], int]:
+    def sort_key(self) -> tuple[tuple[int, int, int, int, str], int]:
         return (self.candidate.rank_key(), self.topic_order)
 
 
@@ -116,7 +120,9 @@ def _select_with_policy(
 
     # 2b. Allocate remaining capacity round-robin across eligible under-cap Topics, ordered by
     # current representation count and best remaining candidate score.
-    def _ring_order_key(indexed_topic: tuple[int, Topic]) -> tuple[int, tuple[int, int, str], int]:
+    def _ring_order_key(
+        indexed_topic: tuple[int, Topic],
+    ) -> tuple[int, tuple[int, int, int, int, str], int]:
         idx, topic = indexed_topic
         best_next = _next_for_topic(topic.name)
         best_rank = best_next.rank_key() if best_next is not None else _MAX_RANK_SENTINEL

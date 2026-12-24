@@ -265,6 +265,22 @@ class StubModelHarness:
             prompt_data = json.loads(raw_prompt)
             info_holder["output_tools"] = list(info.output_tools)
 
+            if "finalist_papers" in prompt_data:
+                finalists: list[dict[str, Any]] = prompt_data["finalist_papers"]
+                rankings: list[dict[str, Any]] = []
+                for idx, item in enumerate(finalists, start=1):
+                    rankings.append(
+                        {
+                            "paper_id": self.triage_id_decorator(item["paper_id"]),
+                            "rank": idx,
+                            "topical_fit": int(item.get("pass1_topical_fit", 8)),
+                            "quality_and_novelty": int(item.get("pass1_quality_and_novelty", 8)),
+                            "vetoed": False,
+                            "rationale": f"Comparative rank #{idx} for {item['paper_id']}.",
+                        }
+                    )
+                return _emit_structured({"rankings": rankings})
+
             if "candidate_papers" in prompt_data:
                 is_retry = len(messages) > 1
                 candidates: list[dict[str, Any]] = prompt_data["candidate_papers"]

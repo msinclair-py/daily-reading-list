@@ -238,6 +238,31 @@ def test_tier1_resolves_arxiv_semantic_html_and_europe_pmc_jats_xml_with_full_te
             output_tool = info.output_tools[0]
             if "candidate_papers" in prompt_data:
                 return _uniform_triage_response(prompt_data, output_tool_name=output_tool.name)
+            if "finalist_papers" in prompt_data:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name=output_tool.name,
+                            args={
+                                "rankings": [
+                                    {
+                                        "paper_id": item["paper_id"],
+                                        "rank": idx,
+                                        "topical_fit": int(item.get("pass1_topical_fit", 9)),
+                                        "quality_and_novelty": int(
+                                            item.get("pass1_quality_and_novelty", 9)
+                                        ),
+                                        "vetoed": False,
+                                        "rationale": f"Rank #{idx}.",
+                                    }
+                                    for idx, item in enumerate(
+                                        prompt_data["finalist_papers"], start=1
+                                    )
+                                ]
+                            },
+                        )
+                    ]
+                )
 
             paper = prompt_data["paper"]
             observed_summarizer_prompts[paper["paper_id"]] = prompt_data
@@ -692,6 +717,31 @@ def test_tier2_extracts_real_pymupdf_sections_without_backmatter_and_tier3_degra
                     output_tool_name=output_tool.name,
                     low_score_ids=frozenset({"2612.88199"}),
                 )
+            if "finalist_papers" in prompt_data:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name=output_tool.name,
+                            args={
+                                "rankings": [
+                                    {
+                                        "paper_id": item["paper_id"],
+                                        "rank": idx,
+                                        "topical_fit": int(item.get("pass1_topical_fit", 9)),
+                                        "quality_and_novelty": int(
+                                            item.get("pass1_quality_and_novelty", 9)
+                                        ),
+                                        "vetoed": False,
+                                        "rationale": f"Rank #{idx}.",
+                                    }
+                                    for idx, item in enumerate(
+                                        prompt_data["finalist_papers"], start=1
+                                    )
+                                ]
+                            },
+                        )
+                    ]
+                )
 
             paper = prompt_data["paper"]
             observed_summarizer_prompts[paper["paper_id"]] = prompt_data
@@ -928,6 +978,31 @@ def test_long_full_text_attaches_and_executes_section_tools_while_short_abstract
             output_tool = info.output_tools[0]
             if "candidate_papers" in prompt_data:
                 return _uniform_triage_response(prompt_data, output_tool_name=output_tool.name)
+            if "finalist_papers" in prompt_data:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name=output_tool.name,
+                            args={
+                                "rankings": [
+                                    {
+                                        "paper_id": item["paper_id"],
+                                        "rank": idx,
+                                        "topical_fit": int(item.get("pass1_topical_fit", 9)),
+                                        "quality_and_novelty": int(
+                                            item.get("pass1_quality_and_novelty", 9)
+                                        ),
+                                        "vetoed": False,
+                                        "rationale": f"Rank #{idx}.",
+                                    }
+                                    for idx, item in enumerate(
+                                        prompt_data["finalist_papers"], start=1
+                                    )
+                                ]
+                            },
+                        )
+                    ]
+                )
 
             paper = prompt_data["paper"]
             pid = str(paper["paper_id"])

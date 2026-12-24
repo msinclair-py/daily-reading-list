@@ -119,6 +119,9 @@ class CardView:
     source: str
     synthesis_basis: str
     relevance_score: int
+    topical_fit: int | None
+    quality_and_novelty: int | None
+    publication_type_label: str | None
     topic_pills: tuple[TopicPillView, ...]
     topics_heading: str
     topics_json: str
@@ -168,6 +171,20 @@ class PersonalZeroStateView:
     cta_label: str | None = None
 
 
+def _format_publication_type_label(raw: str | None) -> str | None:
+    if not raw or not raw.strip():
+        return None
+    mapping = {
+        "research_article": "Research Article",
+        "preprint": "Preprint",
+        "review": "Review",
+        "commentary": "Commentary",
+        "editorial": "Editorial",
+    }
+    cleaned = raw.strip().lower()
+    return mapping.get(cleaned, cleaned.replace("_", " ").title())
+
+
 def _build_card_views(
     entries: Sequence[DigestPaper],
     *,
@@ -205,6 +222,9 @@ def _build_card_views(
                 source=paper.source,
                 synthesis_basis=entry.synthesis_basis,
                 relevance_score=entry.relevance_score,
+                topical_fit=entry.topical_fit,
+                quality_and_novelty=entry.quality_and_novelty,
+                publication_type_label=_format_publication_type_label(paper.publication_type),
                 topic_pills=tuple(pills),
                 topics_heading=", ".join(entry.matched_topics),
                 topics_json=json.dumps(dedup_topics, ensure_ascii=False),

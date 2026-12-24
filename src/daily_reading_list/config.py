@@ -92,6 +92,8 @@ class CurationSettings(BaseModel):
 
     max_papers_per_digest: int = Field(default=12, ge=1)
     min_relevance_score: int = Field(default=7, ge=1, le=10)
+    min_topical_fit: int = Field(default=7, ge=1, le=10)
+    min_quality_score: int = Field(default=6, ge=1, le=10)
     per_source_candidate_limit: int = Field(default=50, ge=1)
     triage_batch_size: int = Field(default=18, ge=1, le=20)
     initial_lookback_days: int = Field(default=2, ge=1)

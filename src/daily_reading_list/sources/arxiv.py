@@ -187,6 +187,7 @@ class ArxivSource:
                         arxiv_id=base_id,
                         open_access_url=full_text_urls.open_access_url,
                         structured_url=full_text_urls.structured_url,
+                        publication_type="preprint",
                     ),
                     published_dt,
                 )

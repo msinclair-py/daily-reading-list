@@ -190,6 +190,32 @@ def test_shared_first_multi_digest_curation_caching_three_slot_caps_topic_invali
                     parts=[ToolCallPart(tool_name=output_tool.name, args={"assessments": assessments})]
                 )
 
+            if "finalist_papers" in prompt_data:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name=output_tool.name,
+                            args={
+                                "rankings": [
+                                    {
+                                        "paper_id": item["paper_id"],
+                                        "rank": idx,
+                                        "topical_fit": int(item.get("pass1_topical_fit", 8)),
+                                        "quality_and_novelty": int(
+                                            item.get("pass1_quality_and_novelty", 8)
+                                        ),
+                                        "vetoed": False,
+                                        "rationale": f"Rank #{idx}.",
+                                    }
+                                    for idx, item in enumerate(
+                                        prompt_data["finalist_papers"], start=1
+                                    )
+                                ]
+                            },
+                        )
+                    ]
+                )
+
             paper = prompt_data["paper"]
             matched_tuple = tuple(
                 (t["name"], t["intent"]) for t in prompt_data["matched_topics"]
@@ -1124,6 +1150,20 @@ def test_per_profile_paper_limit_and_stage_model_overrides_isolate_synthesis_cac
                     ]
                 }
                 return ModelResponse(parts=[TextPart(content=json.dumps(payload))])
+
+            if "finalist_papers" in prompt_data:
+                rankings = [
+                    {
+                        "paper_id": item["paper_id"],
+                        "rank": idx,
+                        "topical_fit": int(item.get("pass1_topical_fit", 9)),
+                        "quality_and_novelty": int(item.get("pass1_quality_and_novelty", 9)),
+                        "vetoed": False,
+                        "rationale": f"Reranked by {profile.model}.",
+                    }
+                    for idx, item in enumerate(prompt_data["finalist_papers"], start=1)
+                ]
+                return ModelResponse(parts=[TextPart(content=json.dumps({"rankings": rankings}))])
 
             stage_log.append(("summarizer", profile.model))
             paper = prompt_data["paper"]

@@ -1096,6 +1096,20 @@ def test_triage_recovers_from_compound_batch_errors_and_resolves_journal_doi_ali
                     )
                 return ModelResponse(parts=[TextPart(content=json.dumps({"assessments": assessments}))])
 
+            if "finalist_papers" in prompt_data:
+                rankings = [
+                    {
+                        "paper_id": item["paper_id"],
+                        "rank": idx,
+                        "topical_fit": int(item.get("pass1_topical_fit", 9)),
+                        "quality_and_novelty": int(item.get("pass1_quality_and_novelty", 9)),
+                        "vetoed": False,
+                        "rationale": f"Rank #{idx}.",
+                    }
+                    for idx, item in enumerate(prompt_data["finalist_papers"], start=1)
+                ]
+                return ModelResponse(parts=[TextPart(content=json.dumps({"rankings": rankings}))])
+
             paper = prompt_data["paper"]
             synthesis = {
                 "brief": {"takeaway": f"Concise synthesis for {paper['title']}."},

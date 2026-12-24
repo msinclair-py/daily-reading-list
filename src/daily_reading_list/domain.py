@@ -22,6 +22,11 @@ FeedbackSentiment = Literal["up", "down"]
 OriginDigestKind = Literal["personal", "shared"]
 
 
+def compute_rubric_score(*, topical_fit: int, quality_and_novelty: int) -> int:
+    """Deterministically combine 1..10 rubric sub-scores via equal 50/50 half-up rounding."""
+    return (topical_fit + quality_and_novelty + 1) // 2
+
+
 @dataclass(frozen=True)
 class DiagnosticFailureBanner:
     """Active scheduled run diagnostic failure state surfaced to signed-in Profiles (and sanitized to public)."""
@@ -115,6 +120,7 @@ class Paper(BaseModel):
     arxiv_id: str | None = None
     open_access_url: str | None = None
     structured_url: str | None = None
+    publication_type: str | None = None
 
     def with_additional_topic(self, topic_name: str) -> Paper:
         if topic_name in self.candidate_topics:
@@ -133,6 +139,7 @@ class Paper(BaseModel):
                 "arxiv_id": self.arxiv_id or incoming.arxiv_id,
                 "open_access_url": self.open_access_url or incoming.open_access_url,
                 "structured_url": self.structured_url or incoming.structured_url,
+                "publication_type": self.publication_type or incoming.publication_type,
                 "authors": self.authors if self.authors else incoming.authors,
             }
         )
@@ -165,22 +172,76 @@ class Paper(BaseModel):
 
 
 class PaperTriageAssessment(BaseModel):
-    """Relevance assessment for a single candidate Paper during Triage."""
+    """Multi-criteria relevance assessment for a single candidate Paper during Pass 1 Triage."""
 
     model_config = ConfigDict(frozen=True)
 
     paper_id: str
+    topical_fit: int = Field(ge=1, le=10)
+    quality_and_novelty: int = Field(ge=1, le=10)
     relevance_score: int = Field(ge=1, le=10)
     matched_topics: list[str] = Field(default_factory=list)
     rationale: str
 
+    @model_validator(mode="before")
+    @classmethod
+    def _derive_rubric_scores(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        copied = dict(data)
+        has_fit = copied.get("topical_fit") is not None
+        has_qual = copied.get("quality_and_novelty") is not None
+        has_rel = copied.get("relevance_score") is not None
+        if has_fit and has_qual:
+            try:
+                fit_val = int(copied["topical_fit"])
+                qual_val = int(copied["quality_and_novelty"])
+            except (TypeError, ValueError):
+                return copied
+            copied["relevance_score"] = compute_rubric_score(
+                topical_fit=fit_val,
+                quality_and_novelty=qual_val,
+            )
+        elif has_rel and not has_fit and not has_qual:
+            copied["topical_fit"] = copied["relevance_score"]
+            copied["quality_and_novelty"] = copied["relevance_score"]
+        return copied
+
 
 class TriageBatchOutput(BaseModel):
-    """Structured output returned by a batched Triage agent call."""
+    """Structured output returned by a Pass 1 batched Triage agent call."""
 
     model_config = ConfigDict(frozen=True)
 
     assessments: list[PaperTriageAssessment]
+
+
+class TriageRerankEntry(BaseModel):
+    """Comparative head-to-head ranking entry for a Pass 2 tournament finalist."""
+
+    model_config = ConfigDict(frozen=True)
+
+    paper_id: str
+    rank: int = Field(ge=1)
+    topical_fit: int = Field(ge=1, le=10)
+    quality_and_novelty: int = Field(ge=1, le=10)
+    vetoed: bool = False
+    rationale: str
+
+    @property
+    def relevance_score(self) -> int:
+        return compute_rubric_score(
+            topical_fit=self.topical_fit,
+            quality_and_novelty=self.quality_and_novelty,
+        )
+
+
+class TriageRerankOutput(BaseModel):
+    """Structured output returned by the Pass 2 comparative tournament rerank call."""
+
+    model_config = ConfigDict(frozen=True)
+
+    rankings: list[TriageRerankEntry]
 
 
 class Brief(BaseModel):
@@ -235,6 +296,8 @@ class DigestPaper(BaseModel):
     paper: Paper
     matched_topics: list[str] = Field(min_length=1)
     relevance_score: int = Field(ge=1, le=10)
+    topical_fit: int | None = Field(default=None, ge=1, le=10)
+    quality_and_novelty: int | None = Field(default=None, ge=1, le=10)
     triage_rationale: str
     synthesis_basis: SynthesisBasis = ABSTRACT_ONLY_BASIS
     brief: Brief
@@ -263,6 +326,8 @@ class DigestPaper(BaseModel):
             paper=paper,
             matched_topics=list(assessment.matched_topics),
             relevance_score=assessment.relevance_score,
+            topical_fit=assessment.topical_fit,
+            quality_and_novelty=assessment.quality_and_novelty,
             triage_rationale=assessment.rationale,
             synthesis_basis=synthesis_basis,
             brief=synthesis.brief,

@@ -58,6 +58,12 @@
         <div class="card-back-header">
           <span class="brief-eyebrow">Selection Brief</span>
           <span class="basis-pill">{{ card.synthesis_basis }}</span>
+          {% if card.topical_fit is not none and card.quality_and_novelty is not none %}
+          <span class="basis-pill" data-rubric-breakdown>Fit {{ card.topical_fit }} &middot; Quality {{ card.quality_and_novelty }}</span>
+          {% endif %}
+          {% if card.publication_type_label %}
+          <span class="basis-pill" data-publication-type>{{ card.publication_type_label }}</span>
+          {% endif %}
           <div class="back-top-controls" data-no-flip="1">
             <button type="button" class="card-small-btn" data-action="copy-brief">Copy Brief</button>
             <button type="button" class="card-small-btn" data-action="unflip">&#8634; Front</button>
@@ -119,7 +125,10 @@
           <span class="topic-pill">{{ pill.label }}</span>
           {% endif %}
           {% endfor %}
-          <span class="basis-pill">{{ card.synthesis_basis }} &middot; Triage {{ card.relevance_score }}/10</span>
+          <span class="basis-pill">{{ card.synthesis_basis }} &middot; Triage {{ card.relevance_score }}/10{% if card.topical_fit is not none and card.quality_and_novelty is not none %} (Fit {{ card.topical_fit }} &middot; Quality {{ card.quality_and_novelty }}){% endif %}</span>
+          {% if card.publication_type_label %}
+          <span class="basis-pill">{{ card.publication_type_label }}</span>
+          {% endif %}
         </div>
         <h2 class="ext-panel-title">{{ card.title }}</h2>
         <p class="ext-authors"><strong>Authors:</strong> {{ card.full_authors }} &middot; {{ card.source }} ({{ card.published_date_iso }})</p>

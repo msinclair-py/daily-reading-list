@@ -86,6 +86,31 @@ def format_venue_source_label(venue: str | None, source_name: str) -> str:
     return source_name
 
 
+def normalize_publication_type(raw_types: str | Sequence[str] | None) -> str | None:
+    """Normalize upstream article/publication type strings into a compact canonical label."""
+    if raw_types is None:
+        return None
+    items = [raw_types] if isinstance(raw_types, str) else list(raw_types)
+    lowered = [collapse_whitespace(str(item)).lower() for item in items if str(item).strip()]
+    if not lowered:
+        return None
+
+    def _has_any(tokens: tuple[str, ...]) -> bool:
+        return any(any(tok in entry for tok in tokens) for entry in lowered)
+
+    if _has_any(("review", "systematic review", "meta-analysis")):
+        return "review"
+    if _has_any(("editorial", "erratum", "corrigendum", "retraction", "news")):
+        return "editorial"
+    if _has_any(("comment", "letter", "perspective", "viewpoint", "correspondence")):
+        return "commentary"
+    if _has_any(("preprint", "posted-content")):
+        return "preprint"
+    if _has_any(("article", "research", "proceedings", "conference", "journal")):
+        return "research_article"
+    return lowered[0].replace(" ", "_")
+
+
 def compute_fetch_page_size(
     candidate_limit: int,
     *,

@@ -290,6 +290,32 @@ def test_failed_paper_summarization_publishes_healthy_siblings_and_leaves_failed
                     ]
                 )
 
+            if "finalist_papers" in prompt_data:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name=output_tool.name,
+                            args={
+                                "rankings": [
+                                    {
+                                        "paper_id": item["paper_id"],
+                                        "rank": idx,
+                                        "topical_fit": int(item.get("pass1_topical_fit", 9)),
+                                        "quality_and_novelty": int(
+                                            item.get("pass1_quality_and_novelty", 9)
+                                        ),
+                                        "vetoed": False,
+                                        "rationale": f"Rank #{idx}.",
+                                    }
+                                    for idx, item in enumerate(
+                                        prompt_data["finalist_papers"], start=1
+                                    )
+                                ]
+                            },
+                        )
+                    ]
+                )
+
             paper = prompt_data["paper"]
             summarizer_attempts.append(paper["paper_id"])
             if paper["paper_id"] == "2612.92002" and fail_catalyst_summary["active"]:

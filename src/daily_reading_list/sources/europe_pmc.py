@@ -22,6 +22,7 @@ from daily_reading_list.sources._common import (
     format_venue_source_label,
     infer_full_text_urls,
     normalize_doi,
+    normalize_publication_type,
     resolve_candidate_paper_id,
 )
 
@@ -311,6 +312,18 @@ class EuropePmcSource:
             structured_url=epmc_urls.structured_url,
         )
 
+        pub_type_list = result.get("pubTypeList")
+        raw_pub_types: list[str] = []
+        if isinstance(pub_type_list, Mapping):
+            entries = pub_type_list.get("pubType")
+            if isinstance(entries, Sequence) and not isinstance(entries, str):
+                raw_pub_types.extend(str(item) for item in entries)
+            elif isinstance(entries, str):
+                raw_pub_types.append(entries)
+        if src_code == "ppr":
+            raw_pub_types.append("preprint")
+        pub_type = normalize_publication_type(raw_pub_types)
+
         return Paper(
             paper_id=paper_id,
             title=title,
@@ -324,4 +337,5 @@ class EuropePmcSource:
             arxiv_id=arxiv_id,
             open_access_url=resolved_urls.open_access_url,
             structured_url=resolved_urls.structured_url,
+            publication_type=pub_type,
         )

@@ -2,6 +2,8 @@
   "settings": {
     "max_papers_per_digest": 12,
     "min_relevance_score": 7,
+    "min_topical_fit": 7,
+    "min_quality_score": 6,
     "per_source_candidate_limit": 50,
     "triage_batch_size": 18,
     "initial_lookback_days": 2,
