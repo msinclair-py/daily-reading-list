@@ -576,7 +576,10 @@ def test_subsequent_runs_catch_up_from_last_digest_timestamp_bounded_by_max_look
     t1 = datetime(2026, 12, 1, 14, 0, tzinfo=UTC)
     assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t1) == 0
     assert "submittedDate:[202611291400 TO 202612011400]" in arxiv_queries[-1]
-    assert openalex_filters[-1] == "from_publication_date:2026-11-29,to_publication_date:2026-12-01"
+    assert (
+        openalex_filters[-1]
+        == "from_publication_date:2026-11-29,to_publication_date:2026-12-01,language:en,type:article|preprint"
+    )
     assert [p.paper.title for p in store.load_digest(t1.date()).papers] == [
         "Day-One Baseline Self-Driving Laboratory"
     ]
@@ -584,7 +587,10 @@ def test_subsequent_runs_catch_up_from_last_digest_timestamp_bounded_by_max_look
     t2 = datetime(2026, 12, 5, 9, 0, tzinfo=UTC)
     assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t2) == 0
     assert "submittedDate:[202612011400 TO 202612050900]" in arxiv_queries[-1]
-    assert openalex_filters[-1] == "from_publication_date:2026-12-01,to_publication_date:2026-12-05"
+    assert (
+        openalex_filters[-1]
+        == "from_publication_date:2026-12-01,to_publication_date:2026-12-05,language:en,type:article|preprint"
+    )
     assert "FIRST_PDATE:[2026-12-01 TO 2026-12-05]" in epmc_queries[-1]
     run2_titles = {p.paper.title for p in store.load_digest(t2.date()).papers}
     assert run2_titles == {
@@ -595,7 +601,10 @@ def test_subsequent_runs_catch_up_from_last_digest_timestamp_bounded_by_max_look
     t3 = datetime(2026, 12, 16, 9, 0, tzinfo=UTC)
     assert run_harness_cli(tmp_path, transport=transport, stub_model=stub_model, now=t3) == 0
     assert "submittedDate:[202612090900 TO 202612160900]" in arxiv_queries[-1]
-    assert openalex_filters[-1] == "from_publication_date:2026-12-09,to_publication_date:2026-12-16"
+    assert (
+        openalex_filters[-1]
+        == "from_publication_date:2026-12-09,to_publication_date:2026-12-16,language:en,type:article|preprint"
+    )
     run3_titles = {p.paper.title for p in store.load_digest(t3.date()).papers}
     assert run3_titles == {"Five-Day-Old Vacation Paper Within Seven-Day Cap"}
 

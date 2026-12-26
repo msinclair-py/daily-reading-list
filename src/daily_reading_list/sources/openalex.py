@@ -20,6 +20,8 @@ from daily_reading_list.sources._common import (
     format_or_keyword_query,
     format_venue_source_label,
     infer_full_text_urls,
+    is_english_paper,
+    is_excluded_repository_or_artifact,
     normalize_doi,
     normalize_publication_type,
     resolve_candidate_paper_id,
@@ -144,7 +146,9 @@ class OpenAlexSource:
         search_expr = format_or_keyword_query(topic.keywords)
         filter_expr = (
             f"from_publication_date:{start_date.isoformat()},"
-            f"to_publication_date:{end_date.isoformat()}"
+            f"to_publication_date:{end_date.isoformat()},"
+            "language:en,"
+            "type:article|preprint"
         )
 
         collected: list[Paper] = []
@@ -290,13 +294,29 @@ class OpenAlexSource:
                 str(work.get("type_crossref") or ""),
             ]
         )
+        source_label = format_venue_source_label(venue_name, "OpenAlex")
+        raw_language = work.get("language")
+        if is_excluded_repository_or_artifact(
+            doi=doi,
+            canonical_url=canonical_url,
+            source=source_label,
+            publication_type=pub_type,
+        ):
+            return None
+        if not is_english_paper(
+            title=title,
+            abstract=abstract,
+            authors=authors,
+            language=str(raw_language) if raw_language is not None else None,
+        ):
+            return None
 
         return Paper(
             paper_id=paper_id,
             title=title,
             authors=authors,
             published_date=pub_date,
-            source=format_venue_source_label(venue_name, "OpenAlex"),
+            source=source_label,
             abstract=abstract,
             canonical_url=canonical_url,
             candidate_topics=[topic.name],

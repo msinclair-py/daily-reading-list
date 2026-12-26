@@ -21,6 +21,8 @@ from daily_reading_list.sources._common import (
     format_or_keyword_query,
     format_venue_source_label,
     infer_full_text_urls,
+    is_english_paper,
+    is_excluded_repository_or_artifact,
     normalize_doi,
     normalize_publication_type,
     resolve_candidate_paper_id,
@@ -200,7 +202,9 @@ class EuropePmcSource:
         keywords_clause = format_or_keyword_query(topic.keywords)
         query = (
             f"({keywords_clause}) AND "
-            f"(FIRST_PDATE:[{start_date.isoformat()} TO {end_date.isoformat()}])"
+            f"(FIRST_PDATE:[{start_date.isoformat()} TO {end_date.isoformat()}]) AND "
+            '(LANG:"eng") AND NOT '
+            '(PUB_TYPE:"review" OR PUB_TYPE:"editorial" OR PUB_TYPE:"letter" OR PUB_TYPE:"comment")'
         )
 
         collected: list[Paper] = []
@@ -323,13 +327,30 @@ class EuropePmcSource:
         if src_code == "ppr":
             raw_pub_types.append("preprint")
         pub_type = normalize_publication_type(raw_pub_types)
+        source_label = format_venue_source_label(venue, "Europe PMC")
+        authors = _extract_epmc_authors(result)
+        raw_language = result.get("language")
+        if is_excluded_repository_or_artifact(
+            doi=doi,
+            canonical_url=canonical_url,
+            source=source_label,
+            publication_type=pub_type,
+        ):
+            return None
+        if not is_english_paper(
+            title=title,
+            abstract=abstract,
+            authors=authors,
+            language=str(raw_language) if raw_language is not None else None,
+        ):
+            return None
 
         return Paper(
             paper_id=paper_id,
             title=title,
-            authors=_extract_epmc_authors(result),
+            authors=authors,
             published_date=pub_date,
-            source=format_venue_source_label(venue, "Europe PMC"),
+            source=source_label,
             abstract=abstract,
             canonical_url=canonical_url,
             candidate_topics=[topic.name],

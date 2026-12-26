@@ -21,6 +21,8 @@ from daily_reading_list.sources._common import (
     extract_arxiv_id,
     format_venue_source_label,
     infer_full_text_urls,
+    is_english_paper,
+    is_excluded_repository_or_artifact,
     normalize_doi,
     resolve_candidate_paper_id,
 )
@@ -153,6 +155,13 @@ def _build_feed_entry(
         fallback_id=fallback_id or canonical_url,
     )
     if paper_id is None:
+        return None
+    if is_excluded_repository_or_artifact(
+        doi=doi,
+        canonical_url=canonical_url,
+        source=source_label,
+        publication_type=None,
+    ) or not is_english_paper(title=title, abstract=abstract, authors=authors):
         return None
 
     resolved_urls = infer_full_text_urls(

@@ -25,7 +25,11 @@ from daily_reading_list.domain import (
     compute_rubric_score,
 )
 from daily_reading_list.renderer import render_digest_page
-from daily_reading_list.sources._common import normalize_publication_type
+from daily_reading_list.sources._common import (
+    is_english_paper,
+    is_excluded_repository_or_artifact,
+    normalize_publication_type,
+)
 from tests.support import extract_initial_user_prompt
 
 
@@ -347,3 +351,67 @@ def test_publication_type_normalization_and_card_ui_rubric_breakdown() -> None:
     assert "data-publication-type" in html
     assert "Preprint" in html
     assert "Legacy Paper" in html
+
+
+def test_source_guards_exclude_data_repositories_zip_artifacts_and_non_english_papers() -> None:
+    # Zenodo / Figshare / Dryad / datasets / zip archives are excluded
+    assert is_excluded_repository_or_artifact(
+        doi="10.5281/zenodo.25627594",
+        canonical_url="https://doi.org/10.5281/zenodo.25627594",
+        source="Zenodo (CERN European Organization for Nuclear Research) (OpenAlex)",
+        publication_type="dataset",
+    )
+    assert is_excluded_repository_or_artifact(
+        doi="10.5281/zenodo.25633948",
+        canonical_url="https://doi.org/10.5281/zenodo.25633948",
+        source="Zenodo (OpenAlex)",
+        publication_type="preprint",
+    )
+    assert is_excluded_repository_or_artifact(
+        doi=None,
+        canonical_url="https://example.org/files/supplement.zip",
+        source="Example Journal (OpenAlex)",
+        publication_type="research_article",
+    )
+    # Reviews, editorials, and commentaries are excluded at Source discovery
+    for excluded_type in ("review", "editorial", "commentary"):
+        assert is_excluded_repository_or_artifact(
+            doi="10.1038/s41573-026-00001-x",
+            canonical_url="https://doi.org/10.1038/s41573-026-00001-x",
+            source="Nature Reviews Drug Discovery (OpenAlex)",
+            publication_type=excluded_type,
+        )
+    # Normal journal articles and arXiv preprints pass
+    assert not is_excluded_repository_or_artifact(
+        doi="10.1021/jacs.6c16845",
+        canonical_url="https://doi.org/10.1021/jacs.6c16845",
+        source="Journal of the American Chemical Society (Europe PMC)",
+        publication_type="research_article",
+    )
+
+    # Non-English language metadata, non-Latin titles, or all-CJK author lists are excluded
+    assert not is_english_paper(
+        title="Actualidades en la biología molecular del cáncer de colon",
+        abstract="Revisión narrativa en español.",
+        authors=["Liset Márquez-Olivar"],
+        language="es",
+    )
+    assert not is_english_paper(
+        title="Passiflora incarnata constituent targets and depression",
+        abstract="English abstract for a Zenodo deposit.",
+        authors=["润和 生", "文琪 孙"],
+        language="en",
+    )
+    assert not is_english_paper(
+        title="基于深度学习的蛋白质结构预测",
+        abstract="Abstract.",
+        authors=["Wei Zhang"],
+        language=None,
+    )
+    # English paper with Greek/math symbols and mixed/Latin authors passes
+    assert is_english_paper(
+        title="Structural Basis for ERα-preferential ΔΔG Modulation of β-Catenin",
+        abstract="We evaluate μM-scale binding across α/β folds.",
+        authors=["任小沧", "Jinpeng Shao", "Yanyan Ma"],
+        language="en",
+    )

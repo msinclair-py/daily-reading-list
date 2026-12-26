@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, TypeVar
+from urllib.parse import urlparse
 
 import httpx
 
@@ -98,6 +99,12 @@ def normalize_publication_type(raw_types: str | Sequence[str] | None) -> str | N
     def _has_any(tokens: tuple[str, ...]) -> bool:
         return any(any(tok in entry for tok in tokens) for entry in lowered)
 
+    if _has_any(("dataset", "software", "supplementary", "paratext")):
+        if _has_any(("dataset",)):
+            return "dataset"
+        if _has_any(("software",)):
+            return "software"
+        return "supplementary_materials"
     if _has_any(("review", "systematic review", "meta-analysis")):
         return "review"
     if _has_any(("editorial", "erratum", "corrigendum", "retraction", "news")):
@@ -109,6 +116,102 @@ def normalize_publication_type(raw_types: str | Sequence[str] | None) -> str | N
     if _has_any(("article", "research", "proceedings", "conference", "journal")):
         return "research_article"
     return lowered[0].replace(" ", "_")
+
+
+_EXCLUDED_PUBLICATION_TYPES = frozenset(
+    {
+        "dataset",
+        "software",
+        "supplementary_materials",
+        "paratext",
+        "review",
+        "editorial",
+        "commentary",
+        "erratum",
+        "retraction",
+    }
+)
+_EXCLUDED_REPO_DOI_PREFIXES = (
+    "10.5281/zenodo.",
+    "10.6084/",
+    "10.5061/dryad.",
+    "10.17632/",
+    "10.7910/dvn/",
+    "10.26036/cnp",
+)
+_EXCLUDED_REPO_HOSTS = frozenset(
+    {
+        "zenodo.org",
+        "figshare.com",
+        "datadryad.org",
+        "data.mendeley.com",
+        "dataverse.harvard.edu",
+    }
+)
+_EXCLUDED_REPO_VENUE_TOKENS = (
+    "zenodo",
+    "figshare",
+    "dryad",
+    "dataverse",
+    "mendeley data",
+    "china national genebank database",
+)
+_EXCLUDED_ARCHIVE_EXTENSIONS = (".zip", ".tar", ".tar.gz", ".tgz", ".7z", ".rar", ".csv", ".tsv")
+
+_NON_LATIN_SCRIPT_RE = re.compile(
+    r"[\u0400-\u04FF"  # Cyrillic
+    r"\u0590-\u05FF"  # Hebrew
+    r"\u0600-\u06FF"  # Arabic
+    r"\u0900-\u097F"  # Devanagari
+    r"\u0E00-\u0E7F"  # Thai
+    r"\u3040-\u30FF"  # Hiragana & Katakana
+    r"\u3400-\u4DBF"  # CJK Extension A
+    r"\u4E00-\u9FFF"  # CJK Unified Ideographs
+    r"\uAC00-\uD7AF"  # Hangul
+    r"]"
+)
+
+
+def is_excluded_repository_or_artifact(
+    *,
+    doi: str | None,
+    canonical_url: str,
+    source: str,
+    publication_type: str | None,
+) -> bool:
+    """Return True for data/code repository deposits (e.g., Zenodo/Figshare/Dryad) or archive artifacts."""
+    if publication_type and publication_type.strip().lower() in _EXCLUDED_PUBLICATION_TYPES:
+        return True
+    norm_doi = (doi or "").strip().lower()
+    if norm_doi and any(norm_doi.startswith(prefix) for prefix in _EXCLUDED_REPO_DOI_PREFIXES):
+        return True
+    parsed = urlparse(canonical_url.strip())
+    host = (parsed.hostname or "").lower()
+    if host in _EXCLUDED_REPO_HOSTS or any(host.endswith(f".{h}") for h in _EXCLUDED_REPO_HOSTS):
+        return True
+    path_lower = parsed.path.lower()
+    if any(path_lower.endswith(ext) for ext in _EXCLUDED_ARCHIVE_EXTENSIONS):
+        return True
+    source_lower = source.lower()
+    return any(token in source_lower for token in _EXCLUDED_REPO_VENUE_TOKENS)
+
+
+def is_english_paper(
+    *,
+    title: str,
+    abstract: str,
+    authors: Sequence[str],
+    language: str | None = None,
+) -> bool:
+    """Return True when language metadata and text/author scripts indicate an English scholarly Paper."""
+    if language is not None:
+        cleaned_lang = collapse_whitespace(str(language)).lower()
+        if cleaned_lang and not cleaned_lang.startswith("en"):
+            return False
+    if _NON_LATIN_SCRIPT_RE.search(title) or _NON_LATIN_SCRIPT_RE.search(abstract):
+        return False
+    non_empty_authors = [a.strip() for a in authors if a and a.strip()]
+    return not (non_empty_authors and all(_NON_LATIN_SCRIPT_RE.search(a) for a in non_empty_authors))
 
 
 def compute_fetch_page_size(

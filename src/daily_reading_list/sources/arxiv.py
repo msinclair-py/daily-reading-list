@@ -16,6 +16,8 @@ from daily_reading_list.sources._common import (
     discover_cached_topic_papers,
     format_or_keyword_query,
     infer_full_text_urls,
+    is_english_paper,
+    is_excluded_repository_or_artifact,
     normalize_arxiv_base_id,
     normalize_doi,
 )
@@ -167,10 +169,18 @@ class ArxivSource:
                 if name_el.text and name_el.text.strip()
             ]
             doi = normalize_doi(entry.findtext("arxiv:doi", default="", namespaces=ATOM_NS))
+            canonical_url = f"https://arxiv.org/abs/{base_id}"
+            if is_excluded_repository_or_artifact(
+                doi=doi,
+                canonical_url=canonical_url,
+                source="arXiv",
+                publication_type="preprint",
+            ) or not is_english_paper(title=title, abstract=abstract, authors=authors):
+                continue
 
             full_text_urls = infer_full_text_urls(
                 arxiv_id=base_id,
-                canonical_url=f"https://arxiv.org/abs/{base_id}",
+                canonical_url=canonical_url,
             )
             papers.append(
                 (
